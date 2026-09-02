@@ -129,6 +129,23 @@ export function DrawingsSection({
     onMutate?.();
   }
 
+  // A failed extraction (or a wrong upload) had no way out of the pipeline
+  // before this - drawingsExitGate requires every drawing be 'completed',
+  // so one stuck 'failed' row blocked stage 4 forever with no recourse.
+  async function handleRemove(drawing: DrawingRow) {
+    const confirmed = window.confirm(`Remove "${drawing.file_name}"? This can't be undone.`);
+    if (!confirmed) return;
+    const supabase = createClient();
+    await supabase.storage.from("drawings").remove([drawing.file_path]);
+    const { error } = await supabase.from("drawings").delete().eq("id", drawing.id);
+    if (error) {
+      setUploadError(error.message);
+      return;
+    }
+    setDrawings((prev) => prev.filter((d) => d.id !== drawing.id));
+    onMutate?.();
+  }
+
   const reviewingDrawing = drawings.find((d) => d.id === reviewingId) ?? null;
 
   async function uploadOne(file: File) {
@@ -494,6 +511,12 @@ export function DrawingsSection({
                     {reviewingId === drawing.id ? "Hide" : "Review"}
                   </button>
                 )}
+                <button
+                  onClick={() => handleRemove(drawing)}
+                  className="text-xs text-red-400 underline decoration-dotted hover:text-red-300"
+                >
+                  Remove
+                </button>
               </div>
             </li>
           ))}

@@ -1357,6 +1357,14 @@ export function DuctDesignSection({
                             .filter((r) => r.zone_id === run.zone_id)
                             .reduce((sum, r) => sum + (requiredCfmByRoom.get(r.id) ?? 0), 0) || null;
                     const displayCfm = result?.cfm ?? fallbackCfm;
+                    // A real sized run always has a diameter or a
+                    // width - available static pressure not being known
+                    // yet still yields a result object (real CFM, kept so
+                    // it persists independent of static pressure), just
+                    // with no friction/size/velocity computed. Distinguish
+                    // that from an actually-sized run here rather than
+                    // rendering a misleading "0.00"/"null\" round".
+                    const sized = result != null && (result.diameterIn != null || result.widthIn != null);
                     return (
                       <tr key={run.id} className="border-b border-zinc-900">
                         <td className="py-2 pr-4 text-brand-silver-highlight">
@@ -1367,13 +1375,13 @@ export function DuctDesignSection({
                           {displayCfm != null ? fmt(displayCfm) : "—"}
                         </td>
                         <td className="py-2 pr-4 text-right text-brand-silver">
-                          {result ? result.frictionRate.toFixed(2) : "—"}
+                          {sized ? result!.frictionRate.toFixed(2) : "—"}
                         </td>
                         <td className="py-2 pr-4 text-right text-brand-silver">
-                          {result
-                            ? result.ductShape === "round"
-                              ? `${result.diameterIn}" round`
-                              : `${result.widthIn?.toFixed(1)}" x ${result.heightIn}" rect`
+                          {sized
+                            ? result!.ductShape === "round"
+                              ? `${result!.diameterIn}" round`
+                              : `${result!.widthIn?.toFixed(1)}" x ${result!.heightIn}" rect`
                             : "—"}
                         </td>
                         <td className="py-2 pr-4 text-right">
@@ -1382,7 +1390,7 @@ export function DuctDesignSection({
                               result?.velocityWarning ? "text-red-400" : "text-brand-silver"
                             }
                           >
-                            {result ? `${fmt(result.velocityFpm)} fpm` : "—"}
+                            {sized ? `${fmt(result!.velocityFpm)} fpm` : "—"}
                           </span>
                           {result?.velocityWarning && (
                             <span

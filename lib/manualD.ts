@@ -483,9 +483,6 @@ export function computeManualD(
 
   const results: DuctSizingResult[] = [];
   for (const run of ductRuns) {
-    const frictionRate = frictionRateByZone.get(run.zoneId);
-    if (frictionRate == null || table.length === 0) continue;
-
     const cfm =
       run.runType === "trunk"
         ? (branchCfmByZone.get(run.zoneId) ?? 0)
@@ -493,6 +490,33 @@ export function computeManualD(
           ? (requiredCfmByRoom.get(run.roomId) ?? 0)
           : 0;
     if (cfm <= 0) continue;
+
+    // CFM depends only on room load + supply air temp, never on available
+    // static pressure - a real ACCA Manual D fact this UI's own copy
+    // already states ("required CFM is already shown below... available
+    // static pressure... duct size, friction rate, and velocity - those
+    // three columns need it, CFM does not"). Persist the real CFM now
+    // rather than silently dropping the run (and leaving cfm at whatever
+    // it was before, 0 on a freshly-added run) just because static
+    // pressure/friction rate isn't known yet.
+    const frictionRate = frictionRateByZone.get(run.zoneId);
+    if (frictionRate == null || table.length === 0) {
+      results.push({
+        runId: run.id,
+        cfm,
+        frictionRate: 0,
+        ductShape: run.ductShape,
+        diameterIn: null,
+        widthIn: null,
+        heightIn: null,
+        velocityFpm: 0,
+        velocityWarning: null,
+        exceedsTableRange: false,
+        totalEffectiveLengthFt: run.lengthFt + run.fittingEquivalentLengthFt,
+        pressureDropIwc: 0,
+      });
+      continue;
+    }
 
     results.push(sizeDuctRun(run, cfm, frictionRate, table));
   }

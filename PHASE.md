@@ -25,6 +25,13 @@ User halted all feature work for a forensic audit of Summit's *actual* order of 
 
 **Out of scope / untouched:** `lib/pdfRoomGeometry.ts` (paused vector-geometry experiment — uncommitted, not built on); commercial/industrial (`components/commercial-workflow.tsx`).
 
+**2026-09-01/02 — both owner-handoff items closed, Phase 8 is now genuinely done, not just built:**
+
+1. **Migration applied** to the live Supabase DB, verified (4/7 projects backfilled `finalized_at`, 2/2 zones backfilled `equipment_selection_source`).
+2. **Full authenticated click-through completed on a real project** (Jose Dominguez, `402d66ff-09fe-4180-8bb1-ad2c70733ada`) — all 13 stages, Finalize, a real 28-page Summit Standard PDF generated and visually verified, a revision (v2) created. Found and fixed **4 real bugs**, each confirmed live via network-request logging before/after: (1) a failed drawing upload had no "Remove" path out of the pipeline (`drawings-section.tsx`, `lib/drawingExtraction.ts`); (2) `room-form.tsx`'s Room-type/Duct-location `<select>`s defaulted `required={true}` with an empty option, silently blocking every "Save Room" submit with zero network call and zero error shown; (3) `duct-routing-canvas.tsx`'s pin-placement sheet list excluded any PDF with no AI-populated `sheets` inventory, leaving no way to place duct pins at all; (4) `lib/manualD.ts`'s `computeManualD` dropped a run's CFM entirely whenever static pressure wasn't set, contradicting its own UI copy. Full detail, including the real drawing-reading work (orientation via county GIS + aerial imagery cross-check, IECC code-minimum envelope defaults, scale-measured room geometry) in SESSION-PROGRESS.md's 2026-09-01/02 entry.
+
+**Phase 8 status: complete.** Next phase not yet chosen — see SESSION-PROGRESS.md's entry for what's next-session-starter-ready.
+
 ---
 
 ## Prior phase — Phase 7 (context, superseded as the live tracker)

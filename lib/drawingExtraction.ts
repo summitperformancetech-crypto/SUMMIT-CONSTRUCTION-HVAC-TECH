@@ -568,6 +568,7 @@ export const WALL_ORIENTATION_UNRESOLVED_REASON =
 export type DrawingRow = {
   id: string;
   file_name: string;
+  file_path: string;
   file_type: DrawingFileType;
   extraction_status: DrawingExtractionStatus;
   extracted_data: DrawingExtraction | null;
@@ -583,7 +584,7 @@ export type DrawingRow = {
 };
 
 export const DRAWING_COLUMNS =
-  "id, file_name, file_type, extraction_status, extracted_data, unresolved_items, applied_to_field_data, extraction_error, floor_plan_page_number";
+  "id, file_name, file_path, file_type, extraction_status, extracted_data, unresolved_items, applied_to_field_data, extraction_error, floor_plan_page_number";
 
 export const ACCEPTED_DRAWING_MIME_TYPES = [
   "application/pdf",

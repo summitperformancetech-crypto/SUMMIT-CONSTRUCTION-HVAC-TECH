@@ -281,6 +281,7 @@ export function RoomForm({
             value={values.room_type}
             onChange={(v) => update("room_type", v)}
             options={ROOM_TYPE_OPTIONS}
+            required={false}
           />
           <NumberField
             label={`Occupants (default: ${typeDefault?.default_occupants ?? "—"})`}
@@ -315,6 +316,7 @@ export function RoomForm({
             value={values.duct_location}
             onChange={(v) => update("duct_location", v)}
             options={DUCT_LOCATION_OPTIONS}
+            required={false}
           />
           <NumberField
             label="Duct insulation (R)"

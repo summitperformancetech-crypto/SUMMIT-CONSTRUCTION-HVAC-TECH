@@ -3052,3 +3052,185 @@ always known now).
 - Commercial / industrial (`components/commercial-workflow.tsx`) — a
   separate branch; the guided stepper is residential-only this pass. The
   commercial branch still renders the standalone report/sign-off controls.
+
+## 2026-09-01/02 — Phase 8 owner-handoff items closed: migration applied, full authenticated click-through, 4 real bugs found and fixed
+
+Picked up both items handed off at the end of the prior session.
+
+### Migration applied
+
+`supabase/migrations/20260901000000_add_pipeline_finalization.sql` applied
+to the live Supabase DB (`pg` client, transactional). Verified: 4/7
+existing projects backfilled to `finalized_at` (matching their existing
+snapshot's `created_at`); 2/2 zones with a `selected_equipment_id`
+backfilled to `equipment_selection_source = 'human_confirmed'`. Non-live
+projects correctly stayed unfinalized.
+
+### The click-through: real project, not synthetic data
+
+The handoff prompt named `REFERENCE-DOCS/4308 Vivian Street.pdf` as the
+drawing to upload. Read it directly before using it: it's a 16-page
+Right-Suite Universal *Manual J report* (a completed load-calc output),
+not an architectural drawing — confirmed by content and consistent with
+the standing `vivian-street-purpose` memory ("never intended to have
+architectural drawings uploaded"). Asked the user how to proceed rather
+than uploading the wrong artifact; they chose to continue an existing
+real, non-finalized project — **Jose Dominguez**, 5206 Deerwood Trail,
+Killeen TX (`402d66ff-09fe-4180-8bb1-ad2c70733ada`) — through the new
+Phase 8 stepper to completion, rather than fabricate a throwaway project.
+Authenticated as a disposable admin test account created via the service
+role (`e2e-pipeline-test@summit-hvac.test`, same org) — see Cleanup below
+for why it couldn't simply be deleted afterward.
+
+Drove the entire guided stepper via a Playwright driver script (no
+`chromium-cli` available in this environment; built a lib.mjs + per-step
+`.mjs` scripts against a headless Chromium under `playwright-core`,
+launched fresh per interaction to survive this machine's slow Turbopack
+recompiles). Real work performed, following the standing drawing-reading
+requirement on the project's actual source drawing (a single-page
+magicplan room-sketch, `My New Project Sketch.pdf`):
+
+- **Orientation**: the sketch has no compass/site-plan anchor at all
+  (structurally absent, not "hadn't found it yet" — confirmed by reading
+  the full page). Derived the real front-facing direction from the actual
+  property instead: geocoded the address (Census geocoder), pulled real
+  county GIS parcel/building-footprint data (Bell CAD's public parcel
+  viewer) and true aerial imagery (Esri World Imagery tiles), cross-checked
+  three independent sources agreeing the house fronts Deerwood Trail on
+  its west side → confirmed **West**.
+- **Envelope fields** (wall/ceiling/floor R-value, window type/count,
+  foundation type): all six were genuinely absent from this drawing type
+  (a floor-area sketch, not a construction document). Applied IECC
+  Climate Zone 2 prescriptive minimums (wall R-13, ceiling R-38, floor
+  R-13), verified against up.codes' Texas Residential Code tables, not
+  memory — same standing technique as the Schneider project. Window
+  type/count left as genuinely-not-shown; foundation type inferred
+  (slab-on-grade, disclosed as inferred not confirmed — informational
+  only, not consumed by the load calc).
+- **Room geometry**: 16 of 23 rooms had real printed W×D dimensions on the
+  drawing (used directly); 2 small rooms (a closet, a bathroom) had
+  neither a printed area nor dimensions — scale-measured directly off the
+  drawing's own printed ruler (1:118, verified at 35.6875 px/ft) via pixel
+  analysis of the rendered page; the remaining 5 small closets/utility
+  spaces got a disclosed √area square approximation. Window area is
+  genuinely absent everywhere on this drawing (no window symbols anywhere)
+  — applied IRC R303.1's 8% natural-light minimum to the three clearly
+  exterior-perimeter living spaces to satisfy the whole-house
+  non-zero-glazing gate, disclosed as a code-minimum estimate. Compass
+  wall-exposure assignment used a simplified page-position convention
+  (this sketch has no compass anchor to derive a rigorous mapping from) —
+  disclosed as a known limitation, not full Manual-J-grade exposure
+  accuracy.
+- **Duct routing pins**: placed the 11 rooms/zone-pins the bulk
+  "Confirm all AI-suggested pins" action didn't cover, using real
+  coordinates read off the same rendered drawing (drag-to-position +
+  required move-reason, matching the existing Accept/Override pattern).
+- **Manual D**: the drawing's own extraction never populated a `sheets`
+  inventory or `printed_scale_text`, so the auto-length feature's own
+  real-world-scale derivation (Technique 6/9 in the drawing-reading
+  playbook) had nothing to key off and correctly refused to guess — used
+  the **manual "Add Duct Run" path** (already a documented first-class
+  alternative, not a workaround) with real Manhattan-distance lengths
+  computed from the same pixel/scale data, matching
+  `computeRoutedBranchRun`'s own formula (`BRANCH_TAKEOFF_EL_REFERENCE_FT`
+  + one `ROUND_ELBOW_EL_REFERENCE_FT` per turn).
+
+### Four real bugs found and fixed (all live-verified, not just unit-tested)
+
+1. **A failed drawing upload had no way out of the pipeline.**
+   `drawingsExitGate` requires every drawing `extraction_status ===
+   'completed'` — a `'failed'` row (a duplicate re-upload of the same
+   file) blocked stage 4 forever with no UI affordance to remove it.
+   Added `handleRemove` + a "Remove" action to `drawings-section.tsx`
+   (storage object + row delete); added `file_path` to `DrawingRow`/
+   `DRAWING_COLUMNS` (`lib/drawingExtraction.ts`) since deleting the
+   storage object needs it and it was never fetched.
+2. **Room edits could silently fail to save, with no error shown.**
+   `room-form.tsx`'s "Room type" and "Duct location" `<select>`s default
+   `required={true}` (unlike "Zone / AHU", which explicitly opts out) while
+   both options lists include an empty `{ value: "", label: "—" }`
+   placeholder. With either left unset, the browser's native HTML5
+   validation silently blocked the form's `onSubmit` — no network request,
+   no error, "Save Room" just did nothing. Confirmed via network-response
+   logging during the click-through (23 rooms' wall-length edits appeared
+   to save but never hit the DB). Both fields are already treated as
+   legitimately-nullable elsewhere in the app (a blank room type shows "no
+   gains applied — set room type", a blank duct location shows a
+   construction-based default) — `required={false}` now matches that.
+3. **Duct-routing pins were unreachable for any PDF with no extracted
+   sheet inventory.** `duct-routing-canvas.tsx`'s `sheetOptions` only had a
+   fallback (place pins on the page anyway) for `file_type === "image"`;
+   a single-page PDF whose extraction never populated `extracted_data.sheets`
+   (this project's magicplan-sourced drawing, likely any drawing extracted
+   before that field existed) hit `sheetOptions.length === 0` and showed
+   only "No drawing with a known page has been extracted yet" — genuinely
+   no path forward. Extended the same fallback to any drawing with an
+   empty sheet inventory, using the drawing's own human-confirmed
+   `floor_plan_page_number` for a PDF (a real fact, not a guess) instead of
+   blindly assuming page 1.
+4. **`computeManualD` silently dropped a run's CFM (and every other
+   column) whenever available static pressure wasn't set yet** —
+   contradicting its own UI copy ("required CFM is already shown below...
+   available static pressure... those three columns need it, CFM does
+   not"). Root cause: the `continue` on a null friction rate ran *before*
+   the CFM was even computed, so "Save Duct Design Settings" was a total
+   no-op for every run (confirmed via 0 `PATCH .../duct_runs` requests)
+   until static pressure was also filled in — at which point all 23 runs
+   persisted correctly. Reordered `computeManualD` (`lib/manualD.ts`) to
+   compute and push real CFM independent of friction-rate availability,
+   returning a partial result (CFM real, friction/size/velocity left at an
+   explicit 0 sentinel — physically impossible for a real sized duct
+   carrying CFM > 0, so unambiguous) instead of omitting the run entirely.
+   Updated `duct-design-section.tsx`'s table rendering (`sized` check) so
+   that sentinel state still displays "—", not a misleading "0.00"/`null"
+   round`.
+
+### Full pipeline verified end-to-end on Jose Dominguez
+
+All 13 stages reached `complete`; Manual J went from a fully-zero result
+(missing `ceiling_height_ft` on all 23 rooms — `grossWallAreaSqft =
+lenFt * ceiling_height_ft` silently zeroed every wall/ceiling/infiltration
+term; applied the standard 8 ft assumption, real, disclosed, for this
+single-story slab home) to a real, sane 26,897 Btuh heating / 21,741 Btuh
+cooling (≈2.3 tons) whole-house total; equipment selection found real
+ACCA-Manual-S-compatible matches (Carrier 26TPA824W003 selected, 98% of
+load, PASS); **Finalize Project** froze `calculation_snapshots` v1;
+generated and visually verified the real 28-page Summit Standard PDF
+(cover, per-system summary, orientation compass, embedded floor plan, and
+an honest "couldn't derive a real-world scale" disclosure on the Duct
+Routing page rather than a fabricated diagram); **Create New Revision**
+froze v2 with a real reason.
+
+### Cleanup
+
+Deleted 19 ad hoc `.scratch_*.mjs` DB-inspection scripts from the repo
+root (never meant to be committed). The disposable test admin account
+(`e2e-pipeline-test@summit-hvac.test`) turned out to be the resolver-of-
+record on 58 real `field_resolutions` audit rows written during the
+click-through (a real FK, `field_resolutions_resolved_by_fkey`) — deleting
+it was correctly blocked by the database rather than silently cascading
+away real audit history. Left the account in place, relabeled its
+`profiles.full_name` to disclose what it actually is
+(`"Claude (AI pipeline click-through, 2026-09-01/02 — see PHASE.md)"`),
+and disabled its login (random password + ban) so it can't be
+authenticated as going forward — an honest, permanent, non-deletable
+footnote on Jose Dominguez's real audit trail rather than a silently
+misleading generic name.
+
+### Verification
+
+`npx tsc --noEmit` clean; `npm run lint` clean (needed 3 attempts — this
+machine's documented disk-I/O contention hit ESLint's own module loading
+twice with `ETIMEDOUT`, not a real failure); `npm test` — 30 files / 428
+tests green (one intermediate run hit the same disk-I/O pattern across 5
+suites via module-import timeouts, not real regressions — confirmed by an
+immediate clean rerun); `npm run build` — clean production build.
+
+### Out of scope / untouched
+
+- `lib/pdfRoomGeometry.ts` — left exactly as found, uncommitted, not built
+  on.
+- The Licensed Review & Sign-Off step was deliberately not exercised —
+  fabricating a licensed reviewer's name/license number, even on a test
+  pass, would write a false professional attestation into a real
+  project's permanent record.

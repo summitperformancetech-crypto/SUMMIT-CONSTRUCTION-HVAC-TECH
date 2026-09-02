@@ -124,13 +124,17 @@ export function DuctRoutingCanvas({
           label: `${drawing.file_name} — ${sheet.name} (p.${sheet.page_number})`,
         });
       }
-      // Single-page image upload with no extracted sheet inventory at all
-      // (extraction predates this feature, or is still pending) still
-      // needs to be selectable so a tech can place pins on it manually -
-      // there's no sheet-name filter to apply since there's no sheet
-      // inventory to filter against.
-      if (sheets.length === 0 && drawing.file_type === "image") {
-        options.push({ drawingId: drawing.id, pageNumber: 1, label: `${drawing.file_name} (image)` });
+      // No extracted sheet inventory at all (extraction predates this
+      // feature, or the source is a single-page document a real sheet
+      // list was never generated for - e.g. a single-page magicplan-style
+      // PDF sketch) still needs to be selectable so a tech can place pins
+      // on it manually - there's no sheet-name filter to apply since
+      // there's no sheet inventory to filter against. Use the marked
+      // floor-plan page for a PDF (a real, human-confirmed fact from
+      // stage 4), falling back to page 1 for an image upload.
+      if (sheets.length === 0) {
+        const pageNumber = drawing.file_type === "pdf" ? (drawing.floor_plan_page_number ?? 1) : 1;
+        options.push({ drawingId: drawing.id, pageNumber, label: `${drawing.file_name} (p.${pageNumber})` });
       }
     }
     return options;

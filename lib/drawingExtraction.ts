@@ -304,8 +304,48 @@ export type ExtractedSheetSourceAuthority = "sealed_construction_document" | "re
 // completeness signal: if this list doesn't match what a drawing set's
 // own index/cover-sheet says it should contain, that's visible, not
 // silent.
+// Takeoff-pipeline v2, Stage 1 (sheet index - REFERENCE-DOCS/
+// summit-takeoff-pipeline-claude-code-prompt.md). Classifies every
+// reviewed page into exactly one discipline so the new drawing_sheets
+// table (supabase/migrations/20260902000000_add_takeoff_pipeline_v2.sql)
+// has real sheet-index data, and so Stage 2's scale gate and later
+// stages know which sheets are actually floor plans before doing any
+// geometric work on them. "other" is the deliberately conservative
+// default for a sheet that doesn't fit the other 9 categories (a
+// landscape plan, a survey) - not a dumping ground for genuine
+// uncertainty, which classificationConfidence exists to flag instead
+// (see collectUnresolvedItems below: a low-confidence classification is
+// UNRESOLVED, never silently accepted as whatever category was typed).
+export type ExtractedSheetClassification =
+  | "floor_plan"
+  | "elevation"
+  | "section"
+  | "window_schedule"
+  | "door_schedule"
+  | "mechanical"
+  | "detail"
+  | "spec"
+  | "cover"
+  | "other";
+
 export type ExtractedSheet = {
   name: string;
+  // Stage 1. The title-block sheet number alone (e.g. "A1.1"), split out
+  // from "name" (which may already combine number+title, e.g.
+  // "A1.1 - FLOOR PLAN") so drawing_sheets.sheet_number/sheet_title can
+  // store them separately without this app re-parsing "name" itself
+  // after the fact. Null only when the sheet genuinely shows no sheet
+  // number (rare - a cover sheet sometimes has none).
+  sheetNumber: string | null;
+  // Stage 1. The title-block sheet title alone (e.g. "FIRST FLOOR
+  // PLAN"), same split-out reasoning as sheetNumber above.
+  sheetTitle: string | null;
+  classification: ExtractedSheetClassification;
+  // 0-1. Low confidence routes to UNRESOLVED (see
+  // collectUnresolvedItems) rather than silently trusting a guessed
+  // classification - per the task's own "Sheets classified with low
+  // confidence become UNRESOLVED and are not silently skipped."
+  classificationConfidence: number;
   sourceAuthority: ExtractedSheetSourceAuthority;
   // Diagnosed 2026-08-14 against ceiling_insulation_r_value: giving the
   // model a sheets[]-vs-reason cross-check (verifyEnvelopeConflictDisclaimers
@@ -697,7 +737,7 @@ Respond with STRICT JSON only — no markdown code fences, no commentary, nothin
     "description": string | null
   },
   "sheets": [
-    { "name": string, "sourceAuthority": "sealed_construction_document" | "reference_only" | "unknown", "ceiling_insulation_callout_text": string | null, "revisionDate": string | null, "revisionNote": string | null, "frontAnchorPageEdge": "top" | "bottom" | "left" | "right" | null, "page_number": number | null, "printed_scale_text": string | null }
+    { "name": string, "sheetNumber": string | null, "sheetTitle": string | null, "classification": "floor_plan" | "elevation" | "section" | "window_schedule" | "door_schedule" | "mechanical" | "detail" | "spec" | "cover" | "other", "classificationConfidence": number, "sourceAuthority": "sealed_construction_document" | "reference_only" | "unknown", "ceiling_insulation_callout_text": string | null, "revisionDate": string | null, "revisionNote": string | null, "frontAnchorPageEdge": "top" | "bottom" | "left" | "right" | null, "page_number": number | null, "printed_scale_text": string | null }
   ],
   "building_envelope": {
     "wall_insulation_r_value": { "value": number | null, "unresolved": boolean, "reason": string | null, "source_sheet": string | null, "certainty": "documented" | "calculated" | "inferred" | "assumed" | "unverified" | "conflict" | null },
@@ -774,7 +814,7 @@ Respond with STRICT JSON only — no markdown code fences, no commentary, nothin
   "revisionConcern": string | null
 }
 
-STEP 1 — Sheet inventory. Before extracting any specific field, note every sheet you actually reviewed. For each, add one entry to "sheets": "name" exactly as printed in its title block (e.g. "A1.1", "REF-2", "C.S"); "sourceAuthority" - exactly one of "sealed_construction_document", "reference_only", "unknown", determined in this order: first, set "reference_only" if the sheet carries language stating its content is "for reference only" or "may not correspond with the other sheets in this set" (or equivalent). Otherwise, set "sealed_construction_document" ONLY if the sheet shows an actual professional (engineer/architect) seal or stamp graphic, or explicit issuance language such as "ISSUED FOR CONSTRUCTION" or "APPROVED FOR CONSTRUCTION" - do not infer this from a sheet simply looking detailed, official, or complete; most sheets in a typical residential set will NOT qualify, and that's the expected, normal outcome, not a gap. Otherwise (the common case), set "unknown". This is a real authority hierarchy for resolving conflicts between sheets (sealed_construction_document > unknown > reference_only), not a cosmetic label - see "Other rules" below for exactly how it's used. Also set "ceiling_insulation_callout_text": the verbatim text of any note printed ON THIS SPECIFIC SHEET stating a ceiling, attic, or roof insulation R-value (e.g. "R-30 MIN. INSULATION", "R-38 (MIN.) INSULATION AT CEILING/ROOF") - copied exactly as printed, or null if this sheet has no such callout. This is a plain per-sheet transcription, not a judgment about which sheet is correct - report what THIS sheet says even if you already know another sheet says something different; a downstream check compares every sheet's own callout independently, so withholding or reconciling them yourself here defeats the purpose. Also set "revisionDate": the most recent revision date or revision number, copied verbatim, but ONLY from an actual revision-specific marking - a revision table/block (often literally labeled "REVISIONS", with rows like "REV | DATE | DESCRIPTION"), a numbered revision triangle or tag near a specific change, or equivalent - e.g. "REV 2 03/15/2026". Do NOT use the sheet's ordinary issue date, plot date, or "DATE:" field in the title block for this - that field exists on every sheet regardless of whether anything was ever revised, and is a different fact (when the set was first issued, not evidence of a later change). Leave "revisionDate" null whenever there is no distinct revision-specific marking, even though the sheet obviously still has an ordinary issue date - this is the normal, expected case for a set with no post-issuance changes, not a gap to explain. And "revisionNote": a short note if this sheet shows a revision cloud (a hand-drawn or printed cloud/bubble outlining a changed area), a "SUPERSEDED" or "VOID" stamp, or any other visible sign the content was changed after initial issuance - null if none. Also set "page_number": which page number this sheet is within the uploaded document (1 = the first page you see, counting every page including cover/index sheets) - a plain mechanical count, not a judgment call; leave it null only for a single-image upload (not a multi-page PDF) or in the rare case you genuinely cannot tell which page you're looking at. Also set "printed_scale_text": the sheet's own printed scale notation, copied verbatim exactly as printed in its title block or graphic scale (e.g. "1/4\" = 1'-0\"", "3/16\"=1'-0\""), or null if this sheet shows no scale callout at all (a schedule or detail sheet with no plotted floor-plan scale, for instance) - a plain transcription, not a computation; do not calculate or estimate a scale yourself, only report what's literally printed. This list isn't just a record: every "source_sheet" you fill in below must name one of these exact sheets.
+STEP 1 — Sheet inventory. Before extracting any specific field, note every sheet you actually reviewed. For each, add one entry to "sheets": "name" exactly as printed in its title block (e.g. "A1.1", "REF-2", "C.S"); "sheetNumber" - just the sheet-number portion of the title block (e.g. "A1.1"), split out from "name" so a caller doesn't have to re-parse it (null only on the rare sheet with no printed sheet number at all, e.g. some cover sheets); "sheetTitle" - just the sheet-title portion (e.g. "FIRST FLOOR PLAN"), same split-out reasoning; "classification" - exactly one of "floor_plan", "elevation", "section", "window_schedule", "door_schedule", "mechanical", "detail", "spec", "cover", "other", based on this sheet's actual primary content (a floor plan showing room layout = "floor_plan" even if it also carries a small window schedule table in the corner; a dedicated full-page window or door schedule = "window_schedule"/"door_schedule"; a mechanical/HVAC plan = "mechanical"; an enlarged detail callout = "detail"; a written specifications page = "spec"; the set's cover/index sheet = "cover"; anything else, including a site/plot plan, a structural/framing plan, or a survey = "other" - "other" is the deliberately conservative default for a sheet that doesn't fit the other 9, not a place to put a sheet you're merely unsure about); "classificationConfidence" - a number from 0 (pure guess) to 1 (certain), reflecting how confident you actually are in the classification just given, independent of how legible the sheet is otherwise - a low number here means a human should double check the classification, so report it honestly rather than defaulting to a high number out of habit; "sourceAuthority" - exactly one of "sealed_construction_document", "reference_only", "unknown", determined in this order: first, set "reference_only" if the sheet carries language stating its content is "for reference only" or "may not correspond with the other sheets in this set" (or equivalent). Otherwise, set "sealed_construction_document" ONLY if the sheet shows an actual professional (engineer/architect) seal or stamp graphic, or explicit issuance language such as "ISSUED FOR CONSTRUCTION" or "APPROVED FOR CONSTRUCTION" - do not infer this from a sheet simply looking detailed, official, or complete; most sheets in a typical residential set will NOT qualify, and that's the expected, normal outcome, not a gap. Otherwise (the common case), set "unknown". This is a real authority hierarchy for resolving conflicts between sheets (sealed_construction_document > unknown > reference_only), not a cosmetic label - see "Other rules" below for exactly how it's used. Also set "ceiling_insulation_callout_text": the verbatim text of any note printed ON THIS SPECIFIC SHEET stating a ceiling, attic, or roof insulation R-value (e.g. "R-30 MIN. INSULATION", "R-38 (MIN.) INSULATION AT CEILING/ROOF") - copied exactly as printed, or null if this sheet has no such callout. This is a plain per-sheet transcription, not a judgment about which sheet is correct - report what THIS sheet says even if you already know another sheet says something different; a downstream check compares every sheet's own callout independently, so withholding or reconciling them yourself here defeats the purpose. Also set "revisionDate": the most recent revision date or revision number, copied verbatim, but ONLY from an actual revision-specific marking - a revision table/block (often literally labeled "REVISIONS", with rows like "REV | DATE | DESCRIPTION"), a numbered revision triangle or tag near a specific change, or equivalent - e.g. "REV 2 03/15/2026". Do NOT use the sheet's ordinary issue date, plot date, or "DATE:" field in the title block for this - that field exists on every sheet regardless of whether anything was ever revised, and is a different fact (when the set was first issued, not evidence of a later change). Leave "revisionDate" null whenever there is no distinct revision-specific marking, even though the sheet obviously still has an ordinary issue date - this is the normal, expected case for a set with no post-issuance changes, not a gap to explain. And "revisionNote": a short note if this sheet shows a revision cloud (a hand-drawn or printed cloud/bubble outlining a changed area), a "SUPERSEDED" or "VOID" stamp, or any other visible sign the content was changed after initial issuance - null if none. Also set "page_number": which page number this sheet is within the uploaded document (1 = the first page you see, counting every page including cover/index sheets) - a plain mechanical count, not a judgment call; leave it null only for a single-image upload (not a multi-page PDF) or in the rare case you genuinely cannot tell which page you're looking at. Also set "printed_scale_text": the sheet's own printed scale notation, copied verbatim exactly as printed in its title block or graphic scale (e.g. "1/4\" = 1'-0\"", "3/16\"=1'-0\""), or null if this sheet shows no scale callout at all (a schedule or detail sheet with no plotted floor-plan scale, for instance) - a plain transcription, not a computation; do not calculate or estimate a scale yourself, only report what's literally printed. This list isn't just a record: every "source_sheet" you fill in below must name one of these exact sheets.
 
 ${buildOrientationStep2(knownOrientation)}
 
@@ -902,7 +942,15 @@ export function detectUnambiguousFloorPlanPage(
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-export function collectUnresolvedItems(extraction: DrawingExtraction): string[] {
+// confidenceThreshold mirrors organizations.extraction_confidence_threshold
+// (supabase/migrations/20260902000000_add_takeoff_pipeline_v2.sql,
+// default 0.75) - kept as a plain parameter rather than a DB lookup so
+// this function stays pure; the caller (app/api/drawings/extract/route.ts)
+// passes the project's real org setting when it has it.
+export function collectUnresolvedItems(
+  extraction: DrawingExtraction,
+  confidenceThreshold = 0.75,
+): string[] {
   const items: string[] = [];
 
   if (!extraction.orientation?.detected) {
@@ -1007,6 +1055,27 @@ export function collectUnresolvedItems(extraction: DrawingExtraction): string[] 
   if (extraction.revisionConcern) {
     items.push(`revision concern: ${extraction.revisionConcern}`);
   }
+
+  // Takeoff-pipeline v2, Stage 1 ("Sheets classified with low confidence
+  // become UNRESOLVED and are not silently skipped") - per-sheet, not a
+  // single summary item, since which specific sheet needs a human look
+  // is exactly the information a reviewer needs here (unlike the
+  // window-schedule summary above, where every row shares one standing
+  // caveat).
+  (extraction.sheets ?? []).forEach((sheet) => {
+    // Defensive: a sheet entry from before this field existed (read back
+    // from drawings.extracted_data on an old, unmodified record) has no
+    // classificationConfidence at runtime even though the type says it's
+    // required - same "historical data genuinely doesn't have this key"
+    // situation this file already handles elsewhere with `?? []`/optional
+    // chaining, just one level deeper (inside an existing array's items
+    // rather than the array field itself).
+    if (sheet.classificationConfidence != null && sheet.classificationConfidence < confidenceThreshold) {
+      items.push(
+        `sheet:${sheet.name} - classified as "${sheet.classification}" at ${sheet.classificationConfidence.toFixed(2)} confidence, below the ${confidenceThreshold} threshold`,
+      );
+    }
+  });
 
   return items;
 }

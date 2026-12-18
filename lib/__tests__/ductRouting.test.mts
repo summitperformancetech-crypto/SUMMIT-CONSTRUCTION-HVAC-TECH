@@ -559,6 +559,10 @@ describe("resolveRoomPositionSource", () => {
       sheets: [
         {
           name: "A1.1",
+          sheetNumber: "A1.1",
+          sheetTitle: null,
+          classification: "floor_plan",
+          classificationConfidence: 1,
           sourceAuthority: "unknown",
           ceiling_insulation_callout_text: null,
           revisionDate: null,

@@ -74,18 +74,28 @@
 //   - explicit `name` rule in the extraction prompt (STEP 3) as the
 //     fallback for non-vector / image uploads.
 //   - STAIRS-class rooms with no legible label run.
-import { createRequire } from "node:module";
-
-// pdfjs-dist ships an ESM build; load it through require.resolve so the
-// exact legacy entry resolves the same way in dev and on the server
-// bundle (this matches lib/pdfTextExtraction.ts's own approach).
+// pdfjs-dist ships an ESM build; the legacy entry (not the main one,
+// which assumes browser APIs - Worker, DOMMatrix - unavailable in
+// Node) is loaded by a plain literal dynamic import. Previously went
+// through createRequire(...).resolve(...) first, on the theory that it
+// would "resolve the exact legacy entry the same way in dev and on the
+// server bundle" - diagnosed wrong building this module into
+// app/api/drawings/extract/route.ts for the first time (takeoff-
+// pipeline v2): pdfjs-dist has no package.json "exports" map, so the
+// subpath resolves identically either way in plain Node, but
+// Turbopack's production build cannot statically trace a
+// require.resolve()-computed import() specifier at all ("server
+// relative imports are not implemented yet") and separately refuses to
+// mark it external (its own externalization path goes through
+// require(), which fails on this ESM-only file: "would result in an
+// error in Node.js"). A literal string dynamic import is what
+// Turbopack's bundler actually expects and resolves correctly.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let pdfjsPromise: Promise<any> | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function loadPdfjs(): Promise<any> {
   if (!pdfjsPromise) {
-    const req = createRequire(import.meta.url);
-    pdfjsPromise = import(req.resolve("pdfjs-dist/legacy/build/pdf.mjs"));
+    pdfjsPromise = import("pdfjs-dist/legacy/build/pdf.mjs");
   }
   return pdfjsPromise;
 }

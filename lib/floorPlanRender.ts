@@ -61,6 +61,71 @@ export function getEffectivePageSize(page: { getSize: () => { width: number; hei
   return angle === 90 || angle === 270 ? { width: raw.height, height: raw.width } : raw;
 }
 
+export type NormBoxSimple = { x0: number; y0: number; x1: number; y1: number };
+
+// Renders a high-resolution crop of one page region, for isolated OCR -
+// far more reliable than reading an entire dense sheet at once (see
+// lib/pdfRoomGeometry.ts's file header, and the takeoff-pipeline-v2
+// task's Stage 1/2/6 "OCR one generous crop" steps). bboxNorm is
+// normalized [0,1] page space, the exact convention
+// lib/pdfRoomGeometry.ts's NormSegment/TextRun already use - a bbox
+// derived from that module's output passes straight through.
+// deviceScaleFactor (not a PDF-viewer zoom fragment - see this file's
+// own header note on why "#zoom=page-fit" is unreliable) renders at
+// `zoom`x pixel density while clip coordinates stay in the same CSS
+// pixel space as renderPdfPageToPngDataUri's viewport - the standard
+// Puppeteer way to get a sharp crop without touching the PDF viewer's
+// own layout.
+export async function renderPdfPageCropToPngDataUri(
+  pdfBytes: Buffer,
+  pageNumber: number,
+  bboxNorm: NormBoxSimple,
+  opts: { padNorm?: number; zoom?: number } = {},
+): Promise<string> {
+  const pad = opts.padNorm ?? 0.02;
+  const zoom = opts.zoom ?? 3;
+
+  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pageIndex = pageNumber - 1;
+  if (pageIndex < 0 || pageIndex >= pdfDoc.getPageCount()) {
+    throw new Error(`Page ${pageNumber} does not exist in this PDF (it has ${pdfDoc.getPageCount()} pages).`);
+  }
+  const { width, height } = getEffectivePageSize(pdfDoc.getPage(pageIndex));
+  const viewportWidth = Math.min(Math.round((width / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
+  const viewportHeight = Math.min(Math.round((height / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
+
+  const clipX0 = Math.max(0, (bboxNorm.x0 - pad) * viewportWidth);
+  const clipY0 = Math.max(0, (bboxNorm.y0 - pad) * viewportHeight);
+  const clipX1 = Math.min(viewportWidth, (bboxNorm.x1 + pad) * viewportWidth);
+  const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
+  const clipWidth = Math.max(1, clipX1 - clipX0);
+  const clipHeight = Math.max(1, clipY1 - clipY0);
+
+  const tmpDir = await mkdtemp(join(tmpdir(), "summit-floorplan-crop-"));
+  const tmpPdfPath = join(tmpDir, "drawing.pdf");
+  await writeFile(tmpPdfPath, pdfBytes);
+
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage();
+    await page.setViewport({ width: viewportWidth, height: viewportHeight, deviceScaleFactor: zoom });
+    await page.goto(`file://${tmpPdfPath}#toolbar=0&navpanes=0&page=${pageNumber}`, {
+      waitUntil: "networkidle0",
+      timeout: 30000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const screenshotBase64 = await page.screenshot({
+      encoding: "base64",
+      clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+    });
+    return `data:image/png;base64,${screenshotBase64}`;
+  } finally {
+    await browser?.close();
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function renderPdfPageToPngDataUri(pdfBytes: Buffer, pageNumber: number): Promise<string> {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pageIndex = pageNumber - 1;

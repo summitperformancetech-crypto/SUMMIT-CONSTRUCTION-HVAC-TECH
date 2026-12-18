@@ -24,6 +24,17 @@ import {
 import { resolveOrientation } from "@/lib/orientation";
 import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
+import { PDFDocument } from "pdf-lib";
+import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
+import { renderPdfPageCropToPngDataUri } from "@/lib/floorPlanRender";
+import {
+  ratioFromStatedScaleText,
+  detectScaleBarCandidate,
+  ratioFromScaleBarCandidate,
+  detectDimensionCheckCandidate,
+  ratioFromDimensionCheckCandidate,
+  computeScaleGate,
+} from "@/lib/scaleGate";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
 // took 222.5s (diagnosed 2026-08-14 verifying the switch to streaming
@@ -62,6 +73,211 @@ const IMAGE_MEDIA_TYPE_BY_EXTENSION: Record<string, SupportedImageMediaType> = {
 function imageMediaTypeFromFileName(fileName: string): SupportedImageMediaType | null {
   const extension = fileName.split(".").pop()?.toLowerCase();
   return extension ? (IMAGE_MEDIA_TYPE_BY_EXTENSION[extension] ?? null) : null;
+}
+
+// Takeoff-pipeline v2, Stage 1: a sheet with at least this many real
+// vector line segments (parsePageSegments - pdfjs's own operator list,
+// not an estimate) is vector-rich; a scanned/flattened page embedded as
+// a single raster image XObject carries near-zero stroke/curve
+// geometry (see docs/extraction-pipeline-audit.md STEP 0's own check:
+// both local reference PDFs, genuinely raster, had "~1 embedded image
+// XObject plus a handful of ops" - effectively 0). 50 sits far below
+// any real CAD-exported sheet (Schneider: ~40,046) and far above that
+// near-zero raster floor, so it isn't a knife-edge threshold between
+// two close real populations.
+const VECTOR_CONTENT_SEGMENT_THRESHOLD = 50;
+
+// A tiny, isolated OCR read of one cropped page region (far more
+// reliable than reading the whole dense sheet - see
+// lib/pdfRoomGeometry.ts's file header and this task's own Stage 1/2/6
+// "OCR one generous crop" steps). Uses the Anthropic vision API itself
+// as the OCR engine, matching this app's existing practice of never
+// depending on a separate OCR library/binary. Returns "" (never throws)
+// on any failure - every caller treats a blank/unreadable OCR result as
+// "this candidate didn't pan out," not a fatal error, same standard as
+// every other best-effort block in this file.
+async function ocrCropText(anthropic: Anthropic, pngDataUri: string): Promise<string> {
+  try {
+    const base64 = pngDataUri.slice(pngDataUri.indexOf(",") + 1);
+    const message = await anthropic.messages.create({
+      model: "claude-sonnet-4-6",
+      max_tokens: 200,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
+            {
+              type: "text",
+              text: "This is a small, isolated crop from one architectural drawing sheet. Reply with ONLY the exact text visible in this image, verbatim, character for character - no commentary, no markdown. If no legible text is visible, reply with exactly: NONE",
+            },
+          ],
+        },
+      ],
+    });
+    const textBlock = message.content.find((block) => block.type === "text");
+    const text = textBlock && "text" in textBlock ? textBlock.text.trim() : "";
+    return text === "NONE" ? "" : text;
+  } catch (err) {
+    console.error("ocrCropText failed", err);
+    return "";
+  }
+}
+
+// Takeoff-pipeline v2, Stages 1-2: classify every page into
+// drawing_sheets, and run the scale gate for every floor-plan sheet.
+// Best-effort end to end (same standard as the floor-plan auto-detect
+// block below it) - a failure anywhere in here leaves the drawing's own
+// extraction (already saved by the caller) untouched; a human simply
+// sees no sheet-index/scale-gate rows for this drawing yet, not a
+// failed upload.
+async function runSheetIndexAndScaleGate(params: {
+  supabase: Awaited<ReturnType<typeof createClient>>;
+  anthropic: Anthropic;
+  drawingId: string;
+  projectId: string;
+  fileBuffer: Buffer;
+  isPdf: boolean;
+  extraction: DrawingExtraction;
+  extractionRunId: string | null;
+  extractedAt: string;
+}): Promise<{ sheetIds: string[]; floorPlanCount: number; confirmedScaleCount: number; unresolvedScaleCount: number }> {
+  const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
+  const sheetIds: string[] = [];
+  let floorPlanCount = 0;
+  let confirmedScaleCount = 0;
+  let unresolvedScaleCount = 0;
+
+  const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
+  const sheetsByPage = new Map<number, (typeof extraction.sheets extends (infer U)[] | undefined ? U : never)>();
+  for (const sheet of extraction.sheets ?? []) {
+    // A single-image upload's sheet entry has page_number null by
+    // design (see buildExtractionPrompt's STEP 1) - treat it as page 1,
+    // the only page an image upload ever has.
+    const pageIndex = sheet.page_number ?? (isPdf ? null : 1);
+    if (pageIndex != null) sheetsByPage.set(pageIndex, sheet);
+  }
+
+  for (let pageIndex = 1; pageIndex <= pageCount; pageIndex++) {
+    const sheet = sheetsByPage.get(pageIndex);
+
+    let parsed: ParsedPage | null = null;
+    let hasVectorContent = false;
+    if (isPdf) {
+      try {
+        parsed = await parsePageSegments(fileBuffer, pageIndex);
+        hasVectorContent = parsed.segments.length >= VECTOR_CONTENT_SEGMENT_THRESHOLD;
+      } catch (err) {
+        console.error("parsePageSegments failed", drawingId, pageIndex, err);
+      }
+    }
+
+    const { data: sheetRow, error: sheetInsertError } = await supabase
+      .from("drawing_sheets")
+      .insert({
+        project_id: projectId,
+        file_id: drawingId,
+        page_index: pageIndex,
+        sheet_number: sheet?.sheetNumber ?? null,
+        sheet_title: sheet?.sheetTitle ?? null,
+        // revision (a bare revision NUMBER/letter) has no dedicated
+        // extraction field today, only revisionDate/revisionNote (see
+        // ExtractedSheet) - left null rather than overloading
+        // revisionNote into it; a real fix is adding an explicit
+        // "revision" field to STEP 1's schema, out of scope for this
+        // pass.
+        revision: null,
+        revision_date: sheet?.revisionDate ?? null,
+        classification: sheet?.classification ?? "other",
+        classification_confidence: sheet?.classificationConfidence ?? null,
+        has_vector_content: isPdf ? hasVectorContent : false,
+        extraction_method: "vision",
+        extraction_run_id: extractionRunId,
+        extracted_at: extractedAt,
+      })
+      .select("id")
+      .single();
+
+    if (sheetInsertError || !sheetRow) {
+      console.error("drawing_sheets insert failed", drawingId, pageIndex, sheetInsertError?.message);
+      continue;
+    }
+    sheetIds.push(sheetRow.id);
+
+    if (sheet?.classification !== "floor_plan") continue;
+    floorPlanCount += 1;
+
+    const statedScaleText = sheet.printed_scale_text ?? null;
+    const statedTextIsNts = statedScaleText != null && /\bN\.?T\.?S\.?\b|not to scale/i.test(statedScaleText);
+    const statedRatio = ratioFromStatedScaleText(statedScaleText);
+
+    let scaleBarRatio: number | null = null;
+    let dimensionCheckRatio: number | null = null;
+    let dimensionCheckBbox: { x0: number; y0: number; x1: number; y1: number } | null = null;
+
+    // Methods 2/3 both need real vector line geometry to locate a
+    // candidate - not attempted on a raster-only sheet (no geometric
+    // sanity check is possible there yet; see the task's own Stage 3
+    // note that raster coordinates always need one). A raster-only
+    // floor plan with only a stated scale therefore stays unresolved
+    // (computeScaleGate requires >=2 independent methods) until a
+    // raster-specific second method exists - a known, honest gap, not
+    // a silent pass.
+    if (parsed) {
+      const textRuns = findTextRuns(parsed.segments);
+
+      const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
+      if (scaleBarCandidate) {
+        try {
+          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, scaleBarCandidate.endLabelCropNorm);
+          const ocrText = await ocrCropText(anthropic, crop);
+          if (ocrText) {
+            scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+          }
+        } catch (err) {
+          console.error("scale-bar crop/OCR failed", drawingId, pageIndex, err);
+        }
+      }
+
+      const dimensionCandidate = detectDimensionCheckCandidate(parsed.segments, textRuns);
+      if (dimensionCandidate) {
+        dimensionCheckBbox = dimensionCandidate.labelCropNorm;
+        try {
+          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, dimensionCandidate.labelCropNorm);
+          const ocrText = await ocrCropText(anthropic, crop);
+          if (ocrText) {
+            dimensionCheckRatio = ratioFromDimensionCheckCandidate(dimensionCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+          }
+        } catch (err) {
+          console.error("dimension-check crop/OCR failed", drawingId, pageIndex, err);
+        }
+      }
+    }
+
+    const gate = computeScaleGate({ stated: statedRatio, scaleBar: scaleBarRatio, dimensionCheck: dimensionCheckRatio, statedTextIsNts });
+    if (gate.status === "confirmed") confirmedScaleCount += 1;
+    else unresolvedScaleCount += 1;
+
+    const { error: calibrationError } = await supabase.from("sheet_scale_calibrations").insert({
+      project_id: projectId,
+      sheet_id: sheetRow.id,
+      stated_scale_text: statedScaleText,
+      stated_ratio: statedRatio,
+      scale_bar_ratio: scaleBarRatio,
+      dimension_check_ratio: dimensionCheckRatio,
+      dimension_check_source_bbox: dimensionCheckBbox,
+      agreed_ratio: gate.agreedRatio,
+      max_disagreement_pct: gate.maxDisagreementPct,
+      status: gate.status,
+      extraction_run_id: extractionRunId,
+      extracted_at: extractedAt,
+    });
+    if (calibrationError) {
+      console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
+    }
+  }
+
+  return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount };
 }
 
 function stripJsonFences(text: string): string {
@@ -120,9 +336,9 @@ export async function POST(request: Request) {
   // already uses) don't support intercardinal values.
   const { data: projectRow } = await supabase
     .from("projects")
-    .select("building_front_faces")
+    .select("building_front_faces, org_id")
     .eq("id", drawing.project_id)
-    .maybeSingle<{ building_front_faces: Compass8 | null }>();
+    .maybeSingle<{ building_front_faces: Compass8 | null; org_id: string }>();
 
   let knownOrientation: KnownBuildingOrientation | null = null;
   const buildingFrontFaces = projectRow?.building_front_faces ?? null;
@@ -131,6 +347,45 @@ export async function POST(request: Request) {
     // TypeScript can't infer that from the runtime check (same pattern
     // already used in building-orientation-section.tsx).
     knownOrientation = resolveOrientation(buildingFrontFaces) as KnownBuildingOrientation;
+  }
+
+  // Takeoff-pipeline v2, Stage 9's org-configurable review threshold
+  // (organizations.extraction_confidence_threshold, migration
+  // 20260902000000_add_takeoff_pipeline_v2.sql) - fetched here so
+  // collectUnresolvedItems below uses the project's real org setting,
+  // not collectUnresolvedItems's own 0.75 fallback default. Best-effort:
+  // a failed lookup falls back to that same default rather than failing
+  // the whole extraction over a review-threshold read.
+  let extractionConfidenceThreshold = 0.75;
+  if (projectRow?.org_id) {
+    const { data: orgRow } = await supabase
+      .from("organizations")
+      .select("extraction_confidence_threshold")
+      .eq("id", projectRow.org_id)
+      .maybeSingle<{ extraction_confidence_threshold: number }>();
+    if (orgRow?.extraction_confidence_threshold != null) {
+      extractionConfidenceThreshold = orgRow.extraction_confidence_threshold;
+    }
+  }
+
+  // Takeoff-pipeline v2, Stage 1's extraction_runs row - one per
+  // extraction, FK'd from drawing_sheets/sheet_scale_calibrations/
+  // wall_segments/opening_detections below so every geometric fact this
+  // pipeline writes traces back to the run that produced it. Best-effort
+  // (same standard as drawing_extraction_history further down) - a
+  // failed insert here leaves extractionRunId null, which every FK below
+  // accepts (nullable), rather than failing the whole extraction over an
+  // audit row.
+  let extractionRunId: string | null = null;
+  try {
+    const { data: runRow } = await supabase
+      .from("extraction_runs")
+      .insert({ project_id: drawing.project_id, pipeline_version: "takeoff-v2.0", status: "running" })
+      .select("id")
+      .single();
+    extractionRunId = runRow?.id ?? null;
+  } catch (err) {
+    console.error("extraction_runs insert failed", drawingId, err);
   }
 
   const isPdf = drawing.file_type === "pdf";
@@ -384,7 +639,7 @@ export async function POST(request: Request) {
     }
   }
 
-  const unresolvedItems = collectUnresolvedItems(extraction);
+  const unresolvedItems = collectUnresolvedItems(extraction, extractionConfidenceThreshold);
   // Shared between the drawings update and the history insert below so
   // both rows agree on exactly when this extraction completed, rather
   // than two independent now() calls a few milliseconds apart.
@@ -455,6 +710,53 @@ export async function POST(request: Request) {
   });
   if (historyError) {
     console.error("drawing_extraction_history insert failed", drawingId, historyError.message);
+  }
+
+  // Takeoff-pipeline v2, Stages 1-2: sheet index + scale gate. Runs
+  // after the drawing's own extraction is already safely saved above -
+  // a failure anywhere in here is logged, not surfaced, same standard
+  // as the two best-effort blocks above it.
+  let stageOneTwoSummary: {
+    sheetIds: string[];
+    floorPlanCount: number;
+    confirmedScaleCount: number;
+    unresolvedScaleCount: number;
+  } | null = null;
+  try {
+    stageOneTwoSummary = await runSheetIndexAndScaleGate({
+      supabase,
+      anthropic,
+      drawingId,
+      projectId: drawing.project_id,
+      fileBuffer,
+      isPdf,
+      extraction,
+      extractionRunId,
+      extractedAt: extractionCompletedAt,
+    });
+  } catch (err) {
+    console.error("runSheetIndexAndScaleGate failed", drawingId, err);
+  }
+
+  if (extractionRunId) {
+    const { error: runUpdateError } = await supabase
+      .from("extraction_runs")
+      .update({
+        status: stageOneTwoSummary ? "completed" : "failed",
+        finished_at: new Date().toISOString(),
+        sheet_ids: stageOneTwoSummary?.sheetIds ?? [],
+        summary: stageOneTwoSummary
+          ? {
+              floor_plan_count: stageOneTwoSummary.floorPlanCount,
+              confirmed_scale_count: stageOneTwoSummary.confirmedScaleCount,
+              unresolved_scale_count: stageOneTwoSummary.unresolvedScaleCount,
+            }
+          : null,
+      })
+      .eq("id", extractionRunId);
+    if (runUpdateError) {
+      console.error("extraction_runs update failed", drawingId, runUpdateError.message);
+    }
   }
 
   return NextResponse.json({ extraction, unresolvedItems });

@@ -14,6 +14,7 @@ import {
   type ExtractedEnvelope,
   type ExtractedRoom,
   type ExtractedField,
+  type ExtractedSheet,
 } from "../drawingExtraction";
 
 function resolvedField<T>(value: T | null = null): ExtractedField<T> {
@@ -288,5 +289,56 @@ describe("deriveFloorAreaFromPageDimensions", () => {
     );
     const items = collectUnresolvedItems(extraction);
     expect(items.some((i) => i.startsWith("room[0].floor_area"))).toBe(false);
+  });
+});
+
+function baseSheet(overrides: Partial<ExtractedSheet> = {}): ExtractedSheet {
+  return {
+    name: "A1.1",
+    sheetNumber: "A1.1",
+    sheetTitle: "FLOOR PLAN",
+    classification: "floor_plan",
+    classificationConfidence: 0.95,
+    sourceAuthority: "unknown",
+    ceiling_insulation_callout_text: null,
+    revisionDate: null,
+    revisionNote: null,
+    frontAnchorPageEdge: null,
+    page_number: 1,
+    printed_scale_text: null,
+    ...overrides,
+  };
+}
+
+describe("collectUnresolvedItems - Stage 1 sheet classification confidence", () => {
+  it("does not flag a sheet classified above the default threshold", () => {
+    const extraction = { ...baseExtraction([]), sheets: [baseSheet({ classificationConfidence: 0.9 })] };
+    expect(collectUnresolvedItems(extraction)).toEqual([]);
+  });
+
+  it("flags a sheet classified below the default threshold (0.75)", () => {
+    const extraction = { ...baseExtraction([]), sheets: [baseSheet({ classificationConfidence: 0.5 })] };
+    const items = collectUnresolvedItems(extraction);
+    expect(items).toEqual([
+      'sheet:A1.1 - classified as "floor_plan" at 0.50 confidence, below the 0.75 threshold',
+    ]);
+  });
+
+  it("respects a custom org-configured threshold", () => {
+    const extraction = { ...baseExtraction([]), sheets: [baseSheet({ classificationConfidence: 0.6 })] };
+    expect(collectUnresolvedItems(extraction, 0.5)).toEqual([]);
+    expect(collectUnresolvedItems(extraction, 0.7).length).toBe(1);
+  });
+
+  it("is a no-op when sheets is absent (historical extraction, pre-Stage-1)", () => {
+    const extraction = baseExtraction([]);
+    expect(collectUnresolvedItems(extraction)).toEqual([]);
+  });
+
+  it("does not crash on a historical sheet entry missing classificationConfidence entirely", () => {
+    const legacySheet = { ...baseSheet(), classificationConfidence: undefined } as unknown as ExtractedSheet;
+    const extraction = { ...baseExtraction([]), sheets: [legacySheet] };
+    expect(() => collectUnresolvedItems(extraction)).not.toThrow();
+    expect(collectUnresolvedItems(extraction)).toEqual([]);
   });
 });

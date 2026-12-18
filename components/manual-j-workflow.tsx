@@ -29,7 +29,7 @@ import {
 } from "@/lib/fieldResolutions";
 import { applyOrientationTransform } from "@/lib/orientation";
 import { inferRoomTypeFromName, computeLocalExhaustRequirement } from "@/lib/localExhaust";
-import { buildEnvelopeAndRoomsForApply } from "@/lib/extractionApply";
+import { buildEnvelopeAndRoomsForApply, orderDrawingsForApply } from "@/lib/extractionApply";
 import { proposeZoning } from "@/lib/zoning";
 import { proposeRoomPins, proposeMechanicalPins } from "@/lib/pinPlacement";
 import { evaluateEquipment, rankEquipment } from "@/lib/manualS";
@@ -1325,8 +1325,17 @@ export const ManualJWorkflow = forwardRef<
     }
   }
 
-  // FIX-PIPELINE stage-6 auto-apply: fetch the completed floor-plan
-  // drawing + resolutions and run applyExtractedData with no button.
+  // FIX-PIPELINE stage-6 auto-apply: fetch every completed drawing +
+  // resolutions and run applyExtractedData once per drawing, with no
+  // button. Every completed drawing with real data gets applied - not just
+  // the one marked as the floor plan (or, absent that, whichever happened
+  // to be uploaded first) - a project with a site plan, a floor plan, and
+  // a separate duct diagram uploaded as three files previously had two of
+  // those three silently discarded. applyExtractedData's own "rooms
+  // already exist" branch (match by name, fill/update) already handles a
+  // second and third pass safely - this just stops calling it only once.
+  // See lib/extractionApply.ts's orderDrawingsForApply for why the
+  // floor-plan-marked drawing (when one exists) goes first.
   async function autoApplyExtractionImpl(): Promise<{ error: string | null }> {
     const supabase = createClient();
     const [{ data: drawings }, { data: resolutionRows }] = await Promise.all([
@@ -1340,13 +1349,24 @@ export const ManualJWorkflow = forwardRef<
         >(),
       supabase.from("field_resolutions").select(FIELD_RESOLUTION_COLUMNS).eq("project_id", projectId).returns<FieldResolution[]>(),
     ]);
-    const list = drawings ?? [];
-    const fp = list.find((d) => d.floor_plan_page_number != null) ?? list[0];
-    if (!fp || !fp.extracted_data) return { error: "No completed drawing extraction to apply yet." };
-    const built = buildEnvelopeAndRoomsForApply(fp, resolutionRows ?? [], projectId);
-    if (!built) return { error: "Could not read the drawing extraction." };
-    const result = await applyExtractedDataImpl(built.envelope, built.rooms);
-    return { error: result.error };
+    const applicable = orderDrawingsForApply(drawings ?? []);
+    if (applicable.length === 0) return { error: "No completed drawing extraction to apply yet." };
+
+    const errors: string[] = [];
+    for (const drawing of applicable) {
+      const built = buildEnvelopeAndRoomsForApply(drawing, resolutionRows ?? [], projectId);
+      if (!built) {
+        errors.push(`Could not read the extraction for drawing ${drawing.id}.`);
+        continue;
+      }
+      const result = await applyExtractedDataImpl(built.envelope, built.rooms);
+      if (result.error) {
+        errors.push(result.error);
+        continue;
+      }
+      await supabase.from("drawings").update({ applied_to_field_data: true }).eq("id", drawing.id);
+    }
+    return { error: errors.length > 0 ? errors.join("; ") : null };
   }
 
   // FIX-PIPELINE stage 7 auto-propose: proposeZoning against this

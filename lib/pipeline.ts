@@ -245,10 +245,14 @@ export function drawingsExitGate(i: PipelineInput): GateResult {
   const notDone = i.drawings.filter((d) => d.extraction_status !== "completed");
   if (notDone.length > 0)
     blockers.push(`${notDone.length} drawing(s) are still extracting or have failed extraction.`);
-  const floorPlans = i.drawings.filter((d) => d.floor_plan_page_number != null);
-  if (floorPlans.length === 0) blockers.push("No drawing has been marked as the floor-plan page.");
-  else if (floorPlans.length > 1)
-    blockers.push("More than one drawing is marked as the floor-plan page - exactly one is required.");
+  // Which page renders as "the floor plan" in the report (and defaults the
+  // duct-pin canvas's sheet) isn't needed to populate rooms/envelope data -
+  // every completed drawing gets applied regardless (see
+  // lib/extractionApply.ts's orderDrawingsForApply). That choice only
+  // matters for the report image itself, so it's required at Finalize
+  // (finalizeExitGate below), not here - a project with several uploaded
+  // sheets shouldn't be stuck on this pick before it can even see its
+  // rooms.
   return { met: blockers.length === 0, blockers, progressed: true };
 }
 
@@ -432,8 +436,34 @@ export function ventilationExitGate(i: PipelineInput, rk: ReadonlySet<string>): 
   return { met: blockers.length === 0, blockers, progressed: true };
 }
 
+// Moved here from drawingsExitGate (stage 4) - which page renders as "the
+// floor plan" in the report only matters for the report itself, never for
+// populating rooms/envelope data (every completed drawing gets applied
+// regardless of this pick - see lib/extractionApply.ts's
+// orderDrawingsForApply). Requiring it as early as stage 4 blocked a
+// project with several uploaded sheets from even seeing its rooms.
+//
+// A standalone function (not inlined into finalizeExitGate) because it has
+// to be checked in two places that can't share one GateResult: it's part
+// of finalizeExitGate's own blockers (so stage 13 shows it, and
+// app/api/projects/[id]/finalize's collectBlockers surfaces it), but it
+// also has to be folded directly into computePipelineState's canFinalize
+// below - finalizeExitGate's own exitGateMet can't gate canFinalize (see
+// that computation's comment: it excludes the "finalize" stage entirely to
+// avoid the circularity of finalized_at gating whether you're allowed to
+// finalize). This is the one real precondition Finalize has that isn't
+// finalized_at/latestSnapshotVersion (which are outcomes of finalizing, not
+// preconditions for it), so it needs to reach canFinalize independently.
+export function floorPlanPageBlockers(i: PipelineInput): string[] {
+  const floorPlans = i.drawings.filter((d) => d.floor_plan_page_number != null);
+  if (floorPlans.length === 0) return ["No drawing has been marked as the floor-plan page."];
+  if (floorPlans.length > 1)
+    return ["More than one drawing is marked as the floor-plan page - exactly one is required."];
+  return [];
+}
+
 export function finalizeExitGate(i: PipelineInput): GateResult {
-  const blockers: string[] = [];
+  const blockers: string[] = [...floorPlanPageBlockers(i)];
   if (i.project.finalized_at == null) blockers.push("The project has not been Finalized.");
   if (i.latestSnapshotVersion == null) blockers.push("No calculation snapshot has been frozen.");
   return { met: blockers.length === 0, blockers, progressed: i.project.finalized_at != null };
@@ -506,7 +536,8 @@ export function computePipelineState(input: PipelineInput): PipelineState {
 
   const nonFinalize = PIPELINE_STAGES.filter((s) => s !== "finalize");
   const allPriorComplete = nonFinalize.every((s) => stages[s].exitGateMet);
-  const canFinalize = allPriorComplete && outstandingProposalList.length === 0;
+  const canFinalize =
+    allPriorComplete && outstandingProposalList.length === 0 && floorPlanPageBlockers(input).length === 0;
 
   return {
     stages,

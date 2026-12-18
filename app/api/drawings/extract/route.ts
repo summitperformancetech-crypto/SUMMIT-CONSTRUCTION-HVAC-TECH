@@ -16,6 +16,7 @@ import {
   sheetsNeedingInsulationCalloutFollowUp,
   buildFollowUpPrompt,
   mergeFollowUpResponse,
+  detectUnambiguousFloorPlanPage,
   type DrawingExtraction,
   type FollowUpResponse,
   type KnownBuildingOrientation,
@@ -405,6 +406,34 @@ export async function POST(request: Request) {
 
   if (updateError) {
     return NextResponse.json({ error: updateError.message }, { status: 500 });
+  }
+
+  // Auto-detect the floor-plan page when it's genuinely unambiguous across
+  // the whole project (this drawing plus every other completed one) - see
+  // detectUnambiguousFloorPlanPage's own comment. Never overrides an
+  // existing human pick; best-effort only, same standard as the follow-up
+  // call above - a failure here doesn't undo the extraction that already
+  // succeeded.
+  try {
+    const { data: siblingRows } = await supabase
+      .from("drawings")
+      .select("id, extracted_data, floor_plan_page_number")
+      .eq("project_id", drawing.project_id)
+      .eq("extraction_status", "completed")
+      .neq("id", drawingId)
+      .returns<{ id: string; extracted_data: DrawingExtraction | null; floor_plan_page_number: number | null }[]>();
+    const candidate = detectUnambiguousFloorPlanPage(
+      { drawingId, extractedData: extraction },
+      siblingRows ?? [],
+    );
+    if (candidate) {
+      await supabase
+        .from("drawings")
+        .update({ floor_plan_page_number: candidate.pageNumber })
+        .eq("id", candidate.drawingId);
+    }
+  } catch (err) {
+    console.error("floor-plan auto-detect failed", drawingId, err);
   }
 
   // Phase 2 data-integrity requirement (see migration

@@ -839,6 +839,69 @@ Other rules:
 - Output ONLY the JSON object described above.`;
 }
 
+// -----------------------------------------------------------------------
+// Floor-plan-page auto-detection
+// -----------------------------------------------------------------------
+//
+// Which page renders as "the floor plan" in the final report only needs a
+// human pick when it's genuinely ambiguous (a floor plan AND a separate
+// enlarged detail sheet both showing room geometry, or more than one
+// uploaded drawing with rooms). The common case - a single-page upload, or
+// a multi-sheet set where exactly one sheet actually has room data - has
+// only one sensible answer and shouldn't need asking. See
+// lib/pipeline.ts's floorPlanPageBlockers for where a human pick is still
+// required when this can't decide.
+
+export type FloorPlanCandidate = { drawingId: string; pageNumber: number };
+
+// A "page" with real room geometry - the natural signal for "this is (or
+// contains) the floor plan." A multi-sheet document (sheets[] populated,
+// each room tagged with which sheet it came from) resolves per-sheet; a
+// single-page upload with no sheet metadata at all (a plain image, or an
+// extraction that predates the sheets[] field) is treated as one page (1)
+// whenever it has any rooms.
+function roomBearingPageNumbers(data: DrawingExtraction): number[] {
+  if (data.rooms.length === 0) return [];
+  const sheets = data.sheets ?? [];
+  if (sheets.length === 0) return [1];
+  const pageNumbers = new Set<number>();
+  for (const room of data.rooms) {
+    const sheet = sheets.find((s) => s.name === room.source_sheet);
+    if (sheet?.page_number != null) pageNumbers.add(sheet.page_number);
+  }
+  return [...pageNumbers];
+}
+
+// Called right after an extraction completes. `siblings` is every OTHER
+// completed drawing already in the project (the one just extracted isn't
+// in the DB with its final extracted_data yet at that point, so it's
+// passed separately). Returns the single unambiguous floor-plan candidate
+// to auto-set, or null when there's already a marked floor plan (never
+// overrides a human's existing choice), when there's more than one
+// candidate page anywhere in the project (genuinely ambiguous), or when
+// there's none at all yet.
+export function detectUnambiguousFloorPlanPage(
+  current: { drawingId: string; extractedData: DrawingExtraction },
+  siblings: Array<{
+    id: string;
+    extracted_data: DrawingExtraction | null;
+    floor_plan_page_number: number | null;
+  }>,
+): FloorPlanCandidate | null {
+  if (siblings.some((s) => s.floor_plan_page_number != null)) return null;
+
+  const candidates: FloorPlanCandidate[] = roomBearingPageNumbers(current.extractedData).map(
+    (pageNumber) => ({ drawingId: current.drawingId, pageNumber }),
+  );
+  for (const sibling of siblings) {
+    if (!sibling.extracted_data) continue;
+    for (const pageNumber of roomBearingPageNumbers(sibling.extracted_data)) {
+      candidates.push({ drawingId: sibling.id, pageNumber });
+    }
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
 export function collectUnresolvedItems(extraction: DrawingExtraction): string[] {
   const items: string[] = [];
 

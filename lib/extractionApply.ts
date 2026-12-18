@@ -8,6 +8,33 @@ import type { DrawingRow, ExtractedRoom } from "./drawingExtraction";
 import { latestResolutions, resolutionKey, type FieldResolution } from "./fieldResolutions";
 import type { ExtractableEnvelopeFields } from "@/components/manual-j-workflow";
 
+// FIX-PIPELINE stage 6 originally applied exactly one drawing per project
+// (whichever was marked as the floor plan, or just the first uploaded) -
+// every other completed drawing's real extraction was silently discarded,
+// even though each one is independently, fully extracted already (a site
+// plan, a floor plan, and a duct diagram uploaded as three separate files
+// each get their own Claude call over their own full document/image).
+// Every completed drawing with real data should be applied, not just one -
+// this decides which ones and in what order.
+//
+// Order matters to the caller: applyExtractedData's "no rooms yet" branch
+// (a bulk insert) only runs once, for whichever drawing is processed
+// first - every drawing after that hits the "rooms already exist" merge
+// branch (match by name, fill/update). The floor-plan-marked drawing (when
+// one exists) is the most likely to carry the authoritative full room
+// list, so it seeds the room set; everything else follows in upload order.
+export function orderDrawingsForApply<
+  T extends { extraction_status: string; extracted_data: unknown; floor_plan_page_number: number | null },
+>(drawings: T[]): T[] {
+  const applicable = drawings.filter(
+    (d) => d.extraction_status === "completed" && d.extracted_data != null,
+  );
+  const floorPlanIndex = applicable.findIndex((d) => d.floor_plan_page_number != null);
+  if (floorPlanIndex <= 0) return applicable;
+  const floorPlan = applicable[floorPlanIndex];
+  return [floorPlan, ...applicable.slice(0, floorPlanIndex), ...applicable.slice(floorPlanIndex + 1)];
+}
+
 export function buildEnvelopeAndRoomsForApply(
   drawing: Pick<DrawingRow, "id" | "extracted_data">,
   resolutions: FieldResolution[],

@@ -236,7 +236,7 @@ describe("stage exit predicates", () => {
     expect(orientationExitGate(inter, new Set([ackKey])).met).toBe(true);
   });
 
-  it("drawings: every drawing completed AND exactly one floor-plan page", () => {
+  it("drawings: every drawing completed; floor-plan page NOT required here (moved to finalize)", () => {
     const none = clone(fullInput());
     none.drawings = [];
     expect(drawingsExitGate(none).met).toBe(false);
@@ -245,13 +245,17 @@ describe("stage exit predicates", () => {
     pending.drawings[0].extraction_status = "pending";
     expect(drawingsExitGate(pending).met).toBe(false);
 
+    // A missing or duplicated floor-plan-page marking no longer blocks this
+    // stage - every completed drawing is applied regardless (stage 6), and
+    // which page renders as the report's floor-plan image is only decided
+    // at Finalize (see finalizeExitGate / floorPlanPageBlockers below).
     const noFp = clone(fullInput());
     noFp.drawings[0].floor_plan_page_number = null;
-    expect(drawingsExitGate(noFp).met).toBe(false);
+    expect(drawingsExitGate(noFp).met).toBe(true);
 
     const twoFp = clone(fullInput());
     twoFp.drawings.push({ ...twoFp.drawings[0], id: "drawing-2" });
-    expect(drawingsExitGate(twoFp).met).toBe(false);
+    expect(drawingsExitGate(twoFp).met).toBe(true);
   });
 
   it("field_review: any unresolved extraction field blocks", () => {
@@ -374,6 +378,29 @@ describe("stage exit predicates", () => {
     noSnap.latestSnapshotVersion = null;
     expect(finalizeExitGate(noSnap).met).toBe(false);
   });
+
+  it("finalize: exactly one drawing must be marked as the floor-plan page", () => {
+    const noFp = clone(fullInput());
+    noFp.drawings[0].floor_plan_page_number = null;
+    expect(finalizeExitGate(noFp).met).toBe(false);
+    expect(finalizeExitGate(noFp).blockers).toContain(
+      "No drawing has been marked as the floor-plan page.",
+    );
+    // Also verify the real enforcement path: canFinalize must reflect this
+    // even though every other stage (all 12 priors) is otherwise complete -
+    // finalizeExitGate can't gate itself via allPriorComplete, so this has
+    // to be folded into canFinalize's own formula directly, not just this
+    // gate's display blockers.
+    expect(computePipelineState(noFp).canFinalize).toBe(false);
+
+    const twoFp = clone(fullInput());
+    twoFp.drawings.push({ ...twoFp.drawings[0], id: "drawing-2" });
+    expect(finalizeExitGate(twoFp).met).toBe(false);
+    expect(finalizeExitGate(twoFp).blockers).toContain(
+      "More than one drawing is marked as the floor-plan page - exactly one is required.",
+    );
+    expect(computePipelineState(twoFp).canFinalize).toBe(false);
+  });
 });
 
 function keySet(i: PipelineInput): Set<string> {
@@ -395,7 +422,7 @@ describe("strict in-order gating - every stage gates the next", () => {
       i.project.building_front_faces = null;
     },
     drawings: (i) => {
-      i.drawings[0].floor_plan_page_number = null;
+      i.drawings[0].extraction_status = "pending";
     },
     field_review: (i) => {
       i.drawings[0].extracted_data = {

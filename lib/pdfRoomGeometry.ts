@@ -438,6 +438,388 @@ export function classifyWallSegments(segments: NormSegment[], opts: WallClassify
   return kept;
 }
 
+// =======================================================================
+// Structural-line isolation  (build 4, 2026-08-31)
+// =======================================================================
+// The flood-fill barrier must contain ONLY lines that bound a room, and
+// EVERY line that bounds a room. On a CAD-exported plan sheet that is two
+// things, both drawn by convention:
+//
+//   * structural walls - drawn as a DOUBLE LINE: two parallel faces a
+//     wall-thickness apart (~3-16" at 1/4"=1'-0"), co-terminating at the
+//     ends. A column-grid line, a dimension / extension / leader line, a
+//     title-block rule, a schedule rule - all single strokes - have no
+//     co-terminating partner that close, so they fall out for free.
+//
+//   * open-plan room-division lines - where two labelled rooms meet with
+//     no wall (Foyer / Hallway / Living), the boundary is still drawn, as
+//     a DASHED line in a lighter ink. Recovered from the dash rhythm and
+//     treated as a solid barrier.
+//
+// Plus two clean-ups with no drawing-specific magic:
+//   * drop regularly-spaced parallel "pencils" - the column grid and the
+//     dimension ladders are families of 4+ parallels at constant pitch.
+//   * clip to the plan viewport - the percentile box of the wall network;
+//     title block, schedule and grid bubbles sit outside it.
+//
+// Diagnosed on Schneider A3.0: see artifact "Which Lines Got Traced".
+
+export type StructureResult = {
+  /** walls (both faces) + bridged doorways + recovered division lines,
+   *  as NormSegment[] in normalized page space - feed straight to
+   *  buildBarrierGrid. */
+  barrierSegments: NormSegment[];
+  /** wall faces only (debug / overlay). */
+  wallSegments: NormSegment[];
+  /** recovered dashed room-division lines (debug / overlay). */
+  divisionSegments: NormSegment[];
+  /** the plan drawing area in normalized page space. */
+  viewport: { x0: number; y0: number; x1: number; y1: number };
+};
+
+export type StructureOptions = {
+  /** stroke grey at/below this is "black ink" = wall / grid / dimension. */
+  blackMaxGray?: number;
+  /** [min,max] grey for the lighter ink that carries division lines. */
+  greyBand?: [number, number];
+  /** wall face-to-face separation, fraction of page (normalized). */
+  wallSep?: [number, number];
+};
+
+// A constant-coord straight run: pos is y for "h", x for "v". All values
+// normalized [0,1] page space.
+type Run = { axis: "h" | "v"; pos: number; lo: number; hi: number; n: number };
+
+// Merge axis-aligned segments of one ink into maximal collinear runs.
+// joinGap only welds a face exported as many collinear pieces - far
+// smaller than a doorway.
+function mergeCollinearRuns(
+  segs: NormSegment[],
+  o: { axisTol: number; posBucket: number; joinGap: number; minLen: number },
+): Run[] {
+  type Mark = { pos: number; lo: number; hi: number };
+  const hB = new Map<number, Mark[]>();
+  const vB = new Map<number, Mark[]>();
+  for (const s of segs) {
+    const dx = Math.abs(s.x2 - s.x1);
+    const dy = Math.abs(s.y2 - s.y1);
+    if (dy <= o.axisTol && dx > dy) {
+      const pos = (s.y1 + s.y2) / 2;
+      const k = Math.round(pos / o.posBucket);
+      (hB.get(k) ?? hB.set(k, []).get(k)!).push({ pos, lo: Math.min(s.x1, s.x2), hi: Math.max(s.x1, s.x2) });
+    } else if (dx <= o.axisTol && dy >= dx) {
+      const pos = (s.x1 + s.x2) / 2;
+      const k = Math.round(pos / o.posBucket);
+      (vB.get(k) ?? vB.set(k, []).get(k)!).push({ pos, lo: Math.min(s.y1, s.y2), hi: Math.max(s.y1, s.y2) });
+    }
+  }
+  const out: Run[] = [];
+  const flush = (axis: "h" | "v", byBucket: Map<number, Mark[]>) => {
+    for (const marks of byBucket.values()) {
+      marks.sort((a, b) => a.lo - b.lo);
+      let cur: { pos: number; lo: number; hi: number; n: number } | null = null;
+      for (const m of marks) {
+        if (cur && m.lo <= cur.hi + o.joinGap) {
+          cur.hi = Math.max(cur.hi, m.hi);
+          cur.pos = (cur.pos * cur.n + m.pos) / (cur.n + 1);
+          cur.n++;
+        } else {
+          if (cur && cur.hi - cur.lo >= o.minLen) out.push({ axis, ...cur });
+          cur = { pos: m.pos, lo: m.lo, hi: m.hi, n: 1 };
+        }
+      }
+      if (cur && cur.hi - cur.lo >= o.minLen) out.push({ axis, ...cur });
+    }
+  };
+  flush("h", hB);
+  flush("v", vB);
+  return out;
+}
+
+// A structural wall is a DOUBLE line: keep a run only if it has a
+// parallel partner a wall-thickness away sharing most of its length.
+// Single strokes - column grid, dimension / extension / leader lines,
+// schedule and title-block rules - have no such partner. (Proven on
+// Schneider: see artifact "Which Lines Got Traced", diag-wallonly.)
+function doubleLineWalls(runs: Run[], sepMin: number, sepMax: number): Run[] {
+  const keep = new Set<number>();
+  for (const axis of ["h", "v"] as const) {
+    const list = runs.map((r, i) => ({ r, i })).filter((x) => x.r.axis === axis);
+    for (let p = 0; p < list.length; p++) {
+      for (let q = p + 1; q < list.length; q++) {
+        const A = list[p].r;
+        const B = list[q].r;
+        const sep = Math.abs(A.pos - B.pos);
+        if (sep < sepMin || sep > sepMax) continue;
+        const ov = Math.min(A.hi, B.hi) - Math.max(A.lo, B.lo);
+        if (ov <= 0) continue;
+        if (ov < 0.5 * Math.min(A.hi - A.lo, B.hi - B.lo)) continue;
+        keep.add(list[p].i);
+        keep.add(list[q].i);
+      }
+    }
+  }
+  return runs.filter((_, i) => keep.has(i));
+}
+
+// Drop families of >=4 parallels at near-constant pitch and similar
+// extent: the column grid and the dimension ladders.
+function dropRegularPencils(runs: Run[], minPitch: number): Run[] {
+  const drop = new Set<number>();
+  for (const axis of ["h", "v"] as const) {
+    const idx = runs.map((r, i) => ({ r, i })).filter((x) => x.r.axis === axis);
+    idx.sort((a, z) => a.r.pos - z.r.pos);
+    for (let i = 0; i < idx.length; i++) {
+      const fam = [idx[i]];
+      for (let j = i + 1; j < idx.length; j++) {
+        const prev = fam[fam.length - 1].r;
+        const gap = idx[j].r.pos - prev.pos;
+        if (gap < minPitch) continue;
+        if (fam.length === 1) {
+          fam.push(idx[j]);
+          continue;
+        }
+        const g0 = fam[1].r.pos - fam[0].r.pos;
+        if (Math.abs(gap - g0) <= 0.2 * g0) fam.push(idx[j]);
+        else break;
+      }
+      if (fam.length >= 4) {
+        const los = fam.map((r) => r.r.lo);
+        const his = fam.map((r) => r.r.hi);
+        const spread = Math.max(...los) - Math.min(...los) + (Math.max(...his) - Math.min(...his));
+        const meanLen = fam.reduce((s, r) => s + (r.r.hi - r.r.lo), 0) / fam.length;
+        if (spread < meanLen) for (const r of fam) drop.add(r.i);
+      }
+    }
+  }
+  return runs.filter((_, i) => !drop.has(i));
+}
+
+// Bbox of the largest connected component of the wall network. Two runs
+// are connected if they are perpendicular and cross (within tol) or
+// parallel and overlap. The building shell is one big component; the
+// title block, a stray dimension pair, the schedule box are separate.
+function largestComponentBBox(runs: Run[], tol: number): StructureResult["viewport"] {
+  const n = runs.length;
+  if (n === 0) return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const touch = (A: Run, B: Run) => {
+    if (A.axis === B.axis) {
+      return Math.abs(A.pos - B.pos) <= tol && Math.min(A.hi, B.hi) >= Math.max(A.lo, B.lo) - tol;
+    }
+    const h = A.axis === "h" ? A : B;
+    const v = A.axis === "h" ? B : A;
+    return (
+      v.pos >= h.lo - tol && v.pos <= h.hi + tol && h.pos >= v.lo - tol && h.pos <= v.hi + tol
+    );
+  };
+  for (let i = 0; i < n; i++)
+    for (let j = i + 1; j < n; j++)
+      if (touch(runs[i], runs[j])) {
+        adj[i].push(j);
+        adj[j].push(i);
+      }
+  const seen = new Uint8Array(n);
+  let best: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (seen[i]) continue;
+    const comp: number[] = [];
+    const stack = [i];
+    seen[i] = 1;
+    while (stack.length) {
+      const c = stack.pop()!;
+      comp.push(c);
+      for (const k of adj[c]) if (!seen[k]) {
+        seen[k] = 1;
+        stack.push(k);
+      }
+    }
+    if (comp.length > best.length) best = comp;
+  }
+  let x0 = 1;
+  let y0 = 1;
+  let x1 = 0;
+  let y1 = 0;
+  for (const i of best) {
+    const r = runs[i];
+    const rx0 = r.axis === "h" ? r.lo : r.pos;
+    const rx1 = r.axis === "h" ? r.hi : r.pos;
+    const ry0 = r.axis === "h" ? r.pos : r.lo;
+    const ry1 = r.axis === "h" ? r.pos : r.hi;
+    x0 = Math.min(x0, rx0);
+    x1 = Math.max(x1, rx1);
+    y0 = Math.min(y0, ry0);
+    y1 = Math.max(y1, ry1);
+  }
+  const px = (x1 - x0) * 0.015;
+  const py = (y1 - y0) * 0.015;
+  return { x0: x0 - px, y0: y0 - py, x1: x1 + px, y1: y1 + py };
+}
+
+// Recover dashed room-division lines from the lighter ink: a string of
+// >=5 near-equal collinear marks with a regular small gap and tight
+// perpendicular spread, at least one end dying into a wall (a fully
+// floating run is a ceiling-height-change line, not a room boundary).
+function recoverDivisionLines(grey: NormSegment[], wallRuns: Run[], view: StructureResult["viewport"]): Run[] {
+  const axisTol = 0.0016;
+  type M = { pos: number; lo: number; hi: number; len: number };
+  const buckets = new Map<string, M[]>();
+  for (const s of grey) {
+    const dx = Math.abs(s.x2 - s.x1);
+    const dy = Math.abs(s.y2 - s.y1);
+    const len = Math.hypot(dx, dy);
+    if (len < 0.0009 || len > 0.02) continue;
+    let axis: "h" | "v";
+    let pos: number;
+    let lo: number;
+    let hi: number;
+    if (dy <= axisTol && dx > dy) {
+      axis = "h";
+      pos = (s.y1 + s.y2) / 2;
+      lo = Math.min(s.x1, s.x2);
+      hi = Math.max(s.x1, s.x2);
+    } else if (dx <= axisTol && dy >= dx) {
+      axis = "v";
+      pos = (s.x1 + s.x2) / 2;
+      lo = Math.min(s.y1, s.y2);
+      hi = Math.max(s.y1, s.y2);
+    } else continue;
+    const k = `${axis}:${Math.round(pos / 0.0018)}`;
+    (buckets.get(k) ?? buckets.set(k, []).get(k)!).push({ pos, lo, hi, len });
+  }
+  const nearWall = (axis: "h" | "v", linePos: number, end: number) =>
+    wallRuns.some(
+      (w) => w.axis !== axis && Math.abs(w.pos - end) < 0.02 && linePos >= w.lo - 0.02 && linePos <= w.hi + 0.02,
+    );
+  const nearEdge = (v: number, a: number, b: number) => Math.abs(v - a) < 0.012 || Math.abs(v - b) < 0.012;
+
+  // first pass: every run that clears the dash-rhythm tests
+  const cand: Run[] = [];
+  for (const [k, marks] of buckets) {
+    if (marks.length < 5) continue;
+    const axis = k[0] as "h" | "v";
+    marks.sort((a, b) => a.lo - b.lo);
+    const spread = Math.max(...marks.map((m) => m.pos)) - Math.min(...marks.map((m) => m.pos));
+    if (spread > 0.004) continue; // a 2-D hatch field, not a line
+    let regular = 0;
+    for (let i = 1; i < marks.length; i++) {
+      const g = marks[i].lo - marks[i - 1].hi;
+      if (g > 0.0006 && g < 0.012) regular++;
+    }
+    if (regular < 4) continue;
+    const lens = marks.map((m) => m.len).sort((a, b) => a - b);
+    const med = lens[lens.length >> 1];
+    if (lens.filter((l) => l > med * 0.4 && l < med * 2.4).length / lens.length < 0.6) continue;
+    const lo = marks[0].lo;
+    const hi = marks[marks.length - 1].hi;
+    if (hi - lo < 0.025) continue;
+    const pos = marks.reduce((s, m) => s + m.pos, 0) / marks.length;
+    cand.push({ axis, pos, lo, hi, n: marks.length });
+  }
+
+  // a slab / car-pad / shower-pan outline is a small CLOSED dashed loop:
+  // two near-equal parallel edges a short way apart that overlap almost
+  // fully. Room-division lines are >~4ft apart or don't fully overlap.
+  const isSlabEdge = (r: Run) =>
+    cand.some((o) => {
+      if (o === r || o.axis !== r.axis) return false;
+      const d = Math.abs(o.pos - r.pos);
+      if (d < 0.004 || d > 0.1) return false;
+      const ov = Math.min(o.hi, r.hi) - Math.max(o.lo, r.lo);
+      return ov > 0.85 * (r.hi - r.lo) && ov > 0.85 * (o.hi - o.lo);
+    });
+
+  const out: Run[] = [];
+  for (const r of cand) {
+    if (isSlabEdge(r)) continue;
+    const endA = r.axis === "h" ? nearEdge(r.lo, view.x0, view.x1) : nearEdge(r.lo, view.y0, view.y1);
+    const endB = r.axis === "h" ? nearEdge(r.hi, view.x0, view.x1) : nearEdge(r.hi, view.y0, view.y1);
+    // at least one end must anchor to a wall or the plan edge - a fully
+    // floating run is a ceiling-height-change line, not a room boundary.
+    if (!nearWall(r.axis, r.pos, r.lo) && !nearWall(r.axis, r.pos, r.hi) && !endA && !endB) continue;
+    out.push(r);
+  }
+  return out;
+}
+
+function runToNorm(r: Run): NormSegment {
+  return r.axis === "h"
+    ? { x1: r.lo, y1: r.pos, x2: r.hi, y2: r.pos, widthPx: 2, gray: 0 }
+    : { x1: r.pos, y1: r.lo, x2: r.pos, y2: r.hi, widthPx: 2, gray: 0 };
+}
+
+export function isolateStructure(
+  parsed: ParsedPage,
+  textRuns: TextRun[] = [],
+  opts: StructureOptions = {},
+): StructureResult {
+  const blackMax = opts.blackMaxGray ?? 0.4;
+  const [greyLo, greyHi] = opts.greyBand ?? [0.45, 0.9];
+  // wall face-to-face separation as a page fraction: ~3" to ~22" at
+  // 1/4"=1'-0" on a 36" sheet.
+  const [sepMin, sepMax] = opts.wallSep ?? [0.0016, 0.012];
+
+  // text is not structure: drop every stroke whose midpoint sits in a
+  // label / dimension-string / schedule / title-block text run. Removes
+  // the bulk of glyph geometry that would otherwise band into phantom
+  // double-lines.
+  const tpad = 0.004;
+  const inText = (xn: number, yn: number) =>
+    textRuns.some(
+      (t) => xn >= t.bbox.x0 - tpad && xn <= t.bbox.x1 + tpad && yn >= t.bbox.y0 - tpad && yn <= t.bbox.y1 + tpad,
+    );
+  const notText = (s: NormSegment) => !inText((s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2);
+  const black = parsed.segments.filter((s) => s.gray <= blackMax && notText(s));
+  const grey = parsed.segments.filter((s) => s.gray > greyLo && s.gray < greyHi && notText(s));
+
+  const blackRuns = mergeCollinearRuns(black, { axisTol: 0.0016, posBucket: 0.0016, joinGap: 0.004, minLen: 0.01 });
+  let wallRuns = doubleLineWalls(blackRuns, sepMin, sepMax);
+  wallRuns = dropRegularPencils(wallRuns, sepMax * 1.6);
+
+  const viewport = largestComponentBBox(wallRuns, 0.006);
+  const inView = (r: Run) => {
+    const cx = r.axis === "h" ? (r.lo + r.hi) / 2 : r.pos;
+    const cy = r.axis === "h" ? r.pos : (r.lo + r.hi) / 2;
+    return cx >= viewport.x0 - 0.01 && cx <= viewport.x1 + 0.01 && cy >= viewport.y0 - 0.01 && cy <= viewport.y1 + 0.01;
+  };
+  wallRuns = wallRuns.filter(inView);
+
+  const divRuns = recoverDivisionLines(grey, wallRuns, viewport).filter(inView);
+
+  // Snap corners shut: a run's centre-line stops ~half a wall-thickness
+  // short of the perpendicular run it meets, leaving a 1-2px raster gap
+  // the flood leaks through. Extend each end that lands near a
+  // perpendicular run up to that run.
+  const snap = 0.006;
+  const extend = (runsIn: Run[], against: Run[]): Run[] =>
+    runsIn.map((r) => {
+      let { lo, hi } = r;
+      for (const w of against) {
+        if (w.axis === r.axis) continue;
+        if (w.pos < r.lo - snap || w.pos > r.hi + snap) {
+          const dLo = Math.abs(w.pos - r.lo);
+          const dHi = Math.abs(w.pos - r.hi);
+          if (dLo <= snap && r.pos >= w.lo - snap && r.pos <= w.hi + snap) lo = Math.min(lo, w.pos);
+          if (dHi <= snap && r.pos >= w.lo - snap && r.pos <= w.hi + snap) hi = Math.max(hi, w.pos);
+        }
+      }
+      return { ...r, lo, hi };
+    });
+  const allRuns = [...wallRuns, ...divRuns];
+  wallRuns = extend(wallRuns, allRuns);
+
+  const wallSegments = wallRuns.map(runToNorm);
+  const divisionSegments = extend(divRuns, allRuns).map(runToNorm);
+  const doors = bridgeDoorGaps(wallSegments, 0.006, 0.028);
+
+  return {
+    barrierSegments: [...wallSegments, ...divisionSegments, ...doors],
+    wallSegments,
+    divisionSegments,
+    viewport,
+  };
+}
+
 // -----------------------------------------------------------------------
 // Room reconstruction by flood fill
 // -----------------------------------------------------------------------
@@ -649,7 +1031,10 @@ function buildBarrierGrid(
 
   const raw = new Uint8Array(w * h);
   rasterInto(raw, darkSegments);
-  const network = keepLargeComponents(raw, w, h, componentMinFrac);
+  // componentMinFrac <= 0: caller has already isolated true structural
+  // lines (isolateStructure) - keep every barrier pixel, since a room
+  // bounded only by a dashed division line is its own small component.
+  const network = componentMinFrac > 0 ? keepLargeComponents(raw, w, h, componentMinFrac) : raw;
 
   // door bridging is measured against the network segments (not raw) so
   // furniture edges can't create phantom "wall gaps"
@@ -919,48 +1304,41 @@ export type DiscoverResult = {
   /** the barrier grid, so the caller can re-flood a region to split an
    *  open-plan blob (splitRegionByLabels) without rebuilding it. */
   grid: Grid;
-  /** wall-network bbox in normalized page space - anything well outside
-   *  it (e.g. the sheet-title text) is not a room. */
+  /** plan viewport in normalized page space - anything well outside it
+   *  (sheet title, schedule, title block) is not a room. */
   buildingBBox: { x0: number; y0: number; x1: number; y1: number };
+  /** the isolated structural lines used to build the barrier. */
+  structure: StructureResult;
 };
 
 export function discoverRooms(
   parsed: ParsedPage,
-  darkSegments: NormSegment[],
   textRuns: TextRun[],
-  opts: ReconstructOptions & { minRoomAreaFrac?: number; maxRoomAreaFrac?: number; seedGrid?: number } = {},
+  opts: ReconstructOptions & {
+    minRoomAreaFrac?: number;
+    maxRoomAreaFrac?: number;
+    seedGrid?: number;
+    /** pre-computed structural lines; isolateStructure(parsed) if absent. */
+    structure?: StructureResult;
+  } = {},
 ): DiscoverResult {
   const cellPx = opts.cellPx ?? 2;
   const closeCells = opts.wallDilateCells ?? 2;
-  const componentMinFrac = opts.componentMinFrac ?? 0.003;
-  const minArea = opts.minRoomAreaFrac ?? 0.003;
+  const componentMinFrac = opts.componentMinFrac ?? 0; // structure is pre-isolated
+  const minArea = opts.minRoomAreaFrac ?? 0.0018;
   const maxArea = opts.maxRoomAreaFrac ?? 0.18;
-  const grid = buildBarrierGrid(parsed, darkSegments, cellPx, closeCells, componentMinFrac);
+  const structure = opts.structure ?? isolateStructure(parsed, textRuns);
+  const grid = buildBarrierGrid(parsed, structure.barrierSegments, cellPx, closeCells, componentMinFrac);
   const total = grid.w * grid.h;
   const leakCells = Math.floor(total * (opts.leakAreaFrac ?? 0.35));
 
-  // Confine seeding to the building footprint (bbox of the wall network)
-  // so a seed in the exterior margin can't flood the whole sheet.
-  let bx0 = grid.w;
-  let by0 = grid.h;
-  let bx1 = 0;
-  let by1 = 0;
-  for (let y = 0; y < grid.h; y++) {
-    for (let x = 0; x < grid.w; x++) {
-      if (grid.blocked[y * grid.w + x]) {
-        if (x < bx0) bx0 = x;
-        if (x > bx1) bx1 = x;
-        if (y < by0) by0 = y;
-        if (y > by1) by1 = y;
-      }
-    }
-  }
-  const buildingBBox = {
-    x0: (bx0 * cellPx) / parsed.renderWidthPx,
-    y0: (by0 * cellPx) / parsed.renderHeightPx,
-    x1: (bx1 * cellPx) / parsed.renderWidthPx,
-    y1: (by1 * cellPx) / parsed.renderHeightPx,
-  };
+  // Seed inside the plan viewport (isolateStructure's percentile box of
+  // the wall network) so a seed in the sheet margin can't flood out.
+  const buildingBBox = structure.viewport;
+  let bx0 = Math.round((buildingBBox.x0 * parsed.renderWidthPx) / cellPx);
+  let by0 = Math.round((buildingBBox.y0 * parsed.renderHeightPx) / cellPx);
+  let bx1 = Math.round((buildingBBox.x1 * parsed.renderWidthPx) / cellPx);
+  let by1 = Math.round((buildingBBox.y1 * parsed.renderHeightPx) / cellPx);
 
   const inset = Math.round(Math.min(bx1 - bx0, by1 - by0) * 0.02);
   bx0 += inset;
@@ -1006,6 +1384,11 @@ export function discoverRooms(
       const labelRuns = textRuns.filter(
         (t) => pointInPolygon(t.xNorm, t.yNorm, polygon) || distToPolygon(t.xNorm, t.yNorm, polygon) < 0.012,
       );
+      // Every real room on a plan sheet carries a text label. A region
+      // with none is exterior slop the wall net didn't close (roof
+      // overhang, the dimension-string margin) or the far side of a
+      // slab-outline line - not a room.
+      if (labelRuns.length === 0) continue;
       raw.push({ polygon, pin, areaFrac: polyAreaFrac, labelRuns });
     }
   }
@@ -1023,7 +1406,7 @@ export function discoverRooms(
     if (contained >= 2) continue;
     kept.push(r);
   }
-  return { regions: kept, grid, buildingBBox };
+  return { regions: kept, grid, buildingBBox, structure };
 }
 
 // Split one open-plan region (kitchen + hallway + foyer + ... connected

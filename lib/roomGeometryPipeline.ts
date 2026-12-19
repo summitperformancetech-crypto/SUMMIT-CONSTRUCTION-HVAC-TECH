@@ -21,6 +21,40 @@ import {
   type TextRun,
 } from "./pdfRoomGeometry";
 
+// Diagnosed against a real drawing set (Schneider, benchmarked in
+// docs/extraction-benchmark-results.md): an earlier version of this file
+// filtered textRuns by height before label attachment, on the theory
+// that findTextRuns's own glyph-clustering was merging a room's name
+// with nearby dimension strings into one oversized run. A second real
+// benchmark run after that fix proved it wrong - the garbling was
+// identical. The actual cause is below, at the two OCR call sites: the
+// crop box sent to the vision OCR was `run.bbox` padded by a FIXED 0.02
+// (normalized page fraction) margin on every side, regardless of the
+// run's own size. A correctly-clustered, correctly-sized single-line
+// label run is tiny relative to a full sheet (its own bbox height is a
+// fraction of a percent of the page) - padding it by a flat 2% of the
+// page on every side doesn't "give OCR a little margin," it expands a
+// one-line label into a crop several times its own size, which on a
+// dense architectural sheet reliably swallows whatever dimension
+// string, ceiling-height callout, or detail tag happens to sit within
+// that same 2%-of-page radius. Fixed by making the pad proportional to
+// the run's own bbox (cropBoxForRun below) so a small label gets a
+// small, scale-appropriate margin instead of a page-sized one.
+function cropBoxForRun(
+  run: TextRun,
+  padFrac = 0.3,
+  minPad = 0.002,
+): { x0: number; y0: number; x1: number; y1: number } {
+  const padX = Math.max(minPad, (run.bbox.x1 - run.bbox.x0) * padFrac);
+  const padY = Math.max(minPad, (run.bbox.y1 - run.bbox.y0) * padFrac);
+  return {
+    x0: run.bbox.x0 - padX,
+    y0: run.bbox.y0 - padY,
+    x1: run.bbox.x1 + padX,
+    y1: run.bbox.y1 + padY,
+  };
+}
+
 export type GeometryRoomResult = {
   /** the label exactly as OCR'd - Stage 6's verbatim requirement. */
   name: string;
@@ -157,12 +191,7 @@ export async function runRoomGeometryStage(params: {
 
     if (region.labelRuns.length === 1) {
       const run = region.labelRuns[0];
-      const text = await ocr({
-        x0: run.bbox.x0 - 0.02,
-        y0: run.bbox.y0 - 0.02,
-        x1: run.bbox.x1 + 0.02,
-        y1: run.bbox.y1 + 0.02,
-      });
+      const text = await ocr(cropBoxForRun(run));
       if (!text) {
         unresolvedNotes.push(
           `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has a label run but OCR could not read it - needs a human name`,
@@ -190,7 +219,7 @@ export async function runRoomGeometryStage(params: {
     const ocrResults = await Promise.all(
       region.labelRuns.map(async (run, i) => ({
         key: `label-${i}`,
-        text: await ocr({ x0: run.bbox.x0 - 0.02, y0: run.bbox.y0 - 0.02, x1: run.bbox.x1 + 0.02, y1: run.bbox.y1 + 0.02 }),
+        text: await ocr(cropBoxForRun(run)),
         xNorm: run.xNorm,
         yNorm: run.yNorm,
       })),

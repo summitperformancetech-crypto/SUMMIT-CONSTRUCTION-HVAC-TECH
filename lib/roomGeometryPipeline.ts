@@ -99,7 +99,10 @@ export type RoomGeometryStageResult = {
   unresolvedNotes: string[];
 };
 
-function polygonAreaFt(poly: [number, number][]): number {
+// Exported (not just used internally) so these can be unit-tested in
+// isolation, independent of the end-to-end regression fixture in
+// roomGeometryPipeline.test.mts - see lib/__tests__/roomGeometryMath.test.mts.
+export function polygonAreaFt(poly: [number, number][]): number {
   let a = 0;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     a += (poly[j][0] + poly[i][0]) * (poly[j][1] - poly[i][1]);
@@ -107,7 +110,7 @@ function polygonAreaFt(poly: [number, number][]): number {
   return Math.abs(a) / 2;
 }
 
-function perimeterFt(poly: [number, number][]): number {
+export function perimeterFt(poly: [number, number][]): number {
   let p = 0;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     p += Math.hypot(poly[i][0] - poly[j][0], poly[i][1] - poly[j][1]);
@@ -115,7 +118,7 @@ function perimeterFt(poly: [number, number][]): number {
   return p;
 }
 
-function pointInPolygon(x: number, y: number, poly: [number, number][]): boolean {
+export function pointInPolygon(x: number, y: number, poly: [number, number][]): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const [xi, yi] = poly[i];

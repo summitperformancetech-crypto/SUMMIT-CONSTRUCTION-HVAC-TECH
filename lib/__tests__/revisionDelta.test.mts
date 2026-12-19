@@ -74,4 +74,33 @@ describe("computeRevisionDelta - Stage 10", () => {
     expect(delta.roomsRemoved).toEqual([]);
     expect(delta.totalAreaDeltaSqft).toBe(0);
   });
+
+  // Snapshot test (Stage 10 / "snapshots never mutated"): app/api/reports/
+  // revise/route.ts calls computeRevisionDelta(latest.snapshot_data...,
+  // fresh...) with `latest` being an ALREADY-FINALIZED, frozen snapshot
+  // row read straight from calculation_snapshots - a table with no UPDATE
+  // RLS policy at all (supabase/migrations/20260811220615_add_calculation_
+  // snapshots.sql), so the real guarantee is enforced at the DB level and
+  // was verified live when that migration and the later delta_summary
+  // migration were applied. This test guards the one place a future
+  // in-process code change could still violate the same principle: if
+  // computeRevisionDelta (or a refactor of it) ever mutated the previous
+  // snapshot's own room objects/array instead of only reading them, this
+  // throws immediately rather than silently corrupting a "finalized"
+  // snapshot still held by a live caller.
+  it("never mutates the previous (already-frozen) snapshot's rooms", () => {
+    const previous = Object.freeze([
+      Object.freeze(room({ name: "Bedroom", floor_area_sqft: 150, door_count: 1 })),
+      Object.freeze(room({ name: "Closet", floor_area_sqft: 20, door_count: 1 })),
+    ]);
+    const next = [room({ name: "Bedroom", floor_area_sqft: 165, door_count: 1 }), room({ name: "Wet Bar", floor_area_sqft: 40 })];
+    const previousSnapshotJson = JSON.stringify(previous);
+
+    expect(() => computeRevisionDelta(previous, next)).not.toThrow();
+    // Belt-and-suspenders beyond Object.freeze's own throw-on-write (which
+    // only fires in strict mode and only for direct property writes): the
+    // previous snapshot's serialized content must be byte-identical
+    // after the call.
+    expect(JSON.stringify(previous)).toBe(previousSnapshotJson);
+  });
 });

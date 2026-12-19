@@ -39,7 +39,7 @@ function effectiveArea(room: DeltaRoom): number | null {
   return room.net_area_sqft ?? room.floor_area_sqft;
 }
 
-export function computeRevisionDelta(previousRooms: DeltaRoom[], newRooms: DeltaRoom[]): RevisionDelta {
+export function computeRevisionDelta(previousRooms: readonly DeltaRoom[], newRooms: readonly DeltaRoom[]): RevisionDelta {
   const previousByName = new Map(previousRooms.map((r) => [r.name.trim().toLowerCase(), r]));
   const newByName = new Map(newRooms.map((r) => [r.name.trim().toLowerCase(), r]));
 
@@ -63,8 +63,8 @@ export function computeRevisionDelta(previousRooms: DeltaRoom[], newRooms: Delta
     if (!newByName.has(key)) roomsRemoved.push(room.name);
   }
 
-  const sumArea = (rooms: DeltaRoom[]) => rooms.reduce((sum, r) => sum + (effectiveArea(r) ?? 0), 0);
-  const sumDoors = (rooms: DeltaRoom[]) => rooms.reduce((sum, r) => sum + (r.door_count ?? 0), 0);
+  const sumArea = (rooms: readonly DeltaRoom[]) => rooms.reduce((sum, r) => sum + (effectiveArea(r) ?? 0), 0);
+  const sumDoors = (rooms: readonly DeltaRoom[]) => rooms.reduce((sum, r) => sum + (r.door_count ?? 0), 0);
 
   return {
     roomsAdded,

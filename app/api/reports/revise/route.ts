@@ -4,6 +4,8 @@ import { getReportData } from "@/lib/reportData";
 import { attachFrozenImages } from "@/lib/reportImages";
 import { buildPipelineInput } from "@/lib/pipelineInput";
 import { computePipelineState, PIPELINE_STAGES, PIPELINE_STAGE_LABEL } from "@/lib/pipeline";
+import { computeRevisionDelta } from "@/lib/revisionDelta";
+import type { ReportData } from "@/lib/reportData";
 
 // Data Integrity Addendum, Section 1, point 5: legitimate corrections to an
 // already-finalized project must be an explicit user action that creates a
@@ -39,11 +41,11 @@ export async function POST(request: Request) {
 
   const { data: latest } = await supabase
     .from("calculation_snapshots")
-    .select("version")
+    .select("version, snapshot_data")
     .eq("project_id", projectId)
     .order("version", { ascending: false })
     .limit(1)
-    .maybeSingle<{ version: number }>();
+    .maybeSingle<{ version: number; snapshot_data: ReportData }>();
 
   if (!latest) {
     return NextResponse.json(
@@ -83,12 +85,28 @@ export async function POST(request: Request) {
   // current state, not carry the old version's frozen ones forward.
   const fresh = await attachFrozenImages(supabase, projectId, freshData);
 
+  // Takeoff-pipeline v2, Stage 10: "a delta summary (rooms added or
+  // removed, area deltas, opening deltas)." Best-effort - a diff
+  // failure (e.g. a very old snapshot predating `residential.rooms`
+  // entirely) never blocks the revision itself; it only means this one
+  // version's delta_summary stays null, same standard as every other
+  // enrichment feature in this app.
+  let deltaSummary: ReturnType<typeof computeRevisionDelta> | null = null;
+  if (fresh.residential) {
+    try {
+      deltaSummary = computeRevisionDelta(latest.snapshot_data?.residential?.rooms ?? [], fresh.residential.rooms);
+    } catch (err) {
+      console.error("computeRevisionDelta failed", projectId, err);
+    }
+  }
+
   const { data: inserted, error } = await supabase
     .from("calculation_snapshots")
     .insert({
       project_id: projectId,
       version: latest.version + 1,
       snapshot_data: fresh,
+      delta_summary: deltaSummary,
       reason: reason.trim(),
       created_by: user.id,
     })
@@ -102,5 +120,5 @@ export async function POST(request: Request) {
     );
   }
 
-  return NextResponse.json({ version: inserted.version, createdAt: inserted.created_at });
+  return NextResponse.json({ version: inserted.version, createdAt: inserted.created_at, deltaSummary });
 }

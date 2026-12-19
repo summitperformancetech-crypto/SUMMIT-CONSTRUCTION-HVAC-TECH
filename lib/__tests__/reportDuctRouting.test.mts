@@ -80,6 +80,13 @@ function makeRoom(overrides: Partial<RoomRow>): RoomRow {
     position_y_norm: null,
     position_source_drawing_id: null,
     position_source_page_number: null,
+    polygon: null,
+    net_area_sqft: null,
+    gross_area_sqft: null,
+    perimeter_ft: null,
+    label_text_exact: null,
+    polygon_confidence: null,
+    polygon_source_sheet_id: null,
     ...overrides,
   };
 }

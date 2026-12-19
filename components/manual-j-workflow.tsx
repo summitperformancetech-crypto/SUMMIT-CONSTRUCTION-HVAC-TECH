@@ -99,6 +99,17 @@ export type RoomRow = ManualJRoom & {
   position_y_norm: number | null;
   position_source_drawing_id: string | null;
   position_source_page_number: number | null;
+  // Takeoff-pipeline v2, Stages 3-6 - a TRUE wall polygon, not consumed
+  // by computeManualJ (same reasoning as every other field on this type
+  // vs. ManualJRoom - floor_area_sqft remains the live Manual J input,
+  // untouched by this feature).
+  polygon: [number, number][] | null;
+  net_area_sqft: number | null;
+  gross_area_sqft: number | null;
+  perimeter_ft: number | null;
+  label_text_exact: string | null;
+  polygon_confidence: number | null;
+  polygon_source_sheet_id: string | null;
 };
 
 // SUMMIT-REPORT-STANDARD.md Section 5.3 - equipment selection is per
@@ -174,7 +185,7 @@ type EnvelopeFormValues = {
 };
 
 export const ROOM_COLUMNS =
-  "id, project_id, name, level, floor_area_sqft, ceiling_height_ft, ceiling_exposed, floor_exposed, is_conditioned, is_bedroom, room_type, occupant_count, sensible_gain_override, latent_gain_override, duct_location, duct_insulation_r_value, duct_source, duct_confidence, zone_id, wall_north_len_ft, wall_south_len_ft, wall_east_len_ft, wall_west_len_ft, wall_front_len_ft, wall_rear_len_ft, wall_left_len_ft, wall_right_len_ft, wall_north_exposure_type, wall_south_exposure_type, wall_east_exposure_type, wall_west_exposure_type, window_north_area_sqft, window_south_area_sqft, window_east_area_sqft, window_west_area_sqft, window_front_area_sqft, window_rear_area_sqft, window_left_area_sqft, window_right_area_sqft, door_count, position_x_norm, position_y_norm, position_source_drawing_id, position_source_page_number";
+  "id, project_id, name, level, floor_area_sqft, ceiling_height_ft, ceiling_exposed, floor_exposed, is_conditioned, is_bedroom, room_type, occupant_count, sensible_gain_override, latent_gain_override, duct_location, duct_insulation_r_value, duct_source, duct_confidence, zone_id, wall_north_len_ft, wall_south_len_ft, wall_east_len_ft, wall_west_len_ft, wall_front_len_ft, wall_rear_len_ft, wall_left_len_ft, wall_right_len_ft, wall_north_exposure_type, wall_south_exposure_type, wall_east_exposure_type, wall_west_exposure_type, window_north_area_sqft, window_south_area_sqft, window_east_area_sqft, window_west_area_sqft, window_front_area_sqft, window_rear_area_sqft, window_left_area_sqft, window_right_area_sqft, door_count, position_x_norm, position_y_norm, position_source_drawing_id, position_source_page_number, polygon, net_area_sqft, gross_area_sqft, perimeter_ft, label_text_exact, polygon_confidence, polygon_source_sheet_id";
 
 const ZONE_COLUMNS =
   "id, project_id, name, ahu_label, created_at, selected_equipment_id, selected_air_handler_equipment_id, equipment_selection_notes, ahu_position_x_norm, ahu_position_y_norm, ahu_position_source_drawing_id, ahu_position_source_page_number, return_position_x_norm, return_position_y_norm, return_position_source_drawing_id, return_position_source_page_number, condenser_position_x_norm, condenser_position_y_norm, condenser_position_source_drawing_id, condenser_position_source_page_number, corridor_graph";
@@ -234,6 +245,13 @@ function buildRoomInsertPayload(
     window_left_area_sqft: room.window_left_area_sqft,
     window_right_area_sqft: room.window_right_area_sqft,
     door_count: room.door_count ?? 0,
+    polygon: room.polygon ?? null,
+    net_area_sqft: room.net_area_sqft ?? null,
+    gross_area_sqft: room.gross_area_sqft ?? null,
+    perimeter_ft: room.perimeter_ft ?? null,
+    label_text_exact: room.label_text_exact ?? null,
+    polygon_confidence: room.polygon_confidence ?? null,
+    polygon_source_sheet_id: room.polygon_source_sheet_id ?? null,
   };
 }
 
@@ -1160,6 +1178,13 @@ export const ManualJWorkflow = forwardRef<
             extractedRoom.window_rear_area_sqft != null ||
             extractedRoom.window_left_area_sqft != null ||
             extractedRoom.window_right_area_sqft != null;
+          // Takeoff-pipeline v2, Stages 3-6 - a true polygon only exists
+          // on a room this pass's geometry stage actually ran on
+          // (confirmed-scale vector floor-plan sheet). Same
+          // conditional-inclusion pattern as duct/wall/window above:
+          // never null out an existing polygon just because THIS
+          // extraction pass didn't produce one.
+          const hasGeometryData = extractedRoom.polygon != null;
 
           // key/matchCount already computed above (needed there to decide
           // whether this room is a new-room-create case before reaching
@@ -1181,7 +1206,7 @@ export const ManualJWorkflow = forwardRef<
             target != null &&
             target.ceiling_height_ft == null;
 
-          if (!hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill) continue;
+          if (!hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill && !hasGeometryData) continue;
 
           if (!key || matchCount > 1) {
             if (extractedRoom.name) {
@@ -1237,6 +1262,15 @@ export const ManualJWorkflow = forwardRef<
           }
           if (hasCeilingHeightFill && !floorAreaMismatch) {
             updatePayload.ceiling_height_ft = extractedEnvelope.ceiling_height_ft;
+          }
+          if (hasGeometryData && !floorAreaMismatch) {
+            updatePayload.polygon = extractedRoom.polygon;
+            updatePayload.net_area_sqft = extractedRoom.net_area_sqft ?? null;
+            updatePayload.gross_area_sqft = extractedRoom.gross_area_sqft ?? null;
+            updatePayload.perimeter_ft = extractedRoom.perimeter_ft ?? null;
+            updatePayload.label_text_exact = extractedRoom.label_text_exact ?? null;
+            updatePayload.polygon_confidence = extractedRoom.polygon_confidence ?? null;
+            updatePayload.polygon_source_sheet_id = extractedRoom.polygon_source_sheet_id ?? null;
           }
           if (Object.keys(updatePayload).length === 0) continue;
 

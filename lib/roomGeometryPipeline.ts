@@ -1,0 +1,307 @@
+// Takeoff-pipeline v2, Stages 3-6 (REFERENCE-DOCS/summit-takeoff-pipeline-
+// claude-code-prompt.md): orchestrates lib/pdfRoomGeometry.ts's already-
+// validated wall/polygon primitives (classifyWallSegments/isolateStructure
+// for line classification, buildBarrierGrid/discoverRooms for the wall
+// graph and room polygons, splitRegionByLabels for an open-plan merge) on
+// a floor-plan sheet whose scale Stage 2 has already CONFIRMED (converting
+// normalized page coordinates to real feet needs a real ratio - this
+// module never runs on a sheet without one), and resolves each
+// discovered room's label via an injected OCR callback rather than
+// importing the Anthropic client directly (matching
+// lib/pdfRoomGeometry.ts's own "must not import" rule for the same
+// reason - app/api/drawings/extract/route.ts supplies the real
+// ocrCropText implementation).
+//
+// Pure except for the injected `ocr` callback - everything else here is
+// plain geometry, unit-testable without mocking any network call.
+import {
+  discoverRooms,
+  splitRegionByLabels,
+  type ParsedPage,
+  type TextRun,
+} from "./pdfRoomGeometry";
+
+export type GeometryRoomResult = {
+  /** the label exactly as OCR'd - Stage 6's verbatim requirement. */
+  name: string;
+  /** closed ring, real feet (page-relative origin, not geo-referenced). */
+  polygonFt: [number, number][];
+  netAreaSqft: number;
+  grossAreaSqft: number;
+  perimeterFt: number;
+  pinNorm: [number, number];
+  /** 1 = a clean, unambiguous room. >1 = this room came out of a
+   *  compound/open-plan region Stage 6 flags as a possible merge - the
+   *  ORIGINAL region's label count, not this one room's (every sub-room
+   *  split from the same region carries the same flag). */
+  sourceRegionLabelCount: number;
+  confidence: number;
+};
+
+export type WallSegmentResult = {
+  startXNorm: number;
+  startYNorm: number;
+  endXNorm: number;
+  endYNorm: number;
+  startXFt: number;
+  startYFt: number;
+  endXFt: number;
+  endYFt: number;
+  /** inches, when a parallel partner face was found to measure against;
+   *  null otherwise - never guessed. */
+  thicknessIn: number | null;
+  wallType: "exterior" | "interior" | "unknown";
+  orientationDeg: number;
+  bbox: { x0: number; y0: number; x1: number; y1: number };
+};
+
+export type RoomGeometryStageResult = {
+  rooms: GeometryRoomResult[];
+  wallSegments: WallSegmentResult[];
+  /** human-readable notes for cases Stage 6 says must be UNRESOLVED (no
+   *  label found on a real room-shaped region; a compound region split
+   *  and flagged as a possible merge) - the caller surfaces these the
+   *  same way every other unresolved reason in this app is surfaced. */
+  unresolvedNotes: string[];
+};
+
+function polygonAreaFt(poly: [number, number][]): number {
+  let a = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    a += (poly[j][0] + poly[i][0]) * (poly[j][1] - poly[i][1]);
+  }
+  return Math.abs(a) / 2;
+}
+
+function perimeterFt(poly: [number, number][]): number {
+  let p = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    p += Math.hypot(poly[i][0] - poly[j][0], poly[i][1] - poly[j][1]);
+  }
+  return p;
+}
+
+function pointInPolygon(x: number, y: number, poly: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+// Standard 2x4 wall w/ sheathing + half-inch drywall both faces, feet.
+// Used only as the gross-area approximation's half-thickness term when
+// no measured double-line partner thickness applies to a given room's
+// specific boundary (see runRoomGeometryStage's own comment) - a
+// documented approximation, never presented as a measurement.
+const DEFAULT_WALL_THICKNESS_FT = 0.42;
+
+type Axis = "h" | "v";
+type Run = { axis: Axis; pos: number; lo: number; hi: number };
+
+function segmentToRun(s: { x1: number; y1: number; x2: number; y2: number }): Run | null {
+  const dx = Math.abs(s.x2 - s.x1);
+  const dy = Math.abs(s.y2 - s.y1);
+  const tol = 0.0016;
+  if (dy <= tol && dx > dy) return { axis: "h", pos: (s.y1 + s.y2) / 2, lo: Math.min(s.x1, s.x2), hi: Math.max(s.x1, s.x2) };
+  if (dx <= tol && dy >= dx) return { axis: "v", pos: (s.x1 + s.x2) / 2, lo: Math.min(s.y1, s.y2), hi: Math.max(s.y1, s.y2) };
+  return null;
+}
+
+export async function runRoomGeometryStage(params: {
+  parsed: ParsedPage;
+  textRuns: TextRun[];
+  /** Stage 2's confirmed sheet_scale_calibrations.agreed_ratio - feet
+   *  per PDF page point. Required; this module has no "estimate a
+   *  scale" fallback (that's exactly the single-pass vision estimate
+   *  this whole rebuild replaces). */
+  agreedRatioFeetPerPoint: number;
+  /** renders+reads one cropped page region (normalized bbox, already
+   *  padded by the caller's own convention) - app/api/drawings/extract/
+   *  route.ts's ocrCropText. Returns "" for an unreadable/blank crop,
+   *  never throws (same contract ocrCropText already has). */
+  ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+}): Promise<RoomGeometryStageResult> {
+  const { parsed, textRuns, agreedRatioFeetPerPoint, ocr } = params;
+  const feetPerNormX = agreedRatioFeetPerPoint * parsed.widthPt;
+  const feetPerNormY = agreedRatioFeetPerPoint * parsed.heightPt;
+  const toFt = ([x, y]: [number, number]): [number, number] => [x * feetPerNormX, y * feetPerNormY];
+
+  const discovered = discoverRooms(parsed, textRuns, { cellPx: 2, wallDilateCells: 2, seedGrid: 90 });
+
+  const rooms: GeometryRoomResult[] = [];
+  const unresolvedNotes: string[] = [];
+
+  for (const region of discovered.regions) {
+    const polyFt = region.polygon.map(toFt);
+    const net = polygonAreaFt(polyFt);
+    const perim = perimeterFt(polyFt);
+    // Gross-area approximation (see rooms.gross_area_sqft's migration
+    // comment): net + half the standard wall thickness around the
+    // perimeter. A true outer-face-to-outer-face figure would offset
+    // this room's own polygon outward by each bounding wall's actually-
+    // measured thickness (a real per-wall spatial join, not built in
+    // this pass - flagged, not silently treated as exact) - net_area_sqft
+    // above is the real, precisely-measured figure; this is explicitly
+    // an approximation layered on top of it.
+    const grossApprox = net + perim * (DEFAULT_WALL_THICKNESS_FT / 2);
+
+    if (region.labelRuns.length === 0) {
+      unresolvedNotes.push(
+        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has no legible label - a human must assign a name (Stage 6: a polygon with zero labels is UNRESOLVED, not silently skipped)`,
+      );
+      continue;
+    }
+
+    if (region.labelRuns.length === 1) {
+      const run = region.labelRuns[0];
+      const text = await ocr({
+        x0: run.bbox.x0 - 0.02,
+        y0: run.bbox.y0 - 0.02,
+        x1: run.bbox.x1 + 0.02,
+        y1: run.bbox.y1 + 0.02,
+      });
+      if (!text) {
+        unresolvedNotes.push(
+          `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has a label run but OCR could not read it - needs a human name`,
+        );
+        continue;
+      }
+      rooms.push({
+        name: text,
+        polygonFt: polyFt,
+        netAreaSqft: net,
+        grossAreaSqft: grossApprox,
+        perimeterFt: perim,
+        pinNorm: region.pin,
+        sourceRegionLabelCount: 1,
+        confidence: 0.9,
+      });
+      continue;
+    }
+
+    // Stage 6: "If a polygon contains two or more room-name labels, mark
+    // it UNRESOLVED as a possible merge." Still split it into real
+    // sub-rooms (the existing, already-proven splitRegionByLabels), but
+    // every sub-room keeps the original region's label count so the
+    // caller can flag all of them, not silently trust the split.
+    const ocrResults = await Promise.all(
+      region.labelRuns.map(async (run, i) => ({
+        key: `label-${i}`,
+        text: await ocr({ x0: run.bbox.x0 - 0.02, y0: run.bbox.y0 - 0.02, x1: run.bbox.x1 + 0.02, y1: run.bbox.y1 + 0.02 }),
+        xNorm: run.xNorm,
+        yNorm: run.yNorm,
+      })),
+    );
+    const validLabels = ocrResults.filter((r) => r.text.length > 0);
+    if (validLabels.length === 0) {
+      unresolvedNotes.push(
+        `compound open-plan region at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label runs but none were OCR-readable`,
+      );
+      continue;
+    }
+    const split = splitRegionByLabels(
+      discovered.grid,
+      region.pin,
+      validLabels.map((l) => ({ key: l.key, xNorm: l.xNorm, yNorm: l.yNorm })),
+    );
+    for (const label of validLabels) {
+      const sub = split.get(label.key);
+      if (!sub) continue;
+      const subPolyFt = sub.polygon.map(toFt);
+      const subNet = polygonAreaFt(subPolyFt);
+      const subPerim = perimeterFt(subPolyFt);
+      rooms.push({
+        name: label.text,
+        polygonFt: subPolyFt,
+        netAreaSqft: subNet,
+        grossAreaSqft: subNet + subPerim * (DEFAULT_WALL_THICKNESS_FT / 2),
+        perimeterFt: subPerim,
+        pinNorm: sub.pin,
+        sourceRegionLabelCount: region.labelRuns.length,
+        confidence: 0.7,
+      });
+    }
+    unresolvedNotes.push(
+      `compound open-plan region split into ${validLabels.length} rooms (${validLabels.map((l) => l.text).join(", ")}) - flagged as a possible merge per Stage 6, confirm the split is correct`,
+    );
+  }
+
+  // Stage 4: wall_type (exterior/interior) via room adjacency - a wall
+  // bordering 2 distinct discovered rooms (one on each side) is
+  // interior; bordering <=1 is exterior. Conservative default toward
+  // "exterior" whenever adjacency can't prove otherwise (a wall whose
+  // far side didn't resolve to its own clean room - e.g. it borders a
+  // rejected/leaked region - is treated the same as a real exterior
+  // wall, never silently assumed interior).
+  const wallRuns = discovered.structure.wallSegments.map((s) => ({ seg: s, run: segmentToRun(s) }));
+  const wallSegments: WallSegmentResult[] = discovered.structure.wallSegments.map((seg, idx) => {
+    const midX = (seg.x1 + seg.x2) / 2;
+    const midY = (seg.y1 + seg.y2) / 2;
+    const dx = seg.x2 - seg.x1;
+    const dy = seg.y2 - seg.y1;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    // Try increasing probe distances rather than one fixed offset: the
+    // probe has to clear both this wall's own double-line thickness and
+    // buildBarrierGrid's dilation inset (which shrinks a room's flooded
+    // boundary inward from the wall's drawn centerline) before it lands
+    // inside a real room - but a too-large offset would overshoot a
+    // genuinely small room (a closet) onto its far side. Smallest-first
+    // avoids hardcoding one constant that can't be right for every wall
+    // thickness and room size at once.
+    const probeOffsets = [0.006, 0.012, 0.02, 0.035];
+    const sideHasRoom = (sign: 1 | -1): boolean =>
+      probeOffsets.some((off) =>
+        discovered.regions.some((r) => pointInPolygon(midX + sign * nx * off, midY + sign * ny * off, r.polygon)),
+      );
+    const sideA = sideHasRoom(1);
+    const sideB = sideHasRoom(-1);
+    const wallType: WallSegmentResult["wallType"] = sideA && sideB ? "interior" : "exterior";
+
+    // Thickness: find the nearest PARALLEL partner run a plausible
+    // wall-thickness away with substantial overlap (mirrors
+    // isolateStructure's own doubleLineWalls pairing test) and measure
+    // the real separation - null when no such partner is found rather
+    // than guessing a thickness.
+    const myRun = wallRuns[idx].run;
+    let thicknessIn: number | null = null;
+    if (myRun) {
+      const pageAxisPt = myRun.axis === "h" ? parsed.heightPt : parsed.widthPt;
+      let bestSep = Infinity;
+      for (let j = 0; j < wallRuns.length; j++) {
+        if (j === idx) continue;
+        const other = wallRuns[j].run;
+        if (!other || other.axis !== myRun.axis) continue;
+        const sep = Math.abs(other.pos - myRun.pos);
+        if (sep < 0.0016 || sep > 0.012) continue;
+        const ov = Math.min(myRun.hi, other.hi) - Math.max(myRun.lo, other.lo);
+        if (ov < 0.5 * Math.min(myRun.hi - myRun.lo, other.hi - other.lo)) continue;
+        if (sep < bestSep) bestSep = sep;
+      }
+      if (bestSep < Infinity) {
+        thicknessIn = bestSep * pageAxisPt * agreedRatioFeetPerPoint * 12;
+      }
+    }
+
+    return {
+      startXNorm: seg.x1,
+      startYNorm: seg.y1,
+      endXNorm: seg.x2,
+      endYNorm: seg.y2,
+      startXFt: toFt([seg.x1, seg.y1])[0],
+      startYFt: toFt([seg.x1, seg.y1])[1],
+      endXFt: toFt([seg.x2, seg.y2])[0],
+      endYFt: toFt([seg.x2, seg.y2])[1],
+      thicknessIn,
+      wallType,
+      orientationDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
+      bbox: { x0: Math.min(seg.x1, seg.x2), y0: Math.min(seg.y1, seg.y2), x1: Math.max(seg.x1, seg.x2), y1: Math.max(seg.y1, seg.y2) },
+    };
+  });
+
+  return { rooms, wallSegments, unresolvedNotes };
+}

@@ -47,33 +47,40 @@
 //   Only "STAIRS" is missed (open to the hallway, its label run OCRs
 //   empty) - a tech nudge adds it.
 //
-// ORCHESTRATION RECIPE (belongs in the extraction route - it needs the
-// Anthropic client, which this module must not import):
+// ORCHESTRATION RECIPE (belongs in the extraction route / lib/roomGeometryPipeline.ts
+// - it needs the Anthropic client, which this module must not import).
+// Updated for build 4's actual current signature (the version above,
+// through "RESULT (build 3...)", predates isolateStructure and
+// describes an older darkSegments-based discoverRooms call that no
+// longer exists - left as history, not a usage example):
 //   1. parsed = parsePageSegments(pdf, page)
-//   2. runs = findTextRuns(parsed.segments)   // no size filter
-//   3. dark = parsed.segments.filter(s => s.gray <= 0.4)
-//   4. { regions, grid } = discoverRooms(parsed, dark, runs,
+//   2. textRuns = findTextRuns(parsed.segments)   // no size filter
+//   3. { regions, grid, structure } = discoverRooms(parsed, textRuns,
 //        { cellPx: 2, wallDilateCells: 2, seedGrid: 90 })
-//   5. per region: OCR one generous crop over its inside-polygon runs
-//      (pad ~0.02, ~3x zoom). 1 name -> clean room. >1 name -> compound.
-//   6. per compound region: OCR each inside run individually (same
+//      (isolateStructure(parsed, textRuns) runs internally when
+//      `structure` isn't supplied - pass it explicitly only if the
+//      caller also needs wall_segments rows from structure.wallSegments/
+//      divisionSegments, to avoid tracing the page twice.)
+//   4. per region: OCR one generous crop over its inside-polygon runs
+//      (pad ~0.02, ~3x zoom - lib/floorPlanRender.ts's
+//      renderPdfPageCropToPngDataUri). 1 name -> clean room. >1 name ->
+//      compound.
+//   5. per compound region: OCR each inside run individually (same
 //      generous crop) to get name<->run-centroid, drop prefix fragments,
 //      drop names already claimed by a clean region, then
 //      splitRegionByLabels(grid, region.pin, thoseLabels).
-//   7. match each {name, polygon, pin} to the extraction's room list by
-//      normalized name to carry the Manual J data.
+//   6. match each {name, polygon, pin} to the extraction's room list by
+//      normalized name (lib/fieldResolutions.ts's
+//      normalizeRoomNameForMatch) to carry the Manual J data.
+// Implemented by lib/roomGeometryPipeline.ts (takeoff-pipeline v2,
+// Stages 3-6), which takes an injected async ocr(cropNorm)=>string
+// callback (app/api/drawings/extract/route.ts's ocrCropText) rather
+// than importing Anthropic here, per this module's own "must not
+// import" rule above.
 //
-// KNOWN REMAINING WORK:
-//   - the ~40-line orchestration above -> a helper taking an injected
-//     async ocr(crop)=>string[] callback.
-//   - Wiring: rooms.polygon jsonb schema; run this in the extraction
-//     route for PDF floor-plan sheets; ductPathGeometry uses the polygon
-//     as the routing obstacle; resolveRoomPositionSource seeds from the
-//     polygon pin; computeSheetCropViewBox crops to polygon extents;
-//     renderers draw the polygon (the coloured-room look).
-//   - explicit `name` rule in the extraction prompt (STEP 3) as the
-//     fallback for non-vector / image uploads.
-//   - STAIRS-class rooms with no legible label run.
+// STILL REMAINING, not built here either:
+//   - STAIRS-class rooms with no legible label run (a tech nudge is the
+//     documented fallback, not yet a UI affordance).
 // pdfjs-dist ships an ESM build; the legacy entry (not the main one,
 // which assumes browser APIs - Worker, DOMMatrix - unavailable in
 // Node) is loaded by a plain literal dynamic import. Previously went

@@ -35,6 +35,8 @@ import {
   ratioFromDimensionCheckCandidate,
   computeScaleGate,
 } from "@/lib/scaleGate";
+import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
+import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
 // took 222.5s (diagnosed 2026-08-14 verifying the switch to streaming
@@ -141,12 +143,23 @@ async function runSheetIndexAndScaleGate(params: {
   extraction: DrawingExtraction;
   extractionRunId: string | null;
   extractedAt: string;
-}): Promise<{ sheetIds: string[]; floorPlanCount: number; confirmedScaleCount: number; unresolvedScaleCount: number }> {
+}): Promise<{
+  sheetIds: string[];
+  floorPlanCount: number;
+  confirmedScaleCount: number;
+  unresolvedScaleCount: number;
+  /** every floor-plan sheet, vector or raster, confirmed or not - the
+   *  caller (Stage 3-6) filters to vector + confirmed itself; pageCount
+   *  is included so a raster sheet with no `parsed` can still be
+   *  identified as "not eligible" rather than silently absent. */
+  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[];
+}> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
   const sheetIds: string[] = [];
   let floorPlanCount = 0;
   let confirmedScaleCount = 0;
   let unresolvedScaleCount = 0;
+  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[] = [];
 
   const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
   const sheetsByPage = new Map<number, (typeof extraction.sheets extends (infer U)[] | undefined ? U : never)>();
@@ -275,9 +288,64 @@ async function runSheetIndexAndScaleGate(params: {
     if (calibrationError) {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
+
+    floorPlanSheets.push({ sheetId: sheetRow.id, pageIndex, parsed, agreedRatio: gate.agreedRatio });
   }
 
-  return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount };
+  return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount, floorPlanSheets };
+}
+
+// Takeoff-pipeline v2, Stages 3-6: a room the geometry pass discovered
+// that didn't match any existing extraction.rooms[] entry by normalized
+// name - real new information (the exact "Wet Bar"/"STAIRS" case
+// buildRoomInsertPayload's own comment already treats this way for
+// re-extraction), not discarded. Everything this geometry stage doesn't
+// determine (windows, ducts, compass wall lengths) is left null/
+// unresolved, the same as any other genuine information gap - never
+// guessed to fill out the shape.
+function buildMinimalRoomFromGeometry(
+  geomRoom: GeometryRoomResult,
+  geometryFields: Pick<
+    DrawingExtraction["rooms"][number],
+    "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
+  >,
+): DrawingExtraction["rooms"][number] {
+  return {
+    name: geomRoom.name,
+    floor_area_sqft: geomRoom.netAreaSqft,
+    wall_north_len_ft: null,
+    wall_south_len_ft: null,
+    wall_east_len_ft: null,
+    wall_west_len_ft: null,
+    wall_front_len_ft: null,
+    wall_rear_len_ft: null,
+    wall_left_len_ft: null,
+    wall_right_len_ft: null,
+    wall_page_horizontal_len_ft: null,
+    wall_page_vertical_len_ft: null,
+    window_north_area_sqft: null,
+    window_south_area_sqft: null,
+    window_east_area_sqft: null,
+    window_west_area_sqft: null,
+    window_front_area_sqft: null,
+    window_rear_area_sqft: null,
+    window_left_area_sqft: null,
+    window_right_area_sqft: null,
+    window_count: null,
+    windows: { value: null, unresolved: true, reason: "discovered by geometric wall-tracing, not read by the vision pass - window data not determined" },
+    door_count: null,
+    unresolved: true,
+    reason: "room discovered by geometric wall-tracing (Stage 3-6) with no matching entry in the whole-sheet vision read - confirm this is a real room",
+    duct_location: { value: null, unresolved: false },
+    duct_insulation_r_value: { value: null, unresolved: false },
+    duct_source: null,
+    duct_confidence: null,
+    ceiling_height_ft: null,
+    ceiling_height_ft_elevation_derived: null,
+    room_label_text: geomRoom.name,
+    source_sheet: null,
+    ...geometryFields,
+  };
 }
 
 function stripJsonFences(text: string): string {
@@ -639,11 +707,135 @@ export async function POST(request: Request) {
     }
   }
 
-  const unresolvedItems = collectUnresolvedItems(extraction, extractionConfidenceThreshold);
   // Shared between the drawings update and the history insert below so
   // both rows agree on exactly when this extraction completed, rather
   // than two independent now() calls a few milliseconds apart.
   const extractionCompletedAt = new Date().toISOString();
+
+  // Takeoff-pipeline v2, Stages 1-2: sheet index + scale gate. Runs
+  // BEFORE the drawings row is saved below, unlike the floor-plan
+  // auto-detect and history-insert blocks further down - Stage 3-6
+  // right after this one enriches `extraction.rooms` in place, so that
+  // enrichment has to land before the one save that persists
+  // `extracted_data`. A failure anywhere in Stages 1-2 is logged, not
+  // surfaced - the drawing's own vision-extraction result (already
+  // computed above) is never discarded over it, same best-effort
+  // standard as every other block in this file.
+  let stageOneTwoSummary: Awaited<ReturnType<typeof runSheetIndexAndScaleGate>> | null = null;
+  try {
+    stageOneTwoSummary = await runSheetIndexAndScaleGate({
+      supabase,
+      anthropic,
+      drawingId,
+      projectId: drawing.project_id,
+      fileBuffer,
+      isPdf,
+      extraction,
+      extractionRunId,
+      extractedAt: extractionCompletedAt,
+    });
+  } catch (err) {
+    console.error("runSheetIndexAndScaleGate failed", drawingId, err);
+  }
+
+  // Takeoff-pipeline v2, Stages 3-6: wall graph, room polygons, label
+  // containment - for every floor-plan sheet Stage 2 just CONFIRMED a
+  // real scale for (its own hard gate: "block stages 3-8 for that
+  // sheet" otherwise) and that has real vector line content (no
+  // geometric sanity check exists yet for a raster-only sheet's
+  // estimated coordinates - see runSheetIndexAndScaleGate's own comment
+  // on the same gap). Enriches extraction.rooms[] in place (matched by
+  // normalized name, same correlation applyExtractedDataImpl already
+  // uses everywhere else) rather than writing to the `rooms` table
+  // directly - there usually isn't a `rooms` row yet at extraction time
+  // (room creation happens later, when the pipeline's Rooms & Envelope
+  // stage applies this same extracted_data) - and persists
+  // wall_segments rows directly (not part of the extraction JSON).
+  const stage36Notes: string[] = [];
+  for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
+    if (!fp.parsed || fp.agreedRatio == null) continue;
+    try {
+      const textRuns = findTextRuns(fp.parsed.segments);
+      const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+        const dataUri = await renderPdfPageCropToPngDataUri(fileBuffer, fp.pageIndex, crop);
+        return ocrCropText(anthropic, dataUri);
+      };
+      const geometry = await runRoomGeometryStage({
+        parsed: fp.parsed,
+        textRuns,
+        agreedRatioFeetPerPoint: fp.agreedRatio,
+        ocr,
+      });
+
+      for (const geomRoom of geometry.rooms) {
+        const key = normalizeRoomNameForMatch(geomRoom.name);
+        const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
+        const geometryFields: Pick<
+          DrawingExtraction["rooms"][number],
+          "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
+        > = {
+          polygon: geomRoom.polygonFt,
+          net_area_sqft: geomRoom.netAreaSqft,
+          gross_area_sqft: geomRoom.grossAreaSqft,
+          perimeter_ft: geomRoom.perimeterFt,
+          label_text_exact: geomRoom.name,
+          polygon_confidence: geomRoom.confidence,
+          polygon_source_sheet_id: fp.sheetId,
+        };
+        if (existingIndex >= 0) {
+          extraction.rooms[existingIndex] = { ...extraction.rooms[existingIndex], ...geometryFields };
+        } else {
+          // A genuinely new room this geometry pass revealed that the
+          // whole-sheet vision read either missed or named differently
+          // enough that normalized matching didn't connect them - real
+          // information, not discarded (the exact "Wet Bar"/"STAIRS"
+          // case buildRoomInsertPayload's own comment already treats
+          // this way for other sources). Everything this geometry stage
+          // doesn't determine (windows, ducts, wall lengths) stays
+          // null/unresolved, same as any other information gap.
+          extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
+        }
+        if (geomRoom.sourceRegionLabelCount > 1) {
+          stage36Notes.push(
+            `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.sourceRegionLabelCount} labels (Stage 6: possible merge, confirm the split)`,
+          );
+        }
+      }
+      stage36Notes.push(...geometry.unresolvedNotes);
+
+      if (geometry.wallSegments.length > 0) {
+        const { error: wallInsertError } = await supabase.from("wall_segments").insert(
+          geometry.wallSegments.map((w) => ({
+            project_id: drawing.project_id,
+            sheet_id: fp.sheetId,
+            start_x_norm: w.startXNorm,
+            start_y_norm: w.startYNorm,
+            end_x_norm: w.endXNorm,
+            end_y_norm: w.endYNorm,
+            start_x_ft: w.startXFt,
+            start_y_ft: w.startYFt,
+            end_x_ft: w.endXFt,
+            end_y_ft: w.endYFt,
+            thickness_in: w.thicknessIn,
+            wall_type: w.wallType,
+            orientation_deg: w.orientationDeg,
+            detection_method: "vector",
+            confidence: 0.8,
+            bbox: w.bbox,
+            extraction_run_id: extractionRunId,
+            extracted_at: extractionCompletedAt,
+          })),
+        );
+        if (wallInsertError) {
+          console.error("wall_segments insert failed", drawingId, fp.pageIndex, wallInsertError.message);
+        }
+      }
+    } catch (err) {
+      console.error("runRoomGeometryStage failed", drawingId, fp.pageIndex, err);
+    }
+  }
+
+  const unresolvedItems = [...collectUnresolvedItems(extraction, extractionConfidenceThreshold), ...stage36Notes];
 
   const { error: updateError } = await supabase
     .from("drawings")
@@ -712,32 +904,8 @@ export async function POST(request: Request) {
     console.error("drawing_extraction_history insert failed", drawingId, historyError.message);
   }
 
-  // Takeoff-pipeline v2, Stages 1-2: sheet index + scale gate. Runs
-  // after the drawing's own extraction is already safely saved above -
-  // a failure anywhere in here is logged, not surfaced, same standard
-  // as the two best-effort blocks above it.
-  let stageOneTwoSummary: {
-    sheetIds: string[];
-    floorPlanCount: number;
-    confirmedScaleCount: number;
-    unresolvedScaleCount: number;
-  } | null = null;
-  try {
-    stageOneTwoSummary = await runSheetIndexAndScaleGate({
-      supabase,
-      anthropic,
-      drawingId,
-      projectId: drawing.project_id,
-      fileBuffer,
-      isPdf,
-      extraction,
-      extractionRunId,
-      extractedAt: extractionCompletedAt,
-    });
-  } catch (err) {
-    console.error("runSheetIndexAndScaleGate failed", drawingId, err);
-  }
-
+  // Takeoff-pipeline v2 - finalize the extraction_runs row started
+  // before Stages 1-6 above ran.
   if (extractionRunId) {
     const { error: runUpdateError } = await supabase
       .from("extraction_runs")

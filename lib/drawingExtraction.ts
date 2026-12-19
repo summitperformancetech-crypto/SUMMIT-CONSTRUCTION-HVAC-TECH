@@ -275,6 +275,29 @@ export type ExtractedRoom = {
     unresolved: boolean;
     reason: string | null;
   } | null;
+  // Takeoff-pipeline v2, Stages 3-6 (lib/roomGeometryPipeline.ts) - a TRUE
+  // wall polygon recovered from a confirmed-scale vector floor-plan
+  // sheet's own line geometry, replacing room_position's AI-estimated
+  // bounding box for any room this ran on. Optional/nullable like
+  // room_position above, for the identical reason: most rooms (any
+  // extraction without a vector-content, scale-confirmed floor plan)
+  // never get this populated at all - always read defensively. Distinct
+  // from floor_area_sqft (the pre-existing, still-live Manual J input,
+  // untouched by this feature) - net_area_sqft is the new, precisely-
+  // measured figure; carrying it into rooms.net_area_sqft does not
+  // redirect what Manual J itself reads.
+  polygon?: [number, number][] | null;
+  net_area_sqft?: number | null;
+  gross_area_sqft?: number | null;
+  perimeter_ft?: number | null;
+  // Stage 6's verbatim requirement - the OCR'd label exactly as read,
+  // zero normalization. Distinct from `name` above (which this same
+  // pipeline also sets to the identical string when it creates/matches
+  // a room - label_text_exact exists as the untouched source-of-truth
+  // copy for audit/comparison even if `name` is later hand-edited).
+  label_text_exact?: string | null;
+  polygon_confidence?: number | null;
+  polygon_source_sheet_id?: string | null;
 };
 
 export type ExtractedOrientation = {

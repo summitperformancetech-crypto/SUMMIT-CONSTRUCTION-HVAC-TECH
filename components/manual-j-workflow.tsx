@@ -110,6 +110,7 @@ export type RoomRow = ManualJRoom & {
   label_text_exact: string | null;
   polygon_confidence: number | null;
   polygon_source_sheet_id: string | null;
+  volume_cuft: number | null;
 };
 
 // SUMMIT-REPORT-STANDARD.md Section 5.3 - equipment selection is per
@@ -185,7 +186,7 @@ type EnvelopeFormValues = {
 };
 
 export const ROOM_COLUMNS =
-  "id, project_id, name, level, floor_area_sqft, ceiling_height_ft, ceiling_exposed, floor_exposed, is_conditioned, is_bedroom, room_type, occupant_count, sensible_gain_override, latent_gain_override, duct_location, duct_insulation_r_value, duct_source, duct_confidence, zone_id, wall_north_len_ft, wall_south_len_ft, wall_east_len_ft, wall_west_len_ft, wall_front_len_ft, wall_rear_len_ft, wall_left_len_ft, wall_right_len_ft, wall_north_exposure_type, wall_south_exposure_type, wall_east_exposure_type, wall_west_exposure_type, window_north_area_sqft, window_south_area_sqft, window_east_area_sqft, window_west_area_sqft, window_front_area_sqft, window_rear_area_sqft, window_left_area_sqft, window_right_area_sqft, door_count, position_x_norm, position_y_norm, position_source_drawing_id, position_source_page_number, polygon, net_area_sqft, gross_area_sqft, perimeter_ft, label_text_exact, polygon_confidence, polygon_source_sheet_id";
+  "id, project_id, name, level, floor_area_sqft, ceiling_height_ft, ceiling_exposed, floor_exposed, is_conditioned, is_bedroom, room_type, occupant_count, sensible_gain_override, latent_gain_override, duct_location, duct_insulation_r_value, duct_source, duct_confidence, zone_id, wall_north_len_ft, wall_south_len_ft, wall_east_len_ft, wall_west_len_ft, wall_front_len_ft, wall_rear_len_ft, wall_left_len_ft, wall_right_len_ft, wall_north_exposure_type, wall_south_exposure_type, wall_east_exposure_type, wall_west_exposure_type, window_north_area_sqft, window_south_area_sqft, window_east_area_sqft, window_west_area_sqft, window_front_area_sqft, window_rear_area_sqft, window_left_area_sqft, window_right_area_sqft, door_count, position_x_norm, position_y_norm, position_source_drawing_id, position_source_page_number, polygon, net_area_sqft, gross_area_sqft, perimeter_ft, label_text_exact, polygon_confidence, polygon_source_sheet_id, volume_cuft";
 
 const ZONE_COLUMNS =
   "id, project_id, name, ahu_label, created_at, selected_equipment_id, selected_air_handler_equipment_id, equipment_selection_notes, ahu_position_x_norm, ahu_position_y_norm, ahu_position_source_drawing_id, ahu_position_source_page_number, return_position_x_norm, return_position_y_norm, return_position_source_drawing_id, return_position_source_page_number, condenser_position_x_norm, condenser_position_y_norm, condenser_position_source_drawing_id, condenser_position_source_page_number, corridor_graph";
@@ -252,6 +253,7 @@ function buildRoomInsertPayload(
     label_text_exact: room.label_text_exact ?? null,
     polygon_confidence: room.polygon_confidence ?? null,
     polygon_source_sheet_id: room.polygon_source_sheet_id ?? null,
+    volume_cuft: room.volume_cuft ?? null,
   };
 }
 
@@ -1271,6 +1273,7 @@ export const ManualJWorkflow = forwardRef<
             updatePayload.label_text_exact = extractedRoom.label_text_exact ?? null;
             updatePayload.polygon_confidence = extractedRoom.polygon_confidence ?? null;
             updatePayload.polygon_source_sheet_id = extractedRoom.polygon_source_sheet_id ?? null;
+            updatePayload.volume_cuft = extractedRoom.volume_cuft ?? null;
           }
           if (Object.keys(updatePayload).length === 0) continue;
 

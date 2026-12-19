@@ -87,6 +87,7 @@ function makeRoom(overrides: Partial<RoomRow>): RoomRow {
     label_text_exact: null,
     polygon_confidence: null,
     polygon_source_sheet_id: null,
+    volume_cuft: null,
     ...overrides,
   };
 }

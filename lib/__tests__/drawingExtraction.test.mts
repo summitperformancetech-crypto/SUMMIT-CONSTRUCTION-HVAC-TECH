@@ -10,11 +10,16 @@ import { describe, it, expect } from "vitest";
 import {
   collectUnresolvedItems,
   deriveFloorAreaFromPageDimensions,
+  computeRoomVolumes,
+  flagOpeningScheduleReconciliation,
+  parseOpeningSizeToInches,
   type DrawingExtraction,
   type ExtractedEnvelope,
   type ExtractedRoom,
   type ExtractedField,
   type ExtractedSheet,
+  type ExtractedWindowScheduleEntry,
+  type ExtractedDoorScheduleEntry,
 } from "../drawingExtraction";
 
 function resolvedField<T>(value: T | null = null): ExtractedField<T> {
@@ -340,5 +345,168 @@ describe("collectUnresolvedItems - Stage 1 sheet classification confidence", () 
     const extraction = { ...baseExtraction([]), sheets: [legacySheet] };
     expect(() => collectUnresolvedItems(extraction)).not.toThrow();
     expect(collectUnresolvedItems(extraction)).toEqual([]);
+  });
+});
+
+describe("parseOpeningSizeToInches - Stage 7", () => {
+  it("parses feet-inches x feet-inches", () => {
+    expect(parseOpeningSizeToInches(`3'0" X 7'0"`)).toEqual({ widthIn: 36, heightIn: 84 });
+  });
+  it("parses feet-inches with dashes and lowercase x", () => {
+    expect(parseOpeningSizeToInches(`3'-0" x 6'-8"`)).toEqual({ widthIn: 36, heightIn: 80 });
+  });
+  it("parses plain-inch notation", () => {
+    expect(parseOpeningSizeToInches("36 X 80")).toEqual({ widthIn: 36, heightIn: 80 });
+  });
+  it("returns null for unparseable text", () => {
+    expect(parseOpeningSizeToInches("SEE DETAIL 4/A3.0")).toBeNull();
+  });
+  it("returns null for null input", () => {
+    expect(parseOpeningSizeToInches(null)).toBeNull();
+  });
+});
+
+function baseWindowEntry(overrides: Partial<ExtractedWindowScheduleEntry> = {}): ExtractedWindowScheduleEntry {
+  return {
+    mark: "A",
+    size: `3'0" X 7'0"`,
+    description: null,
+    quantity: 4,
+    plan_tag_count: 4,
+    elevation_tag_count: null,
+    unresolved: false,
+    reason: null,
+    ...overrides,
+  };
+}
+
+function baseDoorEntry(overrides: Partial<ExtractedDoorScheduleEntry> = {}): ExtractedDoorScheduleEntry {
+  return {
+    mark: "1",
+    size: `3'0" X 6'8"`,
+    description: null,
+    quantity: 2,
+    plan_tag_count: 2,
+    unresolved: false,
+    reason: null,
+    ...overrides,
+  };
+}
+
+describe("flagOpeningScheduleReconciliation - Stage 7", () => {
+  it("does not flag a window entry whose plan tag count matches the schedule quantity", () => {
+    const extraction = { ...baseExtraction([]), window_schedule: [baseWindowEntry()] };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.window_schedule![0].unresolved).toBe(false);
+  });
+
+  it('flags a real mismatch between schedule quantity and plan tag count ("never pick one side silently")', () => {
+    const extraction = { ...baseExtraction([]), window_schedule: [baseWindowEntry({ quantity: 4, plan_tag_count: 3 })] };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.window_schedule![0].unresolved).toBe(true);
+    expect(result.window_schedule![0].reason).toContain("schedule says 4x mark \"A\"");
+    expect(result.window_schedule![0].reason).toContain("3 tag(s)");
+  });
+
+  it("appends to an existing reason rather than overwriting it (window_schedule's blanket distrust)", () => {
+    const extraction = {
+      ...baseExtraction([]),
+      window_schedule: [baseWindowEntry({ quantity: 4, plan_tag_count: 3, unresolved: true, reason: "blanket verification notice" })],
+    };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.window_schedule![0].reason).toContain("blanket verification notice");
+    expect(result.window_schedule![0].reason).toContain("schedule says");
+  });
+
+  it("flags an elevation-vs-plan tag count disagreement", () => {
+    const extraction = {
+      ...baseExtraction([]),
+      window_schedule: [baseWindowEntry({ quantity: 4, plan_tag_count: 4, elevation_tag_count: 3 })],
+    };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.window_schedule![0].unresolved).toBe(true);
+    expect(result.window_schedule![0].reason).toContain("elevation sheet");
+  });
+
+  it("does not flag when plan_tag_count is null (couldn't locate tags, not a counted 0)", () => {
+    const extraction = { ...baseExtraction([]), window_schedule: [baseWindowEntry({ quantity: 4, plan_tag_count: null })] };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.window_schedule![0].unresolved).toBe(false);
+  });
+
+  it("flags a door schedule mismatch (door_schedule has no blanket reason to preserve)", () => {
+    const extraction = { ...baseExtraction([]), door_schedule: [baseDoorEntry({ quantity: 2, plan_tag_count: 1 })] };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.door_schedule![0].unresolved).toBe(true);
+    expect(result.door_schedule![0].reason).toContain("schedule says 2x mark \"1\"");
+  });
+
+  it("does not flag a matching door schedule entry", () => {
+    const extraction = { ...baseExtraction([]), door_schedule: [baseDoorEntry()] };
+    const result = flagOpeningScheduleReconciliation(extraction);
+    expect(result.door_schedule![0].unresolved).toBe(false);
+  });
+});
+
+describe("collectUnresolvedItems surfaces Stage 7 reconciliation conflicts", () => {
+  it("surfaces a window_schedule reconciliation conflict per-entry", () => {
+    const flagged = flagOpeningScheduleReconciliation({
+      ...baseExtraction([]),
+      window_schedule: [baseWindowEntry({ quantity: 4, plan_tag_count: 3 })],
+    });
+    const items = collectUnresolvedItems(flagged);
+    expect(items.some((i) => i.startsWith("window_schedule[A]:"))).toBe(true);
+  });
+
+  it("surfaces a door_schedule reconciliation conflict per-entry", () => {
+    const flagged = flagOpeningScheduleReconciliation({
+      ...baseExtraction([]),
+      door_schedule: [baseDoorEntry({ quantity: 2, plan_tag_count: 1 })],
+    });
+    const items = collectUnresolvedItems(flagged);
+    expect(items.some((i) => i.startsWith("door_schedule[1]:"))).toBe(true);
+  });
+
+  it("does not surface anything for a clean schedule", () => {
+    const flagged = flagOpeningScheduleReconciliation({
+      ...baseExtraction([]),
+      window_schedule: [baseWindowEntry()],
+      door_schedule: [baseDoorEntry()],
+    });
+    const items = collectUnresolvedItems(flagged);
+    expect(items.some((i) => i.startsWith("window_schedule[") || i.startsWith("door_schedule["))).toBe(false);
+  });
+});
+
+describe("computeRoomVolumes - Stage 8", () => {
+  it("computes volume from net_area_sqft and the room's own ceiling height", () => {
+    const extraction = baseExtraction([baseRoom({ net_area_sqft: 200, ceiling_height_ft: 9 })]);
+    const result = computeRoomVolumes(extraction);
+    expect(result.rooms[0].volume_cuft).toBe(1800);
+  });
+
+  it("falls back to the envelope-wide ceiling height when the room has none of its own", () => {
+    const extraction = baseExtraction([baseRoom({ net_area_sqft: 200, ceiling_height_ft: null })]);
+    extraction.building_envelope.ceiling_height_ft = resolvedField(10);
+    const result = computeRoomVolumes(extraction);
+    expect(result.rooms[0].volume_cuft).toBe(2000);
+  });
+
+  it("leaves volume_cuft unset when net_area_sqft is missing (no confirmed-scale geometry ran)", () => {
+    const extraction = baseExtraction([baseRoom({ net_area_sqft: null, ceiling_height_ft: 9 })]);
+    const result = computeRoomVolumes(extraction);
+    expect(result.rooms[0].volume_cuft).toBeUndefined();
+  });
+
+  it("leaves volume_cuft unset when no height is available anywhere (the legitimate manual-entry gap)", () => {
+    const extraction = baseExtraction([baseRoom({ net_area_sqft: 200, ceiling_height_ft: null })]);
+    const result = computeRoomVolumes(extraction);
+    expect(result.rooms[0].volume_cuft).toBeUndefined();
+  });
+
+  it("never derives volume from floor_area_sqft as a stand-in for net_area_sqft", () => {
+    const extraction = baseExtraction([baseRoom({ floor_area_sqft: 150, net_area_sqft: null, ceiling_height_ft: 9 })]);
+    const result = computeRoomVolumes(extraction);
+    expect(result.rooms[0].volume_cuft).toBeUndefined();
   });
 });

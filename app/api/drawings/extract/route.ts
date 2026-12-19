@@ -10,6 +10,9 @@ import {
   flagWaterHeaterLoadRisk,
   flagRoomCeilingHeightConflicts,
   flagWindowScheduleForVerification,
+  flagOpeningScheduleReconciliation,
+  parseOpeningSizeToInches,
+  computeRoomVolumes,
   verifyEnvelopeConflictDisclaimers,
   flagCeilingInsulationRValueConflicts,
   roomsNeedingCeilingHeightFollowUp,
@@ -652,6 +655,11 @@ export async function POST(request: Request) {
   extraction = flagWindowScheduleForVerification(extraction);
   extraction = verifyEnvelopeConflictDisclaimers(extraction);
   extraction = flagCeilingInsulationRValueConflicts(extraction);
+  // Takeoff-pipeline v2, Stage 7. Runs AFTER flagWindowScheduleForVerification
+  // (see that function's own updated comment) so a real reconciliation
+  // finding appends to window_schedule's existing blanket reason rather
+  // than being overwritten by it.
+  extraction = flagOpeningScheduleReconciliation(extraction);
 
   // Diagnosed 2026-08-14: two mechanical-transcription fixes
   // (room_label_text, ceiling_insulation_callout_text - see their
@@ -832,6 +840,66 @@ export async function POST(request: Request) {
       }
     } catch (err) {
       console.error("runRoomGeometryStage failed", drawingId, fp.pageIndex, err);
+    }
+  }
+
+  // Takeoff-pipeline v2, Stage 8 (heights/volume).
+  extraction = computeRoomVolumes(extraction);
+
+  // Takeoff-pipeline v2, Stage 7 (openings + schedule reconciliation):
+  // persist opening_detections from the window/door schedule tables
+  // (already transcribed above, plan_tag_count already reconciled by
+  // flagOpeningScheduleReconciliation). This is schedule-sourced, not
+  // real per-symbol geometric detection (no reliable window/door SYMBOL
+  // detector exists yet, vector or raster - a real, flagged gap, not
+  // silently treated as equivalent) - width_in/height_in come from
+  // parseOpeningSizeToInches on the schedule's own "size" text.
+  // opening_detections.sheet_id is NOT NULL, so every row is attributed
+  // to the project's first floor-plan sheet this run touched (the
+  // physical openings live there, even though the schedule TABLE itself
+  // may be printed on a different sheet) - an approximation, flagged
+  // here rather than silently presented as "the sheet this opening was
+  // found on."
+  const openingAttributionSheetId = stageOneTwoSummary?.floorPlanSheets[0]?.sheetId ?? null;
+  if (openingAttributionSheetId) {
+    const openingRows: Record<string, unknown>[] = [];
+    for (const entry of extraction.window_schedule ?? []) {
+      const size = parseOpeningSizeToInches(entry.size);
+      openingRows.push({
+        project_id: drawing.project_id,
+        sheet_id: openingAttributionSheetId,
+        type: "window",
+        tag_text_exact: entry.mark,
+        schedule_row_id: entry.mark,
+        width_in: size?.widthIn ?? null,
+        height_in: size?.heightIn ?? null,
+        confidence: entry.unresolved ? 0.4 : 0.7,
+        extraction_method: "vision",
+        extraction_run_id: extractionRunId,
+        extracted_at: extractionCompletedAt,
+      });
+    }
+    for (const entry of extraction.door_schedule ?? []) {
+      const size = parseOpeningSizeToInches(entry.size);
+      openingRows.push({
+        project_id: drawing.project_id,
+        sheet_id: openingAttributionSheetId,
+        type: "door",
+        tag_text_exact: entry.mark,
+        schedule_row_id: entry.mark,
+        width_in: size?.widthIn ?? null,
+        height_in: size?.heightIn ?? null,
+        confidence: entry.unresolved ? 0.4 : 0.8,
+        extraction_method: "vision",
+        extraction_run_id: extractionRunId,
+        extracted_at: extractionCompletedAt,
+      });
+    }
+    if (openingRows.length > 0) {
+      const { error: openingInsertError } = await supabase.from("opening_detections").insert(openingRows);
+      if (openingInsertError) {
+        console.error("opening_detections insert failed", drawingId, openingInsertError.message);
+      }
     }
   }
 

@@ -298,6 +298,11 @@ export type ExtractedRoom = {
   label_text_exact?: string | null;
   polygon_confidence?: number | null;
   polygon_source_sheet_id?: string | null;
+  // Stage 8 ("Volume = net area x height") - computed in
+  // app/api/drawings/extract/route.ts once net_area_sqft above and a
+  // ceiling height (this room's own, or the envelope-wide fallback) are
+  // both available; null until then, never derived from floor_area_sqft.
+  volume_cuft?: number | null;
 };
 
 export type ExtractedOrientation = {
@@ -474,11 +479,27 @@ export type ExtractedSheet = {
 // reliable. Not applied to ExtractedDoorScheduleEntry below - the door
 // schedule hasn't shown the same failure pattern, so it isn't tarred with
 // the same blanket distrust without its own evidence.
+// Takeoff-pipeline v2, Stage 7 (openings + schedule reconciliation).
+// How many times THIS mark's tag actually appears on the floor plan(s)
+// themselves - a plain count, not a judgment call - so
+// flagOpeningScheduleReconciliation below can deterministically compare
+// it against `quantity` (the schedule table's own stated count) and
+// raise a real UNRESOLVED conflict on a mismatch, per the task's "plan
+// tag count vs. schedule quantity, per tag" requirement. Null when the
+// mark genuinely can't be located on any plan sheet (not 0 - 0 is a
+// real, counted "this mark's tag never appears on a plan," a stronger
+// and more specific fact than "couldn't tell").
 export type ExtractedWindowScheduleEntry = {
   mark: string;
   size: string | null;
   description: string | null;
   quantity: number | null;
+  plan_tag_count: number | null;
+  // Same count, but on elevation sheets specifically (when elevations
+  // exist and show tags) - the task's second reconciliation axis ("tags
+  // shown on elevations vs. plans"). Null when no elevation sheet shows
+  // window tags at all (the common case), not 0.
+  elevation_tag_count: number | null;
   unresolved: boolean;
   reason: string | null;
 };
@@ -495,6 +516,18 @@ export type ExtractedDoorScheduleEntry = {
   size: string | null;
   description: string | null;
   quantity: number | null;
+  // Stage 7, same reconciliation purpose as ExtractedWindowScheduleEntry's
+  // own field above.
+  plan_tag_count: number | null;
+  // Stage 7 adds a real per-entry review mechanism here that didn't
+  // exist before (door_schedule was never flagged at all, unlike
+  // window_schedule's own blanket distrust) - set ONLY by
+  // flagOpeningScheduleReconciliation below when plan_tag_count
+  // disagrees with quantity, never by the model itself (door_schedule
+  // hasn't shown window_schedule's transcription-reliability problem,
+  // so it isn't given a blanket low-confidence default).
+  unresolved: boolean;
+  reason: string | null;
 };
 
 // Phase 2, item 8. Cross-check only, for Manual S: the original
@@ -817,10 +850,10 @@ Respond with STRICT JSON only — no markdown code fences, no commentary, nothin
     }
   ],
   "window_schedule": [
-    { "mark": string, "size": string | null, "description": string | null, "quantity": number | null }
+    { "mark": string, "size": string | null, "description": string | null, "quantity": number | null, "plan_tag_count": number | null, "elevation_tag_count": number | null }
   ],
   "door_schedule": [
-    { "mark": string, "size": string | null, "description": string | null, "quantity": number | null }
+    { "mark": string, "size": string | null, "description": string | null, "quantity": number | null, "plan_tag_count": number | null }
   ],
   "hvac_equipment": [
     { "label": string, "equipment_type": string | null, "tonnage": number | null, "cooling_btu": number | null, "heating_type": string | null }
@@ -871,7 +904,9 @@ STEP 11 — HVAC equipment location, document-level. A short description of wher
 
 STEP 12 — Window schedule. If the drawing set includes a window schedule table, transcribe it verbatim into "window_schedule": one entry per row, with "mark", "size" (as printed, e.g. "3'0\" X 7'0\""), "description", and "quantity". Read the MARK column of THIS specific table and transcribe exactly what character is printed for each row - window schedule marks are conventionally LETTERS (A, B, C..., typically skipping "I" to avoid confusion with the numeral "1"), while a DOOR SCHEDULE elsewhere on the same sheet conventionally uses NUMBERS (1, 2, 3...) - these are two different tables with two different marking conventions on the same page, and neither the door schedule's numbering nor any other numbered callout on the sheet (room reference circles, detail markers) belongs in the window schedule's mark column. If a description references another sheet (e.g. "SEE SHEET A2.0"), transcribe that reference exactly as printed, character by character - never substitute, round, or "correct" a sheet number to one that looks more familiar from your STEP 1 inventory, even if the printed one seems unexpected; report it exactly as drawn, not as a guess. Do not invent a mark that isn't in the table, and do not attempt to determine which room uses which mark - that correlation is not part of this extraction.
 
-STEP 13 — Door schedule. Same treatment as STEP 12, into "door_schedule", if a door schedule table is present.
+Also, for EACH mark, separately count: "plan_tag_count" - literally count how many times that mark's tag symbol (a small circle, hexagon, or bare letter next to a window opening) appears across every FLOOR PLAN sheet in this set - a plain mechanical count of a real, visible symbol, not an inference from the schedule's own stated quantity (which may legitimately disagree - that disagreement is exactly what this count is for). Leave it null only if you genuinely cannot locate ANY window tags on the plans at all (e.g. the floor plan doesn't callout window marks); report 0 if you looked and a specific mark's tag genuinely doesn't appear anywhere on the plans. Also "elevation_tag_count" - the same count, but on elevation sheets specifically, only if an elevation sheet in this set actually shows window tags; leave null if no elevation shows tags at all (the common case - most elevations don't).
+
+STEP 13 — Door schedule. Same treatment as STEP 12, into "door_schedule", if a door schedule table is present - including its own "plan_tag_count" (door tags on the floor plans; no elevation-count equivalent for doors).
 
 STEP 14 — Square footage summary. If the drawing set includes its own printed summary table of square footage by area (e.g. "Main Living", "Front Porch", "3-Car Garage", "Total"), transcribe it into "square_footage_summary": one entry per row, with "label" (as printed) and "sqft". This is a cross-check against summed room floor areas, not a value applied anywhere.
 
@@ -1071,6 +1106,24 @@ export function collectUnresolvedItems(
     );
   }
 
+  // Stage 7 real reconciliation conflicts (flagOpeningScheduleReconciliation)
+  // - surfaced per-entry, in addition to the blanket window_schedule note
+  // above, since a specific plan-vs-schedule count mismatch is a more
+  // actionable finding than the generic "needs verification" caveat
+  // every window_schedule entry already carries. door_schedule has no
+  // blanket note (see its own unresolved/reason comment), so this is
+  // the only place its conflicts surface.
+  windowScheduleEntries.forEach((entry) => {
+    if (entry.unresolved && entry.reason?.includes("schedule says")) {
+      items.push(`window_schedule[${entry.mark}]: ${entry.reason}`);
+    }
+  });
+  (extraction.door_schedule ?? []).forEach((entry) => {
+    if (entry.unresolved) {
+      items.push(`door_schedule[${entry.mark}]: ${entry.reason}`);
+    }
+  });
+
   // Phase 3, item 4. Conditional by construction (see EXTRACTION_PROMPT's
   // "Other rules") - the model only ever populates this when it found
   // specific evidence of a possible stale revision, so its mere presence
@@ -1239,6 +1292,30 @@ export function deriveFloorAreaFromPageDimensions(extraction: DrawingExtraction)
     if (room.wall_page_horizontal_len_ft == null || room.wall_page_vertical_len_ft == null) return room;
     const computed = room.wall_page_horizontal_len_ft * room.wall_page_vertical_len_ft;
     return { ...room, floor_area_sqft: Math.round(computed * 100) / 100 };
+  });
+  return { ...extraction, rooms };
+}
+
+// Takeoff-pipeline v2, Stage 8: "Volume = net area x height." The
+// height-from-a-sheet-with-provenance half of Stage 8 already exists
+// from prior work (ExtractedRoom.ceiling_height_ft /
+// ceiling_height_ft_elevation_derived, flagRoomCeilingHeightConflicts,
+// the envelope-wide fallback applyExtractedDataImpl's form-fill already
+// uses) - this is the one genuinely new piece Stage 5's real
+// net_area_sqft unlocks: multiplying it by whichever height is already
+// available (this room's own, or the building-wide envelope fallback,
+// same precedence the form-fill uses) for every room that has both. A
+// room with no net_area_sqft (no confirmed-scale vector floor plan ran
+// for it) or no height at all (the task's own "legitimate manual-entry
+// gap" case) simply has no volume_cuft yet - never computed from
+// floor_area_sqft (the less-precise legacy figure) as a stand-in.
+export function computeRoomVolumes(extraction: DrawingExtraction): DrawingExtraction {
+  const envelopeCeilingHeightFt = extraction.building_envelope.ceiling_height_ft?.value ?? null;
+  const rooms = extraction.rooms.map((room) => {
+    if (room.net_area_sqft == null) return room;
+    const heightFt = room.ceiling_height_ft ?? envelopeCeilingHeightFt;
+    if (heightFt == null) return room;
+    return { ...room, volume_cuft: room.net_area_sqft * heightFt };
   });
   return { ...extraction, rooms };
 }
@@ -1423,6 +1500,80 @@ export function flagWindowScheduleForVerification(extraction: DrawingExtraction)
       reason: WINDOW_SCHEDULE_VERIFICATION_REASON,
     })),
   };
+}
+
+// Takeoff-pipeline v2, Stage 7: "plan tag count vs. schedule quantity,
+// per tag... every mismatch becomes an UNRESOLVED conflict that shows
+// both values and both source sheets. Never pick one side silently."
+// Deterministic code comparison, not a model judgment call - same
+// pattern as every other flagXConflicts function in this file. Run
+// AFTER flagWindowScheduleForVerification (route.ts's own post-
+// processing order already does this) so a real reconciliation finding
+// APPENDS to window_schedule's existing blanket-distrust reason rather
+// than being silently overwritten by it - door_schedule has no such
+// blanket reason to preserve, so its own unresolved/reason is simply
+// set directly here (the only place that ever sets it, per that type's
+// own comment).
+// Parses a schedule's printed opening size (e.g. `3'0" X 7'0"`, `3'-0" x
+// 6'-8"`, or plain-inch notation `36 X 80`) into width/height inches.
+// Tries feet-inches notation first (the common architectural
+// convention for window/door schedules), falling back to a bare
+// number pair. Returns null rather than guess when neither pattern
+// matches - same discipline as lib/scaleGate.ts's parseDimensionLabelToFeet.
+export function parseOpeningSizeToInches(text: string | null): { widthIn: number; heightIn: number } | null {
+  if (!text) return null;
+  const normalized = text.replace(/[′’]/g, "'").replace(/[″”]/g, '"').trim();
+  const parts = normalized.split(/\s*[xX×]\s*/);
+  if (parts.length !== 2) return null;
+
+  const parseFeetInches = (s: string): number | null => {
+    const m = s.trim().match(/^(\d+)\s*'(?:[\s-]*(\d+)\s*"?)?$/);
+    if (!m) return null;
+    const feet = Number(m[1]);
+    const inches = m[2] ? Number(m[2]) : 0;
+    return feet * 12 + inches;
+  };
+  const widthFt = parseFeetInches(parts[0]);
+  const heightFt = parseFeetInches(parts[1]);
+  if (widthFt != null && heightFt != null) return { widthIn: widthFt, heightIn: heightFt };
+
+  const widthPlain = Number(parts[0].trim());
+  const heightPlain = Number(parts[1].trim());
+  if (Number.isFinite(widthPlain) && Number.isFinite(heightPlain) && widthPlain > 0 && heightPlain > 0) {
+    return { widthIn: widthPlain, heightIn: heightPlain };
+  }
+  return null;
+}
+
+export function flagOpeningScheduleReconciliation(extraction: DrawingExtraction): DrawingExtraction {
+  const reconcile = (mark: string, quantity: number | null, planTagCount: number | null): string | null => {
+    if (quantity == null || planTagCount == null) return null;
+    if (quantity === planTagCount) return null;
+    return `schedule says ${quantity}x mark "${mark}", but ${planTagCount} tag(s) for "${mark}" were found on the floor plan - confirm which is correct`;
+  };
+
+  const windowSchedule = (extraction.window_schedule ?? []).map((entry) => {
+    const planConflict = reconcile(entry.mark, entry.quantity, entry.plan_tag_count);
+    const elevationConflict =
+      entry.elevation_tag_count != null && entry.plan_tag_count != null && entry.elevation_tag_count !== entry.plan_tag_count
+        ? `${entry.plan_tag_count} tag(s) for "${entry.mark}" on the floor plan vs. ${entry.elevation_tag_count} on the elevation sheet(s) - confirm which is correct`
+        : null;
+    const newNotes = [planConflict, elevationConflict].filter((n): n is string => n != null);
+    if (newNotes.length === 0) return entry;
+    return {
+      ...entry,
+      unresolved: true,
+      reason: entry.reason ? `${entry.reason} · ${newNotes.join(" · ")}` : newNotes.join(" · "),
+    };
+  });
+
+  const doorSchedule = (extraction.door_schedule ?? []).map((entry) => {
+    const conflict = reconcile(entry.mark, entry.quantity, entry.plan_tag_count);
+    if (!conflict) return entry;
+    return { ...entry, unresolved: true, reason: entry.reason ? `${entry.reason} · ${conflict}` : conflict };
+  });
+
+  return { ...extraction, window_schedule: windowSchedule, door_schedule: doorSchedule };
 }
 
 // Diagnosed 2026-08-14 against ceiling_insulation_r_value: across three

@@ -230,8 +230,10 @@ export function pointInPolygon(x: number, y: number, poly: [number, number][]): 
 // Used only as the gross-area approximation's half-thickness term when
 // no measured double-line partner thickness applies to a given room's
 // specific boundary (see runRoomGeometryStage's own comment) - a
-// documented approximation, never presented as a measurement.
-const DEFAULT_WALL_THICKNESS_FT = 0.42;
+// documented approximation, never presented as a measurement. Exported
+// so lib/rasterRoomLabeling.ts's gross-area approximation uses the same
+// convention instead of a second, independently-chosen constant.
+export const DEFAULT_WALL_THICKNESS_FT = 0.42;
 
 type Axis = "h" | "v";
 type Run = { axis: Axis; pos: number; lo: number; hi: number };

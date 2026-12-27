@@ -39,7 +39,8 @@ import {
   MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
 } from "@/lib/scaleGate";
-import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
+import { runRoomGeometryStage, type GeometryRoomResult, type WallSegmentResult } from "@/lib/roomGeometryPipeline";
+import { tryRasterRoomGeometry } from "@/lib/rasterRoomGeometryStage";
 import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
@@ -342,7 +343,7 @@ async function runSheetIndexAndScaleGate(params: {
 // unresolved, the same as any other genuine information gap - never
 // guessed to fill out the shape.
 function buildMinimalRoomFromGeometry(
-  geomRoom: GeometryRoomResult,
+  geomRoom: Pick<GeometryRoomResult, "name" | "netAreaSqft">,
   geometryFields: Pick<
     DrawingExtraction["rooms"][number],
     "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
@@ -805,23 +806,80 @@ export async function POST(request: Request) {
       // per crop is a real infrastructure ceiling at this call volume,
       // not just slower.
       const cropRenderer = await openPdfPageCropRenderer(fileBuffer, fp.pageIndex);
-      let geometry;
+      type UnifiedGeomRoom = Pick<GeometryRoomResult, "name" | "netAreaSqft" | "grossAreaSqft" | "perimeterFt" | "polygonFt" | "confidence"> & {
+        compoundLabelCount: number;
+      };
+      let unifiedRooms: UnifiedGeomRoom[] = [];
+      let unresolvedNotes: string[] = [];
+      let wallSegments: WallSegmentResult[] = [];
       try {
         const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
           const dataUri = await cropRenderer.renderCrop(crop);
           return ocrCropText(anthropic, dataUri);
         };
-        geometry = await runRoomGeometryStage({
-          parsed: fp.parsed,
-          textRuns,
-          agreedRatioFeetPerPoint: fp.agreedRatio,
-          ocr,
-        });
+
+        // Primary: raster fill-tone geometry (see tryRasterRoomGeometry's
+        // own comment). Falls back to the vector line-pair method ONLY
+        // when the sheet has no solid wall-fill tone at all.
+        const pxPerFt = 96 / 72 / fp.agreedRatio;
+        let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
+        try {
+          raster = await tryRasterRoomGeometry({
+            fileBuffer,
+            pageIndex: fp.pageIndex,
+            pxPerFt,
+            textRuns,
+            ocr,
+            wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+          });
+        } catch (err) {
+          console.error("tryRasterRoomGeometry failed", drawingId, fp.pageIndex, err);
+        }
+
+        if (raster) {
+          unifiedRooms = raster.rooms.map((r) => ({
+            name: r.name,
+            netAreaSqft: r.netAreaSqft,
+            grossAreaSqft: r.grossAreaSqft,
+            perimeterFt: r.perimeterFt,
+            polygonFt: r.polygonFt,
+            confidence: r.confidence,
+            compoundLabelCount: r.names.length,
+          }));
+          unresolvedNotes = raster.unresolvedNotes;
+          // Known gap (see tryRasterRoomGeometry's own comment): the
+          // raster path doesn't produce wall_segments rows yet.
+        } else {
+          const geometry = await runRoomGeometryStage({
+            parsed: fp.parsed,
+            textRuns,
+            agreedRatioFeetPerPoint: fp.agreedRatio,
+            ocr,
+          });
+          unifiedRooms = geometry.rooms.map((r) => ({
+            name: r.name,
+            netAreaSqft: r.netAreaSqft,
+            grossAreaSqft: r.grossAreaSqft,
+            perimeterFt: r.perimeterFt,
+            polygonFt: r.polygonFt,
+            confidence: r.confidence,
+            compoundLabelCount: r.sourceRegionLabelCount,
+          }));
+          // Per the build order: a sheet with no solid wall-fill tone
+          // falls back to the older, less-trusted vector method - every
+          // room from it needs a human to confirm, not just the ones
+          // the vector method's own compound-region check would flag.
+          unresolvedNotes = [
+            `sheet has no solid wall-fill tone - fell back to the vector line-pair geometry method for this sheet's rooms; every room below needs human confirmation`,
+            ...geometry.unresolvedNotes,
+          ];
+          wallSegments = geometry.wallSegments;
+        }
       } finally {
         await cropRenderer.close();
       }
 
-      for (const geomRoom of geometry.rooms) {
+      for (const geomRoom of unifiedRooms) {
         const key = normalizeRoomNameForMatch(geomRoom.name);
         const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
         const geometryFields: Pick<
@@ -849,17 +907,17 @@ export async function POST(request: Request) {
           // null/unresolved, same as any other information gap.
           extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
         }
-        if (geomRoom.sourceRegionLabelCount > 1) {
+        if (geomRoom.compoundLabelCount > 1) {
           stage36Notes.push(
-            `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.sourceRegionLabelCount} labels (Stage 6: possible merge, confirm the split)`,
+            `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.compoundLabelCount} labels (Stage 6: possible merge, confirm the split)`,
           );
         }
       }
-      stage36Notes.push(...geometry.unresolvedNotes);
+      stage36Notes.push(...unresolvedNotes);
 
-      if (geometry.wallSegments.length > 0) {
+      if (wallSegments.length > 0) {
         const { error: wallInsertError } = await supabase.from("wall_segments").insert(
-          geometry.wallSegments.map((w) => ({
+          wallSegments.map((w) => ({
             project_id: drawing.project_id,
             sheet_id: fp.sheetId,
             start_x_norm: w.startXNorm,
@@ -885,7 +943,7 @@ export async function POST(request: Request) {
         }
       }
     } catch (err) {
-      console.error("runRoomGeometryStage failed", drawingId, fp.pageIndex, err);
+      console.error("room geometry stage failed", drawingId, fp.pageIndex, err);
     }
   }
 

@@ -1,0 +1,101 @@
+// Takeoff-pipeline v2, Stages 3-6 - raster path (primary, see the
+// FIX-ROOM-TAKEOFF build order, 2026-12-27): most real sheets draw walls
+// as solid gray fill, not a stroke pair (lib/rasterRoomGeometry.ts's own
+// header comment has the full diagnosis). findWallTone throws when no
+// such solid fill tone exists on a sheet at all - that's the signal
+// this returns null for, and the ONLY condition app/api/drawings/extract/
+// route.ts falls back to the older vector line-pair method
+// (runRoomGeometryStage) for. Any OTHER raster hiccup (a region nobody
+// could name, a tiny sliver) surfaces as its own unresolved note from
+// labelRasterRegions instead of triggering a wholesale fallback to a
+// different method.
+//
+// Known gap: unlike the vector path, this does not yet produce
+// wall_segments rows - the raster barrier mask doesn't carry per-wall
+// thickness/orientation in the same structured way runRoomGeometryStage's
+// double-line-pair measurement does. Not silently treated as equivalent;
+// a sheet geometry-ed via this path simply has no wall_segments rows.
+//
+// Pure except for the injected `ocr` callback and the PDF render itself
+// (renderPdfPageToPngDataUri launches a real headless browser - the
+// same "impure but no network/DB" exception lib/floorPlanRender.ts's
+// other callers already rely on), matching this codebase's existing
+// layering (lib/pdfRoomGeometry.ts, lib/roomGeometryPipeline.ts stay
+// testable without mocking a Next.js request).
+import sharp from "sharp";
+import { renderPdfPageToPngDataUri } from "./floorPlanRender";
+import type { findTextRuns } from "./pdfRoomGeometry";
+import {
+  findWallTone,
+  extractWallMask,
+  closeOpenings,
+  traceRegions,
+  graySelect,
+  traceRegionPolygon,
+  simplifyPolygon,
+  snapRightAngles,
+  type Grayscale,
+  type PolyPoint,
+} from "./rasterRoomGeometry";
+import { labelRasterRegions, type RasterLabelingResult } from "./rasterRoomLabeling";
+
+export async function tryRasterRoomGeometry(params: {
+  fileBuffer: Buffer;
+  pageIndex: number;
+  /** derived by the caller from Stage 2's confirmed agreed_ratio (feet
+   *  per PDF point): pxPerFt = (96/72) / agreedRatioFeetPerPoint, since
+   *  this module renders at 96 DPI (lib/floorPlanRender.ts's own
+   *  convention) and 1pt = 96/72 px at that DPI. */
+  pxPerFt: number;
+  textRuns: ReturnType<typeof findTextRuns>;
+  ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+  /** the whole-document vision pass's own room names (extraction.rooms[].name) -
+   *  see labelRasterRegions's preferExactWholeDocumentMatch. */
+  wholeDocumentRoomNames: string[];
+}): Promise<RasterLabelingResult | null> {
+  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, wholeDocumentRoomNames } = params;
+  const pngDataUri = await renderPdfPageToPngDataUri(fileBuffer, pageIndex);
+  const pngBuffer = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
+  const { data, info } = await sharp(pngBuffer).grayscale().raw().toBuffer({ resolveWithObject: true });
+  const gray: Grayscale = { data: new Uint8Array(data), width: info.width, height: info.height };
+  const { width: W, height: H } = info;
+
+  let tone: number;
+  let solidMask: Uint8Array;
+  try {
+    ({ tone, solidMask } = findWallTone(gray));
+  } catch {
+    return null; // no solid wall-fill tone on this sheet - caller falls back to vector
+  }
+
+  const wall = extractWallMask(solidMask, W, H, pxPerFt);
+  const dash = graySelect(gray, (v) => v >= 183 && v <= 215 && Math.abs(v - tone) > 8);
+  const dark = graySelect(gray, (v) => v < 150);
+  const { barrier } = closeOpenings(wall, dash, dark, W, H, pxPerFt);
+  const { labels, regions, outsideLabel } = traceRegions(barrier, W, H);
+
+  const epsilonPx = 0.05 * pxPerFt; // build-order step 5's <=0.05ft simplify tolerance
+  const polygonsFt = new Map<number, PolyPoint[]>();
+  for (const r of regions) {
+    if (r.label === outsideLabel) continue;
+    const raw = traceRegionPolygon(labels, W, H, r.label);
+    if (!raw) continue;
+    const simplified = snapRightAngles(simplifyPolygon(raw, epsilonPx));
+    polygonsFt.set(
+      r.label,
+      simplified.map((p) => ({ x: p.x / pxPerFt, y: p.y / pxPerFt })),
+    );
+  }
+
+  return labelRasterRegions({
+    regions,
+    outsideLabel,
+    polygonsFt,
+    pxPerFt,
+    pageWidthPx: W,
+    pageHeightPx: H,
+    textRuns,
+    ocr,
+    wholeDocumentRoomNames,
+  });
+}

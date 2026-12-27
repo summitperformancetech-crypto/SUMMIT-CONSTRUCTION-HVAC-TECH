@@ -18,7 +18,7 @@
 //
 // Pure except for the injected `ocr` callback, same contract as
 // runRoomGeometryStage's own `ocr` param.
-import { looksLikeRealRoomName, dedupeByText, cropBoxForRun } from "./roomGeometryPipeline";
+import { looksLikeRealRoomName, dedupeByText, cropBoxForRun, DEFAULT_WALL_THICKNESS_FT } from "./roomGeometryPipeline";
 import { normalizeRoomNameForMatch } from "./fieldResolutions";
 import type { TextRun } from "./pdfRoomGeometry";
 import { flagUnmatchedRegions, MIN_ROOM_SQFT, type TracedRegion, type PolyPoint } from "./rasterRoomGeometry";
@@ -62,6 +62,11 @@ export type RasterRoomResult = {
   name: string;
   polygonFt: [number, number][];
   netAreaSqft: number;
+  /** net + half the standard wall thickness around the perimeter - the
+   *  same documented approximation runRoomGeometryStage's own gross
+   *  area uses (DEFAULT_WALL_THICKNESS_FT), not a true outer-face
+   *  measurement (this module has no per-wall thickness data). */
+  grossAreaSqft: number;
   perimeterFt: number;
   pinNorm: [number, number];
   sourceRegionLabel: number;
@@ -222,6 +227,7 @@ export async function labelRasterRegions(params: {
       name: names.join(" + "),
       polygonFt: polygon.map((p) => [p.x, p.y]),
       netAreaSqft: net,
+      grossAreaSqft: net + perim * (DEFAULT_WALL_THICKNESS_FT / 2),
       perimeterFt: perim,
       pinNorm: pin,
       sourceRegionLabel: region.label,

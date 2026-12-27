@@ -343,6 +343,156 @@ the run) rather than a single best run, since a reader relying on this
 number for anything should see the real variance, not a cherry-picked
 success.
 
+**This comparison is now superseded by the 2026-12-27 FIX-ROOM-TAKEOFF
+section below.** That prior "17/18 rooms" claim was itself only ever a
+names-only check (see the corrected comment at the top of
+`lib/pdfRoomGeometry.ts`) - nobody had compared a single polygon's AREA
+against hand-measured ground truth until that workstream did. When they
+did, `pdfRoomGeometry.ts`'s own wall detection (parallel stroke pairs)
+turned out to be the wrong model for this real sheet, which draws walls
+as solid gray fill - not a names/OCR-reliability problem at all, a
+geometry one. The replacement (`lib/rasterRoomGeometry.ts`) is now the
+primary path in production and passes a real per-room AREA check
+against hand-measured golden data on both of this set's floor-plan
+sheets.
+
+## 2026-12-27 — FIX-ROOM-TAKEOFF: raster fill-tone pipeline replaces vector line-pair detection
+
+Triggered by a real, specific, falsifiable complaint: 2 aggregate
+"rooms" from the vector pipeline undercounted this sheet's real heating
+load by 37% against a completed, real Manual J calc for a comparable
+project (Vivian Street - see memory). Root cause, confirmed by
+rendering the real sheet to a 96dpi raster and histogramming gray
+values: **walls on this sheet are solid gray fill at one consistent
+tone, not a pair of parallel strokes** - `pdfRoomGeometry.ts`'s whole
+wall-detection model was architecturally wrong for this sheet, not
+merely imprecise.
+
+### What was rebuilt, in order
+
+1. **Scale gate** (`lib/scaleGate.ts`): Method 3 (the dimension check)
+   rewritten from "trust the single longest labelled run" to finding
+   every tick-validated dimension line on the sheet (a real diagonal
+   tick mark confirmed at each end, not just a nearby label) and
+   requiring >=3 of >=8 real candidates to mutually agree within 1%,
+   with at least one from each axis. A misread digit on one label can
+   no longer single-handedly set the sheet's scale.
+2. **Walls from fill** (`lib/rasterRoomGeometry.ts`): `findWallTone`
+   finds the wall tone from the page's own gray histogram (confirmed
+   tone 163 on A3.0's render, 164 on A3.1's - not hardcoded, and not
+   the same value twice by coincidence either).
+3. **Opening closure from real evidence**: `closeOpenings` ports the
+   user-supplied Python reference tracer's logic (dashed header, glass/
+   door lines, a 45-degree door-leaf swing ray-scan) - never a blanket
+   "close any gap under X". Two real bugs were found and fixed here
+   during this port, both confirmed against golden data before and
+   after: (a) the glass/header line evidence reduced along the wrong
+   axis, so real evidence was almost never recognized; (b) the
+   transposed (vertical-wall) axis's free-end bounding-box lookup used
+   the original image width as its stride with swapped operands,
+   scrambling every vertical run's bounds - the entire vertical-opening
+   pass had been finding zero candidates from the start. Fixing both
+   took the result from one 12,308 sqft region (most of the house
+   flood-filled into one blob) to matching golden on both sheets.
+4. **Region -> polygon** (`traceRegionPolygon`/`simplifyPolygon`/
+   `snapRightAngles`): grid-corner boundary tracing, closed-loop
+   Douglas-Peucker to <=0.05ft, then axis snapping. Verified on both
+   real sheets: every named room's simplified polygon area matches its
+   raw pixel-count area within 1% (mostly exact).
+5. **Names** (`lib/rasterRoomLabeling.ts`): reuses the vector
+   pipeline's proven text classification
+   (`looksLikeRealRoomName`/`dedupeByText`/the bounded OCR retry) but
+   handles a region with >=2 real names differently on purpose: kept as
+   ONE region with the combined area and both names listed, never split
+   by nearest label (per golden-rooms.json's own hand-measurement note
+   for this sheet's Kitchen+Dining space). A real multi-line OCR defect
+   was found and fixed here too: a single crop can read back several
+   unrelated lines at once (a sheet-detail tag, a dimension, the real
+   name, and a ceiling-height callout, confirmed verbatim:
+   `"7/AB0\n6'-0\"\nLIVING ROOM\n12'-0\" CLG."`) - `extractRoomNameLine`
+   isolates just the real name line(s) instead of keeping the raw blob.
+6. **Per-sheet confidence** (`lib/sheetTotalCheck.ts`): replaces a flat
+   0.9 confidence constant with a real gate against the sheet's own
+   printed area-breakdown caption (`"1ST FLOOR PLAN (A/C: 2,350 S.F.,
+   PORCHES: 564 S.F., GARAGE: 553 S.F.)"` on A3.0, parsed and confirmed
+   via real OCR on both sheets). A room reaches "confirmed" confidence
+   only when it has exactly one name AND the sheet's summed conditioned
+   area is within 1% of the printed total - never by adjusting the
+   measured geometry to match.
+
+### Real-sheet results (both floor-plan sheets in this set)
+
+A3.0 (1st floor) - every room within 5% of golden, most within ~1%,
+Kitchen+Dining correctly kept as the one documented open-plan merge,
+house+garage at 2,902 sf vs. the sheet's own printed 2,903 sf (-0.05%):
+
+| Room | Expected (sf) | Actual (sf) | Diff |
+|---|---|---|---|
+| 2-Car Garage | 530.7 | 531.2 | +0.1% |
+| Living Room | 369.8 | 379.7 | +2.7% |
+| Kitchen + Dining Room | 348.8 | 349.2 | +0.1% |
+| Master Bedroom | 225.5 | 226.0 | +0.2% |
+| Hallway | 192.9 | 194.1 | +0.6% |
+| Master Bathroom | 153.2 | 153.8 | +0.4% |
+| Master Closet | 134.9 | 135.4 | +0.4% |
+| Bedroom #2 | 131.5 | 131.5 | -0.0% |
+| Study | 102.4 | 102.9 | +0.5% |
+| Foyer | 99.5 | 99.6 | +0.1% |
+| Stairs | 91.9 | 92.6 | +0.8% |
+| Utility Room | 82.9 | 83.7 | +1.0% |
+| Bathroom #2 | 65.3 | 65.9 | +1.0% |
+| Pantry | 57.9 | 58.4 | +0.9% |
+| Mud Room | 43.8 | 44.1 | +0.7% |
+| Master Toilet Room | 17.2 | 17.4 | +1.5% |
+| Hall Closet | 14.0 | 14.7 | +4.7% |
+| Bedroom #2 Closet | 11.3 | 11.4 | +0.6% |
+
+A3.1 (2nd floor, golden data supplied partway through this workstream -
+step 9's original "report page 7 as unverified" became unnecessary):
+every room within 1%, Upstairs Hall+Stairs correctly kept as one open
+region (189.3 sf vs. golden's 189.5), Unfinished Attic traced as its
+own region matching golden exactly (240.4 sf both ways).
+
+A full overlay image (every traced region, distinctly colored, with its
+simplified polygon outlined) and this same table were generated for
+John to review before this branch merges - saved outside the repo
+(`~/Downloads`), never published anywhere, same as every other real
+client drawing artifact from this session (see the git-history scrub
+earlier in this doc's own history and `.gitignore`).
+
+### Verified by
+
+- `lib/__tests__/rasterRoomGeometry.realSheet.test.mts` - the real-data
+  acceptance test above, both sheets, git-ignored local fixtures
+  (skips with a clear message when absent - never committed, per this
+  being a real client's drawing).
+- `lib/__tests__/rasterRoomGeometry.synthetic.test.mts` - a synthetic-
+  plan acceptance suite independent of any real drawing (both door
+  axes, a 16ft dashed opening, an 18ft garage door, a 12sf closet,
+  stair treads, a dimension line crossing an open room, rotation/
+  mirror invariance within 0.5%, a plan 10% off its printed total
+  producing zero confirmed rooms).
+- `lib/__tests__/scaleGate.test.mts`, `rasterRoomLabeling.test.mts`,
+  `sheetTotalCheck.test.mts` - unit coverage for each new module.
+
+### Known gaps, not silently papered over
+
+- **Porches are not traced at all yet.** Every porch on this sheet has
+  an open (no-wall) side, so the wall-based flood fill merges it into
+  the page background before it ever becomes its own region. The build
+  order calls for tracing a porch to its slab edge instead (a separate
+  line from the wall network) - not yet built; needs its own real-data
+  investigation first.
+- **The raster path produces no `wall_segments` rows.** The barrier
+  mask doesn't carry per-wall thickness/orientation the way the vector
+  path's double-line measurement does. A sheet geometry-ed via the
+  raster path simply has none - the vector fallback path (still used
+  when a sheet has no solid wall-fill tone) is unaffected.
+- **Garage/porch/attic classification is name-keyword-based**
+  (`classifyRoomKind`), not a geometric or schedule-based determination
+  - matches both real sheets in this set but hasn't been tested against
+  a sheet with different naming conventions.
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

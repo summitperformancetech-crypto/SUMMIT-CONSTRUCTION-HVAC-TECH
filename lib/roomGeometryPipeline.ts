@@ -1,144 +1,25 @@
-// Takeoff-pipeline v2, Stages 3-6 (REFERENCE-DOCS/summit-takeoff-pipeline-
-// claude-code-prompt.md): orchestrates lib/pdfRoomGeometry.ts's already-
-// validated wall/polygon primitives (classifyWallSegments/isolateStructure
-// for line classification, buildBarrierGrid/discoverRooms for the wall
-// graph and room polygons, splitRegionByLabels for an open-plan merge) on
-// a floor-plan sheet whose scale Stage 2 has already CONFIRMED (converting
-// normalized page coordinates to real feet needs a real ratio - this
-// module never runs on a sheet without one), and resolves each
-// discovered room's label via an injected OCR callback rather than
-// importing the Anthropic client directly (matching
-// lib/pdfRoomGeometry.ts's own "must not import" rule for the same
-// reason - app/api/drawings/extract/route.ts supplies the real
-// ocrCropText implementation).
+// Takeoff-pipeline v2, Stages 3-6: turns one floor-plan sheet whose scale
+// Stage 2 has CONFIRMED into named rooms with measured areas.
 //
-// Pure except for the injected `ocr` callback - everything else here is
-// plain geometry, unit-testable without mocking any network call.
-import {
-  discoverRooms,
-  splitRegionByLabels,
-  type ParsedPage,
-  type TextRun,
-} from "./pdfRoomGeometry";
-
-// Diagnosed against a real drawing set (Schneider, benchmarked in
-// docs/extraction-benchmark-results.md): an earlier version of this file
-// filtered textRuns by height before label attachment, on the theory
-// that findTextRuns's own glyph-clustering was merging a room's name
-// with nearby dimension strings into one oversized run. A second real
-// benchmark run after that fix proved it wrong - the garbling was
-// identical. The actual cause was below, at the two OCR call sites: the
-// crop box sent to the vision OCR was `run.bbox` padded by a FIXED 0.02
-// (normalized page fraction) margin on every side, regardless of the
-// run's own size. A correctly-clustered, correctly-sized single-line
-// label run is tiny relative to a full sheet (its own bbox height is a
-// fraction of a percent of the page) - padding it by a flat 2% of the
-// page on every side doesn't "give OCR a little margin," it expands a
-// one-line label into a crop several times its own size, which on a
-// dense architectural sheet reliably swallows whatever dimension
-// string, ceiling-height callout, or detail tag happens to sit within
-// that same 2%-of-page radius. Fixed by making the pad proportional to
-// the run's own bbox (cropBoxForRun below) so a small label gets a
-// small, scale-appropriate margin instead of a page-sized one.
-function cropBoxForRun(
-  run: TextRun,
-  padFrac = 0.3,
-  minPad = 0.002,
-): { x0: number; y0: number; x1: number; y1: number } {
-  const padX = Math.max(minPad, (run.bbox.x1 - run.bbox.x0) * padFrac);
-  const padY = Math.max(minPad, (run.bbox.y1 - run.bbox.y0) * padFrac);
-  return {
-    x0: run.bbox.x0 - padX,
-    y0: run.bbox.y0 - padY,
-    x1: run.bbox.x1 + padX,
-    y1: run.bbox.y1 + padY,
-  };
-}
-
-// Second, separate real-sheet defect (same Schneider benchmark, found
-// after the crop-padding fix above already made individual label TEXT
-// clean): the room *count* was still wildly inflated - 92 reported
-// "rooms" on a sheet with ~18 real ones. Confirmed with a geometry-only
-// diagnostic (no OCR): discoverRooms's own flood fill finds 27 raw
-// regions on this sheet - already close to correct - but
-// region.labelRuns (pdfRoomGeometry.ts) attaches EVERY nearby text run
-// with no filtering, so one open region sitting near 10 dimension
-// strings/ceiling-height callouts/sheet-detail tags ("6A/A8.0") gets
-// treated as 10 candidate room names and split into 10 bogus sub-rooms
-// below; summed across the sheet, 27 real regions inflate to 92.
+//   outlines  lib/vectorRoomTracer.ts (exact wall shapes, no pixels)
+//   names     lib/roomLabels.ts (real PDF text first, OCR only if needed)
 //
-// FIRST attempted fix (REMOVED - confirmed wrong on real data, not a
-// guess): a per-region filter comparing each candidate's geometry
-// (width*segCount) to the region's own largest candidate, on the theory
-// that a dimension string is reliably smaller than a room name even
-// where height alone isn't. A real end-to-end run exposed the real
-// flaw: this scores by raw text LENGTH, which also favors a long room
-// name over a legitimately real but SHORTER one in the same open
-// region - "MASTER BEDROOM" outscored a nearby real "KITCHEN"/"BACK
-// PORCH" label and they were discarded before OCR ever ran, silently
-// merging three real rooms into one 478 sqft "Master Bedroom" (true
-// size ~300 sqft) instead of flagging the region for a split. No
-// PRE-OCR geometric proxy can reliably tell "a short real room name"
-// from "a dimension string" apart - both are short - so this fix
-// removed that whole pre-OCR filtering step rather than keep guessing
-// at a geometric threshold.
+// Rules this file keeps:
+//   - a sheet whose walls cannot be read returns NO areas, with a reason
+//   - a name counts only if its center is inside the outline
+//   - two names in one open space stay ONE region with the total area; the
+//     app never invents a dividing line
+//   - confidence comes from checking against the sheet's printed area
 //
-// Fixed instead by filtering AFTER OCR, on the actual text (reliable,
-// not a proxy): OCR every raw candidate in a region, then drop results
-// that are a sheet-detail reference tag ("6A/A8.0") or contain no
-// letters at all (a pure dimension/measurement string - a real room
-// name always has a real word in it, "Bedroom #2" and "2-Car Garage"
-// included). More OCR calls per region than the removed geometric
-// filter made, but correctness comes first - an extra legitimately-
-// flagged split costs a human one confirmation click; a silent wrong
-// merge of two real rooms costs a wrong Manual D load calculation.
-// Universal AIA/construction-drafting abbreviations (not project-
-// specific data - the same closed, standard set appears on any US
-// residential sheet) that are real words by the >=3-letter test below
-// but are never themselves a room name when they're a candidate's
-// entire text - "CLG" (ceiling) was observed passing a naive "has a
-// real word" check and getting treated as its own extra room on the
-// real Schneider sheet (a crop that caught only a ceiling-height
-// callout, no name, next to a real room).
-const DRAFTING_ABBREVIATIONS = new Set([
-  "CLG", "DRY", "REF", "DW", "TYP", "EQ", "DN", "MIN", "MAX", "ABV", "BLW", "FP", "WASH", "CL",
-]);
-
-function looksLikeRealRoomName(text: string): boolean {
-  const t = text.trim();
-  if (t.length < 3) return false;
-  // sheet-detail reference tag: starts with a number (optional letter),
-  // a slash, then another sheet reference - e.g. "6A/A8.0", "1/A8.0".
-  if (/^\d+[A-Za-z]?\s*\/\s*[A-Za-z]?\d/.test(t)) return false;
-  // Real test: at least one token of 3+ consecutive letters that isn't
-  // itself a bare drafting abbreviation. A single letter ("N", "A", "D"
-  // - grid/compass references) or a short symbol+letter mix ("C.O.",
-  // "FP") never qualifies; "UTILITY", "BEDROOM", "LINEN", "CUSTOM FISH
-  // TANK" all do, same whether they're the whole candidate or merged
-  // with a ceiling-height/tag suffix the way a correctly-clustered
-  // compound label already is.
-  const words = t.match(/[A-Za-z]{3,}/g) ?? [];
-  return words.some((w) => !DRAFTING_ABBREVIATIONS.has(w.toUpperCase()));
-}
-
-// Multiple raw candidates near the same physical printed text can all
-// independently OCR to the identical string (their padded crops
-// overlap enough to each read the whole label, not just their own
-// fragment) - without this, the real text printed once ("2-CAR
-// GARAGE") was being counted as 3-4 separate "labels" and the region
-// Voronoi-split into that many slivers of the same room. Collapse by
-// normalized text before deciding how many real names a region has.
-function dedupeByText<T extends { text: string }>(items: T[]): T[] {
-  const seen = new Set<string>();
-  const out: T[] = [];
-  for (const item of items) {
-    const key = item.text.trim().toUpperCase().replace(/\s+/g, " ");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  return out;
-}
+// This replaced a flood-fill on a pixel grid (discoverRooms), which guessed
+// walls from line pairs and used page-fraction limits. It measured a 531 sf
+// garage as 250 sf and called it confirmed.
+//
+// Pure except for the injected `ocr` callback.
+import type { PlanVectors, Pt } from "./planVectors";
+import { traceRooms } from "./vectorRoomTracer";
+import { chooseNames, labelCrops, namesFromPdfText, type NormBox } from "./roomLabels";
+import { strokesToPngDataUri } from "./strokeImage";
 
 export type GeometryRoomResult = {
   /** the label exactly as OCR'd - Stage 6's verbatim requirement. */
@@ -149,11 +30,13 @@ export type GeometryRoomResult = {
   grossAreaSqft: number;
   perimeterFt: number;
   pinNorm: [number, number];
-  /** 1 = a clean, unambiguous room. >1 = this room came out of a
-   *  compound/open-plan region Stage 6 flags as a possible merge - the
-   *  ORIGINAL region's label count, not this one room's (every sub-room
-   *  split from the same region carries the same flag). */
+  /** every room name found inside this outline. More than one means open
+   *  space with no wall between them: the area is the TOTAL for all of
+   *  them, and a person decides where one ends and the next begins. */
+  labels: string[];
   sourceRegionLabelCount: number;
+  /** 0.9 only when the sheet's printed area agrees with the traced one;
+   *  see sheetCheck. Never a constant. */
   confidence: number;
 };
 
@@ -166,8 +49,7 @@ export type WallSegmentResult = {
   startYFt: number;
   endXFt: number;
   endYFt: number;
-  /** inches, when a parallel partner face was found to measure against;
-   *  null otherwise - never guessed. */
+  /** inches, from the wall's own drawn outline. */
   thicknessIn: number | null;
   wallType: "exterior" | "interior" | "unknown";
   orientationDeg: number;
@@ -182,7 +64,12 @@ export type RoomGeometryStageResult = {
    *  and flagged as a possible merge) - the caller surfaces these the
    *  same way every other unresolved reason in this app is surfaced. */
   unresolvedNotes: string[];
+  /** area inside the outside face of framing, null when not traced. */
+  shellSqft: number | null;
+  sheetCheck: SheetCheck;
 };
+
+export type SheetCheck = { status: "pass" | "warn" | "fail" | "unchecked"; printedSqft: number | null; differencePct: number | null };
 
 // Exported (not just used internally) so these can be unit-tested in
 // isolation, independent of the end-to-end regression fixture in
@@ -213,260 +100,187 @@ export function pointInPolygon(x: number, y: number, poly: [number, number][]): 
   return inside;
 }
 
-// Standard 2x4 wall w/ sheathing + half-inch drywall both faces, feet.
-// Used only as the gross-area approximation's half-thickness term when
-// no measured double-line partner thickness applies to a given room's
-// specific boundary (see runRoomGeometryStage's own comment) - a
-// documented approximation, never presented as a measurement.
+// Used only for the gross-area approximation below.
 const DEFAULT_WALL_THICKNESS_FT = 0.42;
+/** Smaller unnamed gaps are wall chases, not rooms. */
+const MIN_UNNAMED_SQFT = 6;
 
-type Axis = "h" | "v";
-type Run = { axis: Axis; pos: number; lo: number; hi: number };
-
-function segmentToRun(s: { x1: number; y1: number; x2: number; y2: number }): Run | null {
-  const dx = Math.abs(s.x2 - s.x1);
-  const dy = Math.abs(s.y2 - s.y1);
-  const tol = 0.0016;
-  if (dy <= tol && dx > dy) return { axis: "h", pos: (s.y1 + s.y2) / 2, lo: Math.min(s.x1, s.x2), hi: Math.max(s.x1, s.x2) };
-  if (dx <= tol && dy >= dx) return { axis: "v", pos: (s.x1 + s.x2) / 2, lo: Math.min(s.y1, s.y2), hi: Math.max(s.y1, s.y2) };
-  return null;
-}
-
-// A Voronoi split of a genuinely compound region can produce a cell so
-// small it's an artifact of the split grid (a sliver along the seam
-// between two real labels), not a real distinct room - these were
-// showing up as separate 0-5 sqft "rooms" on the real Schneider sheet.
-// A name that itself says the room is meant to be small (a closet, a
-// water closet, a linen nook) is kept regardless of size; everything
-// else below the threshold gets folded into its largest sibling from
-// the SAME split (area added, name/shape kept) instead of listed on
-// its own - approximate (the sibling's polygon shape isn't re-unioned
-// with the sliver's), but a bounded, flagged approximation is better
-// than reporting a 0.1 sqft "room."
-const SMALL_ROOM_EXCEPTIONS = ["CLOSET", "WC", "LINEN", "NOOK", "PANTRY"];
-export function foldTinySlivers(subRooms: GeometryRoomResult[], minRealRoomSqft = 15): GeometryRoomResult[] {
-  if (subRooms.length <= 1) return subRooms;
-  const isExpectedSmall = (name: string) => SMALL_ROOM_EXCEPTIONS.some((kw) => name.toUpperCase().includes(kw));
-  const kept = subRooms.filter((r) => r.netAreaSqft >= minRealRoomSqft || isExpectedSmall(r.name));
-  const slivers = subRooms.filter((r) => r.netAreaSqft < minRealRoomSqft && !isExpectedSmall(r.name));
-  if (kept.length === 0) return subRooms; // every sub-room is tiny - nothing bigger to fold into, keep as-is
-  for (const sliver of slivers) {
-    const biggest = kept.reduce((a, b) => (b.netAreaSqft > a.netAreaSqft ? b : a));
-    biggest.netAreaSqft += sliver.netAreaSqft;
-    biggest.grossAreaSqft += sliver.grossAreaSqft;
+/** A point inside the outline, away from its edges, for the room pin. */
+export function pinInside(poly: Pt[]): Pt {
+  const xs = poly.map((p) => p[0]);
+  const ys = poly.map((p) => p[1]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  let best: Pt = poly[0];
+  let bestDist = -1;
+  const N = 24;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const x = x0 + ((i + 0.5) / N) * (x1 - x0);
+      const y = y0 + ((j + 0.5) / N) * (y1 - y0);
+      if (!pointInPolygon(x, y, poly)) continue;
+      let d = Infinity;
+      for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) {
+        const [ax, ay, bx, by] = [...poly[a], ...poly[b]];
+        const len2 = (bx - ax) ** 2 + (by - ay) ** 2 || 1;
+        const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / len2));
+        d = Math.min(d, Math.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay)));
+      }
+      if (d > bestDist) { bestDist = d; best = [x, y]; }
+    }
   }
-  return kept;
+  return best;
 }
+
+// Compares the traced outside-of-framing area with the set's printed area
+// table. Runs only when it is clear which printed rows belong to this sheet:
+// the sheet holds the garage, and the table has exactly one main living row
+// and one garage row. Anything less certain stays "unchecked" - trying every
+// combination of rows would find a match by luck.
+export function checkPrintedArea(
+  shellSqft: number,
+  roomNames: string[],
+  printed: { label: string; sqft: number | null }[],
+): SheetCheck {
+  const none: SheetCheck = { status: "unchecked", printedSqft: null, differencePct: null };
+  if (!roomNames.some((n) => /GARAGE/i.test(n))) return none;
+  const rows = printed.filter((r) => r.sqft != null && r.sqft > 0 && !/TOTAL|BONUS|PORCH|PATIO|ATTIC|SECOND|2ND|UPPER/i.test(r.label));
+  const living = rows.filter((r) => /LIVING|A\/?C\b|HEATED|CONDITIONED/i.test(r.label));
+  const garage = rows.filter((r) => /GARAGE/i.test(r.label));
+  const storage = rows.filter((r) => /STORAGE|MECH/i.test(r.label));
+  if (living.length !== 1 || garage.length !== 1 || storage.length > 1) return none;
+  const printedSqft = [...living, ...garage, ...storage].reduce((s, r) => s + r.sqft!, 0);
+  const differencePct = ((shellSqft - printedSqft) / printedSqft) * 100;
+  const off = Math.abs(differencePct);
+  return { status: off <= 1 ? "pass" : off <= 3 ? "warn" : "fail", printedSqft, differencePct };
+}
+
+const CONFIDENCE = { pass: 0.9, warn: 0.8, unchecked: 0.7, fail: 0.5 } as const;
 
 export async function runRoomGeometryStage(params: {
-  parsed: ParsedPage;
-  textRuns: TextRun[];
-  /** Stage 2's confirmed sheet_scale_calibrations.agreed_ratio - feet
-   *  per PDF page point. Required; this module has no "estimate a
-   *  scale" fallback (that's exactly the single-pass vision estimate
-   *  this whole rebuild replaces). */
+  plan: PlanVectors;
+  /** Stage 2's confirmed scale, feet per PDF point. */
   agreedRatioFeetPerPoint: number;
-  /** renders+reads one cropped page region (normalized bbox, already
-   *  padded by the caller's own convention) - app/api/drawings/extract/
-   *  route.ts's ocrCropText. Returns "" for an unreadable/blank crop,
-   *  never throws (same contract ocrCropText already has). */
-  ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+  /** Reads one label picture (PNG data URI). Returns "" when nothing is
+   *  legible, never throws. Not called when the PDF holds its lettering as
+   *  real text. */
+  ocr: (pngDataUri: string) => Promise<string>;
+  /** the set's printed area table, when it has one. */
+  printedAreas?: { label: string; sqft: number | null }[];
 }): Promise<RoomGeometryStageResult> {
-  const { parsed, textRuns, agreedRatioFeetPerPoint, ocr } = params;
-  const feetPerNormX = agreedRatioFeetPerPoint * parsed.widthPt;
-  const feetPerNormY = agreedRatioFeetPerPoint * parsed.heightPt;
-  const toFt = ([x, y]: [number, number]): [number, number] => [x * feetPerNormX, y * feetPerNormY];
+  const { plan, agreedRatioFeetPerPoint: fpp, ocr, printedAreas = [] } = params;
+  const { widthPt: W, heightPt: H } = plan;
 
-  const discovered = discoverRooms(parsed, textRuns, { cellPx: 2, wallDilateCells: 2, seedGrid: 90 });
-
-  const rooms: GeometryRoomResult[] = [];
-  const unresolvedNotes: string[] = [];
-
-  for (const region of discovered.regions) {
-    const polyFt = region.polygon.map(toFt);
-    const net = polygonAreaFt(polyFt);
-    const perim = perimeterFt(polyFt);
-    // Gross-area approximation (see rooms.gross_area_sqft's migration
-    // comment): net + half the standard wall thickness around the
-    // perimeter. A true outer-face-to-outer-face figure would offset
-    // this room's own polygon outward by each bounding wall's actually-
-    // measured thickness (a real per-wall spatial join, not built in
-    // this pass - flagged, not silently treated as exact) - net_area_sqft
-    // above is the real, precisely-measured figure; this is explicitly
-    // an approximation layered on top of it.
-    const grossApprox = net + perim * (DEFAULT_WALL_THICKNESS_FT / 2);
-
-    if (region.labelRuns.length === 0) {
-      unresolvedNotes.push(
-        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has no legible label - a human must assign a name (Stage 6: a polygon with zero labels is UNRESOLVED, not silently skipped)`,
-      );
-      continue;
-    }
-
-    // OCR every raw candidate in this region (see looksLikeRealRoomName's
-    // comment above for why this no longer pre-filters by geometry
-    // before OCR), then keep only results that both read something and
-    // look like an actual room name, not dimension/tag noise.
-    const ocrResults = await Promise.all(
-      region.labelRuns.map(async (run, i) => ({
-        key: `label-${i}`,
-        text: await ocr(cropBoxForRun(run)),
-        xNorm: run.xNorm,
-        yNorm: run.yNorm,
-      })),
-    );
-    let validLabels = dedupeByText(ocrResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
-    if (validLabels.length === 0) {
-      // Zero valid labels out of N candidates is the signature of real
-      // OCR non-determinism on an individual crop, not a geometry
-      // failure, for exactly the regions where it matters most: this
-      // was observed concretely on the real Schneider sheet's biggest
-      // open-concept region (3.5% of the page, 21 candidates) - its
-      // polygon is correctly found every run, but an unlucky run where
-      // every one of its room-name candidates happens to misread drops
-      // the ENTIRE region (however large) with nothing shown, which
-      // looks exactly like a missing polygon even though the geometry
-      // was never the problem. One retry pass gives non-determinism a
-      // second independent chance before giving up - bounded (exactly
-      // once, only when the first pass found nothing at all).
-      const retryResults = await Promise.all(
-        region.labelRuns.map(async (run, i) => ({
-          key: `label-${i}`,
-          text: await ocr(cropBoxForRun(run)),
-          xNorm: run.xNorm,
-          yNorm: run.yNorm,
-        })),
-      );
-      validLabels = dedupeByText(retryResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
-    }
-    if (validLabels.length === 0) {
-      unresolvedNotes.push(
-        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label run(s) but none OCR'd to a real room name on 2 attempts - needs a human name`,
-      );
-      continue;
-    }
-
-    if (validLabels.length === 1) {
-      rooms.push({
-        name: validLabels[0].text,
-        polygonFt: polyFt,
-        netAreaSqft: net,
-        grossAreaSqft: grossApprox,
-        perimeterFt: perim,
-        pinNorm: region.pin,
-        sourceRegionLabelCount: 1,
-        confidence: 0.9,
-      });
-      continue;
-    }
-
-    // Stage 6: "If a polygon contains two or more room-name labels, mark
-    // it UNRESOLVED as a possible merge." Still split it into real
-    // sub-rooms (the existing, already-proven splitRegionByLabels), but
-    // every sub-room keeps the original region's label count so the
-    // caller can flag all of them, not silently trust the split.
-    const split = splitRegionByLabels(
-      discovered.grid,
-      region.pin,
-      validLabels.map((l) => ({ key: l.key, xNorm: l.xNorm, yNorm: l.yNorm })),
-    );
-    const subRooms: GeometryRoomResult[] = [];
-    for (const label of validLabels) {
-      const sub = split.get(label.key);
-      if (!sub) continue;
-      const subPolyFt = sub.polygon.map(toFt);
-      const subNet = polygonAreaFt(subPolyFt);
-      const subPerim = perimeterFt(subPolyFt);
-      subRooms.push({
-        name: label.text,
-        polygonFt: subPolyFt,
-        netAreaSqft: subNet,
-        grossAreaSqft: subNet + subPerim * (DEFAULT_WALL_THICKNESS_FT / 2),
-        perimeterFt: subPerim,
-        pinNorm: sub.pin,
-        sourceRegionLabelCount: validLabels.length,
-        confidence: 0.7,
-      });
-    }
-    rooms.push(...foldTinySlivers(subRooms));
-    unresolvedNotes.push(
-      `compound open-plan region split into ${validLabels.length} rooms (${validLabels.map((l) => l.text).join(", ")}) - flagged as a possible merge per Stage 6, confirm the split is correct`,
-    );
+  const traced = traceRooms(plan, fpp);
+  if (traced.status === "unresolved") {
+    return {
+      rooms: [], wallSegments: [], shellSqft: null,
+      sheetCheck: { status: "unchecked", printedSqft: null, differencePct: null },
+      unresolvedNotes: [`rooms were not measured on this sheet: ${traced.reason}. Measure them by hand; no areas were guessed.`],
+    };
   }
 
-  // Stage 4: wall_type (exterior/interior) via room adjacency - a wall
-  // bordering 2 distinct discovered rooms (one on each side) is
-  // interior; bordering <=1 is exterior. Conservative default toward
-  // "exterior" whenever adjacency can't prove otherwise (a wall whose
-  // far side didn't resolve to its own clean room - e.g. it borders a
-  // rejected/leaked region - is treated the same as a real exterior
-  // wall, never silently assumed interior).
-  const wallRuns = discovered.structure.wallSegments.map((s) => ({ seg: s, run: segmentToRun(s) }));
-  const wallSegments: WallSegmentResult[] = discovered.structure.wallSegments.map((seg, idx) => {
-    const midX = (seg.x1 + seg.x2) / 2;
-    const midY = (seg.y1 + seg.y2) / 2;
-    const dx = seg.x2 - seg.x1;
-    const dy = seg.y2 - seg.y1;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-    // Try increasing probe distances rather than one fixed offset: the
-    // probe has to clear both this wall's own double-line thickness and
-    // buildBarrierGrid's dilation inset (which shrinks a room's flooded
-    // boundary inward from the wall's drawn centerline) before it lands
-    // inside a real room - but a too-large offset would overshoot a
-    // genuinely small room (a closet) onto its far side. Smallest-first
-    // avoids hardcoding one constant that can't be right for every wall
-    // thickness and room size at once.
-    const probeOffsets = [0.006, 0.012, 0.02, 0.035];
-    const sideHasRoom = (sign: 1 | -1): boolean =>
-      probeOffsets.some((off) =>
-        discovered.regions.some((r) => pointInPolygon(midX + sign * nx * off, midY + sign * ny * off, r.polygon)),
-      );
-    const sideA = sideHasRoom(1);
-    const sideB = sideHasRoom(-1);
-    const wallType: WallSegmentResult["wallType"] = sideA && sideB ? "interior" : "exterior";
+  const unresolvedNotes: string[] = [];
+  const polys = traced.rooms.map((r) => r.polygon);
+  const names = namesFromPdfText(plan, polys);
+  // Lettering drawn as line strokes has to be read as a picture. One crop per
+  // whole label, tried twice before asking a person.
+  if (names.every((n) => n.length === 0)) {
+    const { perRoom, strokes } = labelCrops(plan, polys);
+    const read = async (boxes: NormBox[]) => chooseNames(await Promise.all(boxes.map((b) => ocr(strokesToPngDataUri(plan, strokes, pad(b, W, H))))));
+    for (let i = 0; i < perRoom.length; i++) {
+      if (!perRoom[i].length) continue;
+      names[i] = await read(perRoom[i]);
+      if (!names[i].length && traced.rooms[i].areaSqft >= MIN_UNNAMED_SQFT) names[i] = await read(perRoom[i]);
+    }
+  }
 
-    // Thickness: find the nearest PARALLEL partner run a plausible
-    // wall-thickness away with substantial overlap (mirrors
-    // isolateStructure's own doubleLineWalls pairing test) and measure
-    // the real separation - null when no such partner is found rather
-    // than guessing a thickness.
-    const myRun = wallRuns[idx].run;
-    let thicknessIn: number | null = null;
-    if (myRun) {
-      const pageAxisPt = myRun.axis === "h" ? parsed.heightPt : parsed.widthPt;
-      let bestSep = Infinity;
-      for (let j = 0; j < wallRuns.length; j++) {
-        if (j === idx) continue;
-        const other = wallRuns[j].run;
-        if (!other || other.axis !== myRun.axis) continue;
-        const sep = Math.abs(other.pos - myRun.pos);
-        if (sep < 0.0016 || sep > 0.012) continue;
-        const ov = Math.min(myRun.hi, other.hi) - Math.max(myRun.lo, other.lo);
-        if (ov < 0.5 * Math.min(myRun.hi - myRun.lo, other.hi - other.lo)) continue;
-        if (sep < bestSep) bestSep = sep;
-      }
-      if (bestSep < Infinity) {
-        thicknessIn = bestSep * pageAxisPt * agreedRatioFeetPerPoint * 12;
+  const sheetCheck = checkPrintedArea(traced.shellSqft, names.flat(), printedAreas);
+  const shell = Math.round(traced.shellSqft).toLocaleString("en-US");
+  if (sheetCheck.printedSqft != null && sheetCheck.status !== "pass") {
+    unresolvedNotes.push(
+      `traced ${shell} sf to the outside of framing, but the set prints ${sheetCheck.printedSqft.toLocaleString("en-US")} sf (${sheetCheck.differencePct!.toFixed(1)}% off) - check these rooms before using them`,
+    );
+  } else if (sheetCheck.status === "unchecked") {
+    unresolvedNotes.push(`traced ${shell} sf to the outside of framing - compare it with the area printed for this floor, the app could not match it to one`);
+  }
+
+  // A door swing or stair can make the tracer cut one room in two. The piece
+  // without the label comes out unnamed, and the sheet total still passes, so
+  // a room that opens into an unnamed space is never confirmed on its own.
+  const regionAt = (x: number, y: number) => polys.findIndex((p) => pointInPolygon(x, y, p));
+  const maybeSplit = new Map<number, Set<number>>();
+  for (const { box: [x0, y0, x1, y1], axis } of traced.openings) {
+    const [cx, cy, step] = [(x0 + x1) / 2, (y0 + y1) / 2, 0.3 / fpp];
+    const [a, b] = axis === "h" ? [regionAt(cx, y0 - step), regionAt(cx, y1 + step)] : [regionAt(x0 - step, cy), regionAt(x1 + step, cy)];
+    for (const [named, blank] of [[a, b], [b, a]]) {
+      if (named >= 0 && blank >= 0 && names[named].length && !names[blank].length) {
+        maybeSplit.set(named, (maybeSplit.get(named) ?? new Set()).add(blank));
       }
     }
+  }
 
-    return {
-      startXNorm: seg.x1,
-      startYNorm: seg.y1,
-      endXNorm: seg.x2,
-      endYNorm: seg.y2,
-      startXFt: toFt([seg.x1, seg.y1])[0],
-      startYFt: toFt([seg.x1, seg.y1])[1],
-      endXFt: toFt([seg.x2, seg.y2])[0],
-      endYFt: toFt([seg.x2, seg.y2])[1],
-      thicknessIn,
-      wallType,
-      orientationDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
-      bbox: { x0: Math.min(seg.x1, seg.x2), y0: Math.min(seg.y1, seg.y2), x1: Math.max(seg.x1, seg.x2), y1: Math.max(seg.y1, seg.y2) },
-    };
+  const rooms: GeometryRoomResult[] = [];
+  traced.rooms.forEach((room, i) => {
+    const pin = pinInside(room.polygon);
+    const area = room.areaSqft;
+    if (!names[i].length) {
+      if (area >= MIN_UNNAMED_SQFT) {
+        unresolvedNotes.push(`unnamed space of ${area.toFixed(0)} sf at (${(pin[0] / W).toFixed(3)}, ${(pin[1] / H).toFixed(3)}) - needs a human name`);
+      }
+      return;
+    }
+    const polygonFt = room.polygon.map(([x, y]): [number, number] => [x * fpp, y * fpp]);
+    const perim = perimeterFt(polygonFt);
+    rooms.push({
+      name: names[i].join(" / "),
+      labels: names[i],
+      polygonFt,
+      netAreaSqft: area,
+      // net plus half a standard wall around the edge - an approximation
+      grossAreaSqft: area + perim * (DEFAULT_WALL_THICKNESS_FT / 2),
+      perimeterFt: perim,
+      pinNorm: [pin[0] / W, pin[1] / H],
+      sourceRegionLabelCount: names[i].length,
+      confidence: names[i].length > 1 || maybeSplit.has(i) ? Math.min(0.6, CONFIDENCE[sheetCheck.status]) : CONFIDENCE[sheetCheck.status],
+    });
+    if (maybeSplit.has(i)) {
+      const pieces = [...maybeSplit.get(i)!].map((k) => `${traced.rooms[k].areaSqft.toFixed(0)} sf`).join(" and ");
+      unresolvedNotes.push(`${names[i].join(" / ")} measures ${area.toFixed(0)} sf and opens into an unnamed space of ${pieces} - check whether that is part of the same room`);
+    }
+    if (names[i].length > 1) {
+      unresolvedNotes.push(`${names[i].join(" and ")} share one open space of ${area.toFixed(0)} sf with no wall between them - set how it divides`);
+    }
   });
+  if (traced.untraced.length) {
+    unresolvedNotes.push(`${traced.untraced.length} separate group(s) of walls on this sheet were not measured - check for a second plan or a detached area`);
+  }
 
-  return { rooms, wallSegments, unresolvedNotes };
+  // Wall type: a room on both sides is interior, anything else exterior.
+  const inRoom = (x: number, y: number) => polys.some((p) => pointInPolygon(x, y, p));
+  const wallSegments = traced.walls
+    .filter(([a, b, c, d]) => Math.max(c - a, d - b) * fpp >= 0.5)
+    .map(([x0, y0, x1, y1]): WallSegmentResult => {
+      const flat = x1 - x0 >= y1 - y0;
+      const thick = flat ? y1 - y0 : x1 - x0;
+      const [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+      const off = thick / 2 + 0.25 / fpp;
+      const side = (sign: number) =>
+        [0.2, 0.5, 0.8].some((t) => (flat ? inRoom(x0 + t * (x1 - x0), cy + sign * off) : inRoom(cx + sign * off, y0 + t * (y1 - y0))));
+      const [sx, sy, ex, ey] = flat ? [x0, cy, x1, cy] : [cx, y0, cx, y1];
+      return {
+        startXNorm: sx / W, startYNorm: sy / H, endXNorm: ex / W, endYNorm: ey / H,
+        startXFt: sx * fpp, startYFt: sy * fpp, endXFt: ex * fpp, endYFt: ey * fpp,
+        thicknessIn: thick * fpp * 12,
+        wallType: side(1) && side(-1) ? "interior" : "exterior",
+        orientationDeg: flat ? 0 : 90,
+        bbox: { x0: x0 / W, y0: y0 / H, x1: x1 / W, y1: y1 / H },
+      };
+    });
+
+  return { rooms, wallSegments, unresolvedNotes, shellSqft: traced.shellSqft, sheetCheck };
+}
+
+/** A small fixed margin, in points. */
+function pad(b: NormBox, W: number, H: number, pt = 3): NormBox {
+  return { x0: b.x0 - pt / W, y0: b.y0 - pt / H, x1: b.x1 + pt / W, y1: b.y1 + pt / H };
 }

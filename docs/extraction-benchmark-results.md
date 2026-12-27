@@ -1,4 +1,44 @@
-# Takeoff Pipeline v2 — Benchmark Results
+# Takeoff Pipeline — Benchmark Results
+
+## v3 (2026-12-27): rooms traced from real wall shapes
+
+Replaces the pixel flood-fill for room outlines, names and scale. Everything
+under "v2 history" below describes the old method and is kept as a record.
+
+Measured against rooms worked out by hand. The drawings and answers are
+private and stay in the git-ignored `reference/takeoff/`; the test is
+`lib/__tests__/realSheets.test.mts` and it skips when they are missing.
+
+| Sheet | Rooms right (2% or 1 sf) | Outside of framing | Printed |
+|---|---|---|---|
+| Set A, A3.0 (CAD export) | 20 of 20 | 2,903.7 sf | 2,903 |
+| Set A, A3.1 | 13 of 13 | 1,027.6 sf | see note |
+| Set B, main floor (CAD export, second drafter) | 30 of 34 | 4,983 sf | 4,967 |
+| Set B, bonus level | 3 of 4 | 794 sf | not comparable |
+| Sets C and D (pasted pictures, a paper scan) | none, refused | none | — |
+
+Note: A3.1 prints A/C 688 and attic 255. The traced figure also holds the 82 sf
+stair opening, which the first floor already counts.
+
+**Scale.** Up to 14 written dimensions are compared with their drawn lines and
+at least 3 must agree in both directions. Set B: 13 of 14 and 14 of 14 agree,
+read from the PDF's own text. Set A's lettering is drawn as strokes and needs
+OCR; the label pictures were checked by eye, not with the live model.
+
+**What is not proven**
+- Both CAD sets were used to tune the tracer. Accuracy on a new drafter is unknown.
+- No live run with the Anthropic API or Supabase was made for v3.
+- The tracer splits one room in two where a door swing crosses it, and joined a
+  bath to its entry (5 of 38 on Set B). Any room that opens into an unnamed
+  space is held at 0.6 confidence with a note, even when the sheet total passes.
+- Porches are not measured. Detached wall groups are reported, not traced.
+- `floor_area_sqft`, the number the load calculation uses, still comes from the
+  AI reading. The app now flags each room where it is over 5% off the measured
+  area, but does not overwrite it.
+
+---
+
+# v2 history
 
 Real-world validation of Stages 1–8 against an actual production drawing
 set, run outside the normal save path (read-only against Supabase

@@ -39,6 +39,11 @@
 //   rejects any region that leaked outside the building footprint (kills
 //   the sheet-title text run).
 //
+//   CORRECTED 2026-12-27: the claim below was about NAMES. The areas were
+//   never checked, and many were badly wrong (a 531 sf garage measured
+//   250 sf). Room outlines now come from lib/vectorRoomTracer.ts; only
+//   parsePageSegments and findTextRuns in this file are used by the app.
+//
 //   RESULT (build 3, Schneider A3.0): 17 of ~18 rooms come back with a
 //   correct polygon AND a correct name - all clean solo rooms plus the
 //   central open-plan space split into Kitchen / Pantry / Mud Room /

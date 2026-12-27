@@ -7,8 +7,6 @@ import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
   ratioFromScaleBarCandidate,
-  detectDimensionCheckCandidate,
-  ratioFromDimensionCheckCandidate,
   computeScaleGate,
   SCALE_AGREEMENT_TOLERANCE_PCT,
 } from "../scaleGate";
@@ -43,6 +41,10 @@ describe("parseDimensionLabelToFeet", () => {
   });
   it("normalizes curly prime/double-prime marks", () => {
     expect(parseDimensionLabelToFeet("24′-6″")).toBeCloseTo(24.5, 5);
+  });
+  it("reads slashed zeros and fraction characters", () => {
+    expect(parseDimensionLabelToFeet("85'-Ø\"")).toBe(85);
+    expect(parseDimensionLabelToFeet("10'-5½\"")).toBeCloseTo(10 + 5.5 / 12, 5);
   });
   it("rejects a bare inches-only label", () => {
     expect(parseDimensionLabelToFeet("6\"")).toBeNull();
@@ -117,45 +119,6 @@ describe("ratioFromScaleBarCandidate", () => {
   });
   it("returns null for unreadable OCR text", () => {
     expect(ratioFromScaleBarCandidate(candidate, "???", 1000, 800)).toBeNull();
-  });
-});
-
-describe("detectDimensionCheckCandidate", () => {
-  it("finds the longest run with a centred label", () => {
-    const segments: NormSegment[] = [
-      seg(0.05, 0.05, 0.95, 0.05), // long run, 0.9
-      seg(0.3, 0.3, 0.5, 0.3), // shorter run, 0.2 - should lose to the longer one
-    ];
-    const textRuns: TextRun[] = [
-      run("label", 0.5, 0.05, { x0: 0.47, y0: 0.045, x1: 0.53, y1: 0.055 }),
-      run("other", 0.4, 0.3, { x0: 0.38, y0: 0.295, x1: 0.42, y1: 0.305 }),
-    ];
-    const candidate = detectDimensionCheckCandidate(segments, textRuns);
-    expect(candidate).not.toBeNull();
-    expect(candidate!.drawnLengthNorm).toBeCloseTo(0.9, 5);
-    expect(candidate!.axis).toBe("h");
-  });
-
-  it("returns null when no run is long enough to be an overall dimension", () => {
-    const segments: NormSegment[] = [seg(0.1, 0.1, 0.2, 0.1)];
-    expect(detectDimensionCheckCandidate(segments, [])).toBeNull();
-  });
-
-  it("returns null when a long run exists but has no centred label", () => {
-    const segments: NormSegment[] = [seg(0.05, 0.05, 0.95, 0.05)];
-    expect(detectDimensionCheckCandidate(segments, [])).toBeNull();
-  });
-});
-
-describe("ratioFromDimensionCheckCandidate", () => {
-  const candidate = { drawnLengthNorm: 0.5, axis: "v" as const, labelCropNorm: { x0: 0, y0: 0, x1: 1, y1: 1 } };
-  it("computes a ratio along the vertical axis", () => {
-    const ratio = ratioFromDimensionCheckCandidate(candidate, "58'-10\"", 1000, 2000);
-    // 58.833... ft over 0.5*2000 = 1000 page points
-    expect(ratio).toBeCloseTo((58 + 10 / 12) / 1000, 6);
-  });
-  it("returns null when the label isn't a parseable dimension", () => {
-    expect(ratioFromDimensionCheckCandidate(candidate, "BEDROOM", 1000, 2000)).toBeNull();
   });
 });
 

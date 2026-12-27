@@ -20,8 +20,7 @@
 // dimension string's own text) - that I/O happens in the route; this
 // module only takes the already-OCR'd text as a plain string input, so
 // the agreement/tolerance logic stays unit-testable without a mocked
-// Anthropic client. See detectScaleBarCandidate / detectDimensionCheckCandidate
-// below for the geometry-only half of each method (what region to crop
+// Anthropic client. See detectScaleBarCandidate below and lib/dimensionScale.ts for the geometry-only half of each method (what region to crop
 // and OCR), and computeScaleGate for the actual three-way decision.
 
 import { parseArchitecturalScaleText, pageScaleFromArchitecturalScale } from "./ductRouting";
@@ -41,7 +40,12 @@ import type { NormSegment, TextRun } from "./pdfRoomGeometry";
 // numeric text (a room number, a detail tag) - returns null rather than
 // guess when the text doesn't fit the pattern.
 export function parseDimensionLabelToFeet(text: string): number | null {
-  const normalized = text.replace(/[′’]/g, "'").replace(/[″”]/g, '"').trim();
+  const normalized = text
+    .replace(/[′’]/g, "'")
+    .replace(/[″”]/g, '"')
+    .replace(/[Øø]/g, "0") // some drafters slash their zeros
+    .replace(/\s*([½¼¾⅛⅜⅝⅞])/g, (_, f: string) => ` ${{ "½": "1/2", "¼": "1/4", "¾": "3/4", "⅛": "1/8", "⅜": "3/8", "⅝": "5/8", "⅞": "7/8" }[f]}`)
+    .trim();
   const match = normalized.match(/^(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)(?:\s+(\d+)\/(\d+))?\s*"?)?$/);
   if (!match) return null;
   const feet = Number(match[1]);
@@ -188,81 +192,8 @@ export function ratioFromScaleBarCandidate(
   return feet / pagePoints;
 }
 
-// -----------------------------------------------------------------------
-// Method 3 - a long dimension string vs. its own drawn length
-// (geometry-only half, mirrors Method 2's split).
-// -----------------------------------------------------------------------
-
-export type DimensionCheckCandidate = {
-  /** the drawn extent of the dimension line this label sits on,
-   *  normalized [0,1] page space. */
-  drawnLengthNorm: number;
-  axis: "h" | "v";
-  /** crop region around the label itself, for the caller to OCR. */
-  labelCropNorm: { x0: number; y0: number; x1: number; y1: number };
-};
-
-// Finds the LONGEST axis-aligned run on the sheet that has a text run
-// sitting on/near its midpoint (the standard convention for a dimension
-// string - the label sits centred on its own dimension line) and is
-// long enough to plausibly be an overall exterior dimension, not a
-// single room's width. Prefers the longest such candidate, per the
-// task's own "prefer an overall exterior dimension" guidance - the
-// longest run on a sheet is the one likeliest to span the whole
-// building, which is also the one most sensitive to (and therefore most
-// diagnostic of) a wrong scale.
-export function detectDimensionCheckCandidate(
-  segments: NormSegment[],
-  textRuns: TextRun[],
-): DimensionCheckCandidate | null {
-  const dark = segments.filter((s) => s.gray <= 0.4);
-  type Run = { axis: "h" | "v"; pos: number; lo: number; hi: number };
-  const axisTol = 0.0016;
-  const toRun = (s: NormSegment): Run | null => {
-    const dx = Math.abs(s.x2 - s.x1);
-    const dy = Math.abs(s.y2 - s.y1);
-    if (dy <= axisTol && dx > dy) return { axis: "h", pos: (s.y1 + s.y2) / 2, lo: Math.min(s.x1, s.x2), hi: Math.max(s.x1, s.x2) };
-    if (dx <= axisTol && dy >= dx) return { axis: "v", pos: (s.x1 + s.x2) / 2, lo: Math.min(s.y1, s.y2), hi: Math.max(s.y1, s.y2) };
-    return null;
-  };
-  const runs = dark.map(toRun).filter((r): r is Run => r != null && r.hi - r.lo >= 0.15);
-  runs.sort((a, b) => b.hi - b.lo - (a.hi - a.lo));
-
-  for (const run of runs) {
-    const mid = (run.lo + run.hi) / 2;
-    const label = textRuns.find((t) => {
-      const alongAxis = run.axis === "h" ? t.xNorm : t.yNorm;
-      const crossAxis = run.axis === "h" ? t.yNorm : t.xNorm;
-      return Math.abs(alongAxis - mid) <= (run.hi - run.lo) * 0.15 && Math.abs(crossAxis - run.pos) <= 0.015;
-    });
-    if (!label) continue;
-    const pad = 0.008;
-    return {
-      drawnLengthNorm: run.hi - run.lo,
-      axis: run.axis,
-      labelCropNorm: {
-        x0: label.bbox.x0 - pad,
-        y0: label.bbox.y0 - pad,
-        x1: label.bbox.x1 + pad,
-        y1: label.bbox.y1 + pad,
-      },
-    };
-  }
-  return null;
-}
-
-export function ratioFromDimensionCheckCandidate(
-  candidate: DimensionCheckCandidate,
-  labelOcrText: string,
-  pageWidthPt: number,
-  pageHeightPt: number,
-): number | null {
-  const feet = parseDimensionLabelToFeet(labelOcrText);
-  if (feet == null) return null;
-  const pagePoints = candidate.drawnLengthNorm * (candidate.axis === "h" ? pageWidthPt : pageHeightPt);
-  if (pagePoints <= 0) return null;
-  return feet / pagePoints;
-}
+// Method 3 - written dimensions vs. their drawn length - is in
+// lib/dimensionScale.ts.
 
 // -----------------------------------------------------------------------
 // The gate itself - combine whichever methods produced a ratio.

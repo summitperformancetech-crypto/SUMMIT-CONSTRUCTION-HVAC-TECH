@@ -28,14 +28,14 @@ import { resolveOrientation } from "@/lib/orientation";
 import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
 import { PDFDocument } from "pdf-lib";
-import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
-import { renderPdfPageCropToPngDataUri, openPdfPageCropRenderer } from "@/lib/floorPlanRender";
+import { parsePageSegments, findTextRuns } from "@/lib/pdfRoomGeometry";
+import { parsePlanVectors, type PlanVectors } from "@/lib/planVectors";
+import { strokesToPngDataUri } from "@/lib/strokeImage";
+import { agreeOnRatio, dimensionStrokes, feetFromLabelText, findDimensionCandidates, type DimensionReading } from "@/lib/dimensionScale";
 import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
   ratioFromScaleBarCandidate,
-  detectDimensionCheckCandidate,
-  ratioFromDimensionCheckCandidate,
   computeScaleGate,
 } from "@/lib/scaleGate";
 import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
@@ -153,16 +153,16 @@ async function runSheetIndexAndScaleGate(params: {
   unresolvedScaleCount: number;
   /** every floor-plan sheet, vector or raster, confirmed or not - the
    *  caller (Stage 3-6) filters to vector + confirmed itself; pageCount
-   *  is included so a raster sheet with no `parsed` can still be
+   *  is included so a raster sheet with no `plan` can still be
    *  identified as "not eligible" rather than silently absent. */
-  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[];
+  floorPlanSheets: { sheetId: string; pageIndex: number; plan: PlanVectors | null; agreedRatio: number | null }[];
 }> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
   const sheetIds: string[] = [];
   let floorPlanCount = 0;
   let confirmedScaleCount = 0;
   let unresolvedScaleCount = 0;
-  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[] = [];
+  const floorPlanSheets: { sheetId: string; pageIndex: number; plan: PlanVectors | null; agreedRatio: number | null }[] = [];
 
   const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
   const sheetsByPage = new Map<number, (typeof extraction.sheets extends (infer U)[] | undefined ? U : never)>();
@@ -177,7 +177,7 @@ async function runSheetIndexAndScaleGate(params: {
   for (let pageIndex = 1; pageIndex <= pageCount; pageIndex++) {
     const sheet = sheetsByPage.get(pageIndex);
 
-    let parsed: ParsedPage | null = null;
+    let parsed: Awaited<ReturnType<typeof parsePageSegments>> | null = null;
     let hasVectorContent = false;
     if (isPdf) {
       try {
@@ -227,6 +227,7 @@ async function runSheetIndexAndScaleGate(params: {
     const statedTextIsNts = statedScaleText != null && /\bN\.?T\.?S\.?\b|not to scale/i.test(statedScaleText);
     const statedRatio = ratioFromStatedScaleText(statedScaleText);
 
+    let plan: PlanVectors | null = null;
     let scaleBarRatio: number | null = null;
     let dimensionCheckRatio: number | null = null;
     let dimensionCheckBbox: { x0: number; y0: number; x1: number; y1: number } | null = null;
@@ -241,11 +242,16 @@ async function runSheetIndexAndScaleGate(params: {
     // a silent pass.
     if (parsed) {
       const textRuns = findTextRuns(parsed.segments);
+      try {
+        plan = await parsePlanVectors(fileBuffer, pageIndex);
+      } catch (err) {
+        console.error("parsePlanVectors failed", drawingId, pageIndex, err);
+      }
 
       const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
-      if (scaleBarCandidate) {
+      if (scaleBarCandidate && plan) {
         try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, scaleBarCandidate.endLabelCropNorm);
+          const crop = strokesToPngDataUri(plan, plan.lines, scaleBarCandidate.endLabelCropNorm);
           const ocrText = await ocrCropText(anthropic, crop);
           if (ocrText) {
             scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
@@ -255,17 +261,24 @@ async function runSheetIndexAndScaleGate(params: {
         }
       }
 
-      const dimensionCandidate = detectDimensionCheckCandidate(parsed.segments, textRuns);
-      if (dimensionCandidate) {
-        dimensionCheckBbox = dimensionCandidate.labelCropNorm;
-        try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, dimensionCandidate.labelCropNorm);
-          const ocrText = await ocrCropText(anthropic, crop);
-          if (ocrText) {
-            dimensionCheckRatio = ratioFromDimensionCheckCandidate(dimensionCandidate, ocrText, parsed.widthPt, parsed.heightPt);
-          }
-        } catch (err) {
-          console.error("dimension-check crop/OCR failed", drawingId, pageIndex, err);
+      // Method 3: many written dimensions, which must agree with each
+      // other before the result counts (lib/dimensionScale.ts).
+      if (plan) {
+        const sheetPlan = plan;
+        const candidates = findDimensionCandidates(plan);
+        const readings: DimensionReading[] = [];
+        const strokes = dimensionStrokes(plan);
+        await Promise.all(
+          candidates.map(async (c) => {
+            const text = c.text ?? (await ocrCropText(anthropic, strokesToPngDataUri(sheetPlan, strokes, c.label)));
+            const feet = feetFromLabelText(text);
+            if (feet != null) readings.push({ axis: c.axis, lengthPt: c.lengthPt, feet });
+          }),
+        );
+        const agreed = agreeOnRatio(readings);
+        if (agreed) {
+          dimensionCheckRatio = agreed.feetPerPoint;
+          dimensionCheckBbox = candidates[0].label;
         }
       }
     }
@@ -292,7 +305,7 @@ async function runSheetIndexAndScaleGate(params: {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
 
-    floorPlanSheets.push({ sheetId: sheetRow.id, pageIndex, parsed, agreedRatio: gate.agreedRatio });
+    floorPlanSheets.push({ sheetId: sheetRow.id, pageIndex, plan, agreedRatio: gate.agreedRatio });
   }
 
   return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount, floorPlanSheets };
@@ -451,7 +464,7 @@ export async function POST(request: Request) {
   try {
     const { data: runRow } = await supabase
       .from("extraction_runs")
-      .insert({ project_id: drawing.project_id, pipeline_version: "takeoff-v2.0", status: "running" })
+      .insert({ project_id: drawing.project_id, pipeline_version: "takeoff-v3.0", status: "running" })
       .select("id")
       .single();
     extractionRunId = runRow?.id ?? null;
@@ -760,35 +773,41 @@ export async function POST(request: Request) {
   // stage applies this same extracted_data) - and persists
   // wall_segments rows directly (not part of the extraction JSON).
   const stage36Notes: string[] = [];
+  const measuredKeys = new Set<string>();
   for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
-    if (!fp.parsed || fp.agreedRatio == null) continue;
+    if (!fp.plan || fp.agreedRatio == null) {
+      stage36Notes.push(
+        `page ${fp.pageIndex}: rooms were not measured - ${fp.plan ? "the scale could not be confirmed" : "this sheet has no CAD linework to measure"}`,
+      );
+      continue;
+    }
     try {
-      const textRuns = findTextRuns(fp.parsed.segments);
-      // One browser + one already-rendered page per sheet, reused for
-      // every label candidate's crop - see openPdfPageCropRenderer's own
-      // comment (lib/floorPlanRender.ts) for why a fresh browser launch
-      // per crop is a real infrastructure ceiling at this call volume,
-      // not just slower.
-      const cropRenderer = await openPdfPageCropRenderer(fileBuffer, fp.pageIndex);
-      let geometry;
-      try {
-        const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
-          const dataUri = await cropRenderer.renderCrop(crop);
-          return ocrCropText(anthropic, dataUri);
-        };
-        geometry = await runRoomGeometryStage({
-          parsed: fp.parsed,
-          textRuns,
-          agreedRatioFeetPerPoint: fp.agreedRatio,
-          ocr,
-        });
-      } finally {
-        await cropRenderer.close();
-      }
+      const geometry = await runRoomGeometryStage({
+        plan: fp.plan,
+        agreedRatioFeetPerPoint: fp.agreedRatio,
+        printedAreas: extraction.square_footage_summary,
+        ocr: (png) => ocrCropText(anthropic, png),
+      });
 
+      const keyOf = (name: string) => normalizeRoomNameForMatch(name);
+      const timesOnSheet = (key: string) => geometry.rooms.filter((r) => r.labels.some((l) => keyOf(l) === key)).length;
       for (const geomRoom of geometry.rooms) {
-        const key = normalizeRoomNameForMatch(geomRoom.name);
-        const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
+        const area = `${geomRoom.netAreaSqft.toFixed(0)} sf`;
+        const findRoom = (label: string) => extraction.rooms.findIndex((r) => keyOf(r.name) === keyOf(label));
+
+        // An open space with several names holds their TOTAL area. Putting
+        // that on any one of them, or adding it beside them, would count
+        // floor area twice - the note already asks a person to divide it.
+        if (geomRoom.labels.length > 1 && geomRoom.labels.some((l) => findRoom(l) >= 0)) continue;
+
+        const key = keyOf(geomRoom.name);
+        if (timesOnSheet(key) > 1 || measuredKeys.has(key)) {
+          stage36Notes.push(`room:${geomRoom.name} - more than one space has this name; one measures ${area}. Match each one by hand`);
+          continue;
+        }
+        measuredKeys.add(key);
+
+        const existingIndex = findRoom(geomRoom.name);
         const geometryFields: Pick<
           DrawingExtraction["rooms"][number],
           "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
@@ -802,25 +821,22 @@ export async function POST(request: Request) {
           polygon_source_sheet_id: fp.sheetId,
         };
         if (existingIndex >= 0) {
-          extraction.rooms[existingIndex] = { ...extraction.rooms[existingIndex], ...geometryFields };
+          const existing = extraction.rooms[existingIndex];
+          // floor_area_sqft feeds the load calculation and is not changed
+          // here, so say so when the two disagree.
+          if (existing.floor_area_sqft != null && Math.abs(existing.floor_area_sqft / geomRoom.netAreaSqft - 1) > 0.05) {
+            stage36Notes.push(
+              `room:${geomRoom.name} - the AI read ${existing.floor_area_sqft.toFixed(0)} sf but the walls measure ${area}. The load calculation uses the first number until you change it`,
+            );
+          }
+          extraction.rooms[existingIndex] = { ...existing, ...geometryFields };
         } else {
-          // A genuinely new room this geometry pass revealed that the
-          // whole-sheet vision read either missed or named differently
-          // enough that normalized matching didn't connect them - real
-          // information, not discarded (the exact "Wet Bar"/"STAIRS"
-          // case buildRoomInsertPayload's own comment already treats
-          // this way for other sources). Everything this geometry stage
-          // doesn't determine (windows, ducts, wall lengths) stays
-          // null/unresolved, same as any other information gap.
+          // A room the whole-document read missed or named differently.
+          // Everything geometry does not determine stays unresolved.
           extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
         }
-        if (geomRoom.sourceRegionLabelCount > 1) {
-          stage36Notes.push(
-            `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.sourceRegionLabelCount} labels (Stage 6: possible merge, confirm the split)`,
-          );
-        }
       }
-      stage36Notes.push(...geometry.unresolvedNotes);
+      stage36Notes.push(...geometry.unresolvedNotes.map((n) => `page ${fp.pageIndex}: ${n}`));
 
       if (geometry.wallSegments.length > 0) {
         const { error: wallInsertError } = await supabase.from("wall_segments").insert(

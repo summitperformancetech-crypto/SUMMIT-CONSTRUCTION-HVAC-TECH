@@ -1,0 +1,9 @@
+{
+  "company": "Summit Construction and Restoration Technology, LLC",
+  "phone": "(936) 499-8984",
+  "web": "summitconstructiontechnology.com",
+  "colors": { "black": "#080808", "ink": "#1B1F23", "gold": "#A97C2C", "goldLight": "#C99A4B", "line": "#CDD2D6", "gray": "#5F6870", "band": "#EDEFF1", "tile": "#F5F3EE" },
+  "status": { "Measured": "#16874A", "Counted": "#16874A", "From plan": "#0C7C86", "Estimate": "#1F63C4", "Confirmed": "#8A35B5", "Open": "#C25A00" },
+  "fonts": { "body": "LiberationSans-Regular.ttf", "bold": "LiberationSans-Bold.ttf", "display": "Oswald-SemiBold.ttf", "displayLight": "Oswald-Regular.ttf" },
+  "images": { "emblem": "mark.jpg", "wordmark": "word.jpg", "watermark": "watermark.png", "coverLogo": "top.jpg", "coverIcons": "icons.jpg" }
+}

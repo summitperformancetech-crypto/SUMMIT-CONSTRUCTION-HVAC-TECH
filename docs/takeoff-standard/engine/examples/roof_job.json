@@ -1,0 +1,16 @@
+{
+  "_note": "Everything specific to one plan set lives in a job file like this, never in code. In Summit these values come from the sheet index, scale gate and tech decisions.",
+  "pdf": "../../local-fixtures/schneider-22-13-construction-set.pdf",
+  "scale_points_per_foot": 18,
+  "roof_plan": { "page": 12, "sheet": "A7.0", "layers": ["MISC-MEDIUM", "MISC-THIN", "MISC-THICK"], "texture_layers": ["ROOF-PANEL"] },
+  "roof_framing": { "page": 13, "sheet": "A7.1", "layers": ["MISC-THIN", "MISC-THICK", "MISC-LIGHT", "MISC-MEDIUM", "0"] },
+  "default_pitch": 8,
+  "pitch_decisions": [
+    { "label_as_read": "6\\:12", "pitch": 6.5, "reason": "The text layer dropped the fraction. The drawing shows 6-1/2:12.", "by": "tech review" }
+  ],
+  "waste_pct": 15,
+  "project": {
+    "title": "Roof takeoff example", "line": "Sample Residence, Southeast Texas", "date": "Example",
+    "disclaimer": "AI-measured. Verify before ordering or bidding.", "forbidden": ["John", "Schneider", "draft", "TODO"]
+  }
+}

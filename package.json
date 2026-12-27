@@ -7,10 +7,12 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest run"
+    "test": "vitest run",
+    "smoke:perplexity": "vitest run --config scripts/vitest.smoke.config.mts scripts/smoke-test-perplexity.test.mts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.116.0",
+    "@perplexity-ai/perplexity_ai": "0.47.0",
     "@sparticuz/chromium": "^149.0.0",
     "@supabase/ssr": "^0.12.4",
     "@supabase/supabase-js": "^2.112.2",

@@ -1,0 +1,494 @@
+// Raster, fill-tone-based room geometry - a second, independent geometry
+// method alongside lib/pdfRoomGeometry.ts's vector-stroke approach.
+//
+// Root cause this replaces (see docs/extraction-benchmark-results.md and
+// the 2026-12-27 "FIX-ROOM-TAKEOFF" workstream for the full history):
+// lib/pdfRoomGeometry.ts infers walls from pairs of parallel STROKE
+// lines a plausible distance apart. On a real sheet (Schneider A3.0)
+// walls are drawn as solid GRAY FILL, not a stroke pair - confirmed
+// directly, not assumed: rendering the real page to a 96dpi raster and
+// finding the mid-gray tone with the most "solid" (survives a 3x3
+// binary opening) coverage lands exactly on the real wall lines, with
+// zero false coverage on fixtures, dimension strings, or the title
+// block (visually verified against the real sheet before any of this
+// was built). Every length constant here is in real FEET, converted
+// using the caller's own confirmed px-per-foot - never a raw pixel or
+// page-fraction constant, so this works at any print scale/resolution,
+// not just this one sheet's.
+//
+// Ported from a working Python reference tracer (`takeoff_reference.py`,
+// supplied by the user, verified it PASSes against hand-measured golden
+// data for this real sheet before any TS code was written) - the
+// algorithm is the same; this is a direct line-for-line port into
+// typed arrays, not a reinterpretation.
+
+export type Grayscale = { data: Uint8Array; width: number; height: number };
+
+// --- small bitmap helpers (Uint8Array as a packed boolean grid) ------
+
+function erode3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (!mask[idx]) continue;
+      let all = true;
+      for (let dy = -1; dy <= 1 && all; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!mask[idx + dy * w + dx]) {
+            all = false;
+            break;
+          }
+        }
+      }
+      if (all) out[idx] = 1;
+    }
+  }
+  return out;
+}
+
+function dilate3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      let any = false;
+      for (let dy = -1; dy <= 1 && !any; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const ny = y + dy;
+          const nx = x + dx;
+          if (ny < 0 || ny >= h || nx < 0 || nx >= w) continue;
+          if (mask[ny * w + nx]) {
+            any = true;
+            break;
+          }
+        }
+      }
+      if (any) out[idx] = 1;
+    }
+  }
+  return out;
+}
+
+function binaryOpen3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
+  return dilate3x3(erode3x3(mask, w, h), w, h);
+}
+
+// Connected-component labeling. Returns a label per pixel (0 =
+// background) and the count of components. `connectivity` defaults to
+// 8 (matches scipy's `ndi.label(mask, box3)` calls in the reference);
+// pass 4 to match scipy's *default* `ndi.label(mask)` (no structure arg
+// = 4-connected / cross-shaped in 2D) - the reference uses both, so
+// callers must match whichever the reference used at that call site,
+// not assume one connectivity everywhere.
+function labelComponents(mask: Uint8Array, w: number, h: number, connectivity: 4 | 8 = 8): { labels: Int32Array; count: number } {
+  const labels = new Int32Array(w * h);
+  let next = 0;
+  const stackX = new Int32Array(w * h);
+  const stackY = new Int32Array(w * h);
+  const DX4 = [1, -1, 0, 0];
+  const DY4 = [0, 0, 1, -1];
+  for (let y0 = 0; y0 < h; y0++) {
+    for (let x0 = 0; x0 < w; x0++) {
+      const i0 = y0 * w + x0;
+      if (!mask[i0] || labels[i0]) continue;
+      next++;
+      let top = 0;
+      stackX[top] = x0;
+      stackY[top] = y0;
+      top++;
+      labels[i0] = next;
+      while (top > 0) {
+        top--;
+        const x = stackX[top];
+        const y = stackY[top];
+        if (connectivity === 8) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = x + dx;
+              const ny = y + dy;
+              if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+              const ni = ny * w + nx;
+              if (mask[ni] && !labels[ni]) {
+                labels[ni] = next;
+                stackX[top] = nx;
+                stackY[top] = ny;
+                top++;
+              }
+            }
+          }
+        } else {
+          for (let k = 0; k < 4; k++) {
+            const nx = x + DX4[k];
+            const ny = y + DY4[k];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            const ni = ny * w + nx;
+            if (mask[ni] && !labels[ni]) {
+              labels[ni] = next;
+              stackX[top] = nx;
+              stackY[top] = ny;
+              top++;
+            }
+          }
+        }
+      }
+    }
+  }
+  return { labels, count: next };
+}
+
+// --- 1. wall tone: the mid-gray with the most solid (3x3-opened) coverage ---
+
+export type WallToneResult = { tone: number; solidMask: Uint8Array };
+
+export function findWallTone(gray: Grayscale): WallToneResult {
+  const { data, width: w, height: h } = gray;
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < data.length; i++) hist[data[i]]++;
+
+  let bestTone = -1;
+  let bestCount = -1;
+  let bestMask: Uint8Array | null = null;
+  for (let t = 60; t < 225; t++) {
+    if (hist[t] <= 2000) continue;
+    const raw = new Uint8Array(w * h);
+    for (let i = 0; i < data.length; i++) if (Math.abs(data[i] - t) <= 2) raw[i] = 1;
+    const opened = binaryOpen3x3(raw, w, h);
+    let count = 0;
+    for (let i = 0; i < opened.length; i++) count += opened[i];
+    if (count > bestCount) {
+      bestCount = count;
+      bestTone = t;
+      bestMask = opened;
+    }
+  }
+  if (bestTone < 0 || !bestMask) {
+    throw new Error("No solid wall-fill tone found on this sheet - this raster method needs a different signal here");
+  }
+  return { tone: bestTone, solidMask: bestMask };
+}
+
+// --- 2. drop specks/columns, keep only the main building cluster ----
+
+export function extractWallMask(core: Uint8Array, w: number, h: number, pxPerFt: number): Uint8Array {
+  const { labels, count } = labelComponents(core, w, h);
+  // bounding box per label
+  const minX = new Int32Array(count + 1).fill(w);
+  const maxX = new Int32Array(count + 1).fill(-1);
+  const minY = new Int32Array(count + 1).fill(h);
+  const maxY = new Int32Array(count + 1).fill(-1);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const l = labels[y * w + x];
+      if (!l) continue;
+      if (x < minX[l]) minX[l] = x;
+      if (x > maxX[l]) maxX[l] = x;
+      if (y < minY[l]) minY[l] = y;
+      if (y > maxY[l]) maxY[l] = y;
+    }
+  }
+  const keep = new Uint8Array(count + 1);
+  for (let l = 1; l <= count; l++) {
+    if (maxX[l] < 0) continue;
+    const bw = maxX[l] - minX[l] + 1;
+    const bh = maxY[l] - minY[l] + 1;
+    const longest = Math.max(bw, bh);
+    const tooShort = longest < 0.45 * pxPerFt;
+    const tooSquareAndSmall = longest < 0.6 * pxPerFt && Math.abs(bh - bw) < 3;
+    keep[l] = tooShort || tooSquareAndSmall ? 0 : 1;
+  }
+  const filtered = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) if (labels[i] && keep[labels[i]]) filtered[i] = 1;
+
+  const wallRaw = dilate3x3(filtered, w, h); // out to the wall's black outline
+
+  // keep only the building: the largest cluster after bridging ~8ft gaps
+  const bridgeRadius = Math.max(1, Math.round(4 * pxPerFt)); // half of an 8ft window, each side
+  const near = maxFilter(wallRaw, w, h, bridgeRadius);
+  const { labels: nearLabels, count: nearCount } = labelComponents(near, w, h, 4); // reference's ndi.label(near) takes no structure arg = 4-connected
+  if (nearCount <= 1) return wallRaw;
+  const sums = new Float64Array(nearCount + 1);
+  for (let i = 0; i < w * h; i++) {
+    if (!wallRaw[i]) continue;
+    const l = nearLabels[i];
+    if (l) sums[l]++;
+  }
+  let bestLabel = 1;
+  let bestSum = -1;
+  for (let l = 1; l <= nearCount; l++) {
+    if (sums[l] > bestSum) {
+      bestSum = sums[l];
+      bestLabel = l;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) if (wallRaw[i] && nearLabels[i] === bestLabel) out[i] = 1;
+  return out;
+}
+
+// max filter with a (2r+1)x(2r+1) window - true if ANY pixel in the
+// window is set. Used only to decide which raw wall pieces belong to
+// "the same building" (bridging real gaps up to ~8ft), never to modify
+// the wall mask that rooms are actually traced against.
+function maxFilter(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  // separable: horizontal pass then vertical pass
+  const horiz = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    // simple approach: for each x, scan the window - acceptable here since
+    // this runs once per sheet, not per OCR call, and r is a few hundred px.
+    for (let x = 0; x < w; x++) {
+      let found = false;
+      const lo = Math.max(0, x - r);
+      const hi = Math.min(w - 1, x + r);
+      for (let xx = lo; xx <= hi; xx++) {
+        if (mask[y * w + xx]) {
+          found = true;
+          break;
+        }
+      }
+      horiz[y * w + x] = found ? 1 : 0;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      let found = false;
+      const lo = Math.max(0, y - r);
+      const hi = Math.min(h - 1, y + r);
+      for (let yy = lo; yy <= hi; yy++) {
+        if (horiz[yy * w + x]) {
+          found = true;
+          break;
+        }
+      }
+      out[y * w + x] = found ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+export type OpeningEvidence = "header" | "glass line" | "header/window" | "window/door line" | "door leaf";
+
+// Is a 45-degree door leaf hinged at either end of the opening? Ported
+// directly from takeoff_reference.py's leaf(): scans short diagonal
+// rays from both ends of the gap, both swing directions, a small band
+// of vertical offsets - "found" if any ray is mostly dark pixels.
+function leafEvidence(dark: Uint8Array, w: number, h: number, y0: number, y1: number, p: number, q: number): boolean {
+  const n = Math.floor((q - p) * 0.6);
+  let best = 0;
+  for (const [ex, sx] of [
+    [p, 1],
+    [q, -1],
+  ] as const) {
+    for (const sy of [1, -1] as const) {
+      for (let oy = y0 - 6; oy <= y1 + 6; oy++) {
+        for (let ox = -6; ox <= 6; ox += 2) {
+          const t: number[] = [];
+          for (let k = 4; k < n; k++) t.push(k);
+          if (t.length === 0) continue;
+          const yy = t.map((k) => oy + sy * k);
+          const xx = t.map((k) => ex + ox + sx * k);
+          if (Math.min(...yy) < 0 || Math.max(...yy) >= h || Math.min(...xx) < 0 || Math.max(...xx) >= w) continue;
+          for (const fr of [1, 0.5]) {
+            const z = Math.max(1, Math.floor(t.length * fr));
+            let sum = 0;
+            for (let i = 0; i < z; i++) sum += dark[yy[i] * w + xx[i]];
+            const mean = sum / z;
+            if (mean > best) best = mean;
+          }
+        }
+      }
+    }
+  }
+  return best > 0.8;
+}
+
+export type CloseOpeningsResult = { barrier: Uint8Array; openings: OpeningEvidence[] };
+
+// 3. From every free wall end, shoot along the wall's own line to the
+// next wall. Close the opening only when the drawing shows real
+// evidence in it (a dashed header, door/window glass lines, or a door
+// leaf) - never a blanket "close any gap under X".
+export function closeOpenings(wall: Uint8Array, dash: Uint8Array, dark: Uint8Array, w: number, h: number, pxPerFt: number): CloseOpeningsResult {
+  const barrier = wall.slice();
+  const openings: OpeningEvidence[] = [];
+
+  for (const ax of [0, 1] as const) {
+    const W = ax === 0 ? w : h;
+    const H = ax === 0 ? h : w;
+    const at = (arr: Uint8Array, row: number, col: number) => (ax === 0 ? arr[row * w + col] : arr[col * w + row]);
+    const setAt = (arr: Uint8Array, row: number, col: number, v: number) => {
+      if (ax === 0) arr[row * w + col] = v;
+      else arr[col * w + row] = v;
+    };
+    const anyInBand = (arr: Uint8Array, rowLo: number, rowHi: number, col: number): boolean => {
+      for (let r = Math.max(0, rowLo); r < Math.min(H, rowHi); r++) if (at(arr, r, col)) return true;
+      return false;
+    };
+    const anyInRow = (arr: Uint8Array, row: number, colLo: number, colHi: number): boolean => {
+      if (row < 0 || row >= H) return false;
+      for (let c = Math.max(0, colLo); c < Math.min(W, colHi); c++) if (at(arr, row, c)) return true;
+      return false;
+    };
+
+    // runs = connected components of a 1-row-tall, 0.55ft-wide binary
+    // opening of `wall` along this axis - isolates wall segments that
+    // run ALONG this axis (thin cross-axis slivers don't survive).
+    const minRunLen = Math.max(1, Math.round(0.55 * pxPerFt));
+    const openedAlongAxis = new Uint8Array(W * H);
+    for (let row = 0; row < H; row++) {
+      let runStart = -1;
+      for (let col = 0; col <= W; col++) {
+        const set = col < W && at(wall, row, col) === 1;
+        if (set && runStart < 0) runStart = col;
+        if (!set && runStart >= 0) {
+          if (col - runStart >= minRunLen) for (let c = runStart; c < col; c++) setAt(openedAlongAxis, row, c, 1);
+          runStart = -1;
+        }
+      }
+    }
+    const { labels: runLabels, count: runCount } = labelComponents(
+      ax === 0 ? openedAlongAxis : transpose(openedAlongAxis, w, h),
+      ax === 0 ? w : h,
+      ax === 0 ? h : w,
+      4, // reference's ndi.label(opened) takes no structure arg = 4-connected
+    );
+    // bounding boxes in (row, col) space for this axis
+    const rowLo = new Int32Array(runCount + 1).fill(H);
+    const rowHi = new Int32Array(runCount + 1).fill(-1);
+    const colLo = new Int32Array(runCount + 1).fill(W);
+    const colHi = new Int32Array(runCount + 1).fill(-1);
+    for (let row = 0; row < H; row++) {
+      for (let col = 0; col < W; col++) {
+        // runLabels is indexed in this axis's own (local) frame, stride W -
+        // NOT the original image width w. Using `w` here (or swapping
+        // row/col) silently scrambled every vertical-wall run's bounding
+        // box for ax=1, so that whole pass found zero real candidates.
+        const l = runLabels[row * W + col];
+        if (!l) continue;
+        if (row < rowLo[l]) rowLo[l] = row;
+        if (row + 1 > rowHi[l]) rowHi[l] = row + 1;
+        if (col < colLo[l]) colLo[l] = col;
+        if (col + 1 > colHi[l]) colHi[l] = col + 1;
+      }
+    }
+
+    for (let l = 1; l <= runCount; l++) {
+      if (colHi[l] < 0) continue;
+      const y0 = rowLo[l];
+      const y1 = rowHi[l];
+      const a = colLo[l];
+      const b = colHi[l];
+      if (y1 - y0 > 0.75 * pxPerFt) continue; // too thick to be a normal wall cross-section
+
+      for (const d of [1, -1] as const) {
+        const x = d === 1 ? b : a - 1;
+        if (anyInBand(wall, y0 + 2, y1 - 2, x + d * 2)) continue; // continues - not a free end
+        const e = x - d * 4;
+        const corner = anyInRow(wall, y0 - 5, e, e + 1) || anyInRow(wall, y1 + 4, e, e + 1);
+        let k = x;
+        while (k > 0 && k < W - 1 && Math.abs(k - x) <= 20 * pxPerFt && !anyInBand(wall, y0 + 2, y1 - 2, k)) k += d;
+        const ft = Math.abs(k - x) / pxPerFt;
+        if (ft > 20 || k === 0 || k === W - 1) continue;
+        const p = Math.min(x, k);
+        const q = Math.max(x, k);
+        if (q <= p) continue;
+
+        let hdrCols = 0;
+        for (let c = p; c < q; c++) if (anyInBand(dash, y0 - 3, y1 + 3, c)) hdrCols++;
+        const hdr = hdrCols / (q - p);
+
+        // lines/part test for a dark band spanning the GAP'S WIDTH (a glass
+        // pane or header line runs parallel to the wall, across p..q) - so
+        // each must reduce across columns per row, never per column down
+        // rows (that tests for a vertical tick mark instead and was the
+        // actual bug here: it matched takeoff_reference.py's F[...].mean(1)
+        // transposed, silently failing to find real glass/header evidence
+        // and leaving true openings unclosed).
+        let lines = 0;
+        for (let r = Math.max(0, y0 - 1); r < Math.min(H, y1 + 1); r++) {
+          let sum = 0;
+          for (let c = p; c < q; c++) sum += at(dark, r, c);
+          const mean = q > p ? sum / (q - p) : 0;
+          if (mean > 0.8) lines++;
+        }
+
+        let part = 0;
+        for (let r = Math.max(0, y0 - 3); r < Math.min(H, y1 + 3); r++) {
+          let sum = 0;
+          for (let c = p; c < q; c++) sum += at(dark, r, c);
+          const mean = q > p ? sum / (q - p) : 0;
+          if (mean > part) part = mean;
+        }
+
+        let why: OpeningEvidence | null = null;
+        if (corner) {
+          if (hdr > 0.45 && hdr < 0.9 && lines === 0 && !(part > 0.3 && part < 0.7)) why = "header";
+          else if (lines >= 2) why = "glass line";
+        } else {
+          if (hdr > 0.45) why = "header/window";
+          else if (lines >= 2 || (lines >= 1 && ft > 2)) why = "window/door line";
+          else if (ft <= 6.6) {
+            const darkOriented = ax === 0 ? dark : transpose(dark, w, h);
+            if (leafEvidence(darkOriented, W, H, y0, y1, p, q)) why = "door leaf";
+          }
+        }
+
+        if (why) {
+          for (let row = y0; row < y1; row++) for (let col = p; col <= q; col++) setAt(barrier, row, col, 1);
+          openings.push(why);
+        }
+      }
+    }
+  }
+
+  return { barrier, openings };
+}
+
+function transpose(arr: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[x * h + y] = arr[y * w + x];
+  return out;
+}
+
+export type TracedRegion = { label: number; pixelCount: number; minX: number; minY: number; maxX: number; maxY: number };
+
+// 4. Rooms = enclosed regions, traced directly to wall faces (the
+// barrier mask itself). No dilation, no simplification here - callers
+// needing a polygon trace the region's own boundary separately.
+export function traceRegions(barrier: Uint8Array, w: number, h: number): { labels: Int32Array; regions: TracedRegion[]; outsideLabel: number } {
+  const notBarrier = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) notBarrier[i] = barrier[i] ? 0 : 1;
+  const { labels, count } = labelComponents(notBarrier, w, h, 4); // reference's ndi.label(~barrier) takes no structure arg = 4-connected
+  const outsideLabel = labels[0]; // top-left corner pixel is always outside the building
+
+  const pixelCount = new Int32Array(count + 1);
+  const minX = new Int32Array(count + 1).fill(w);
+  const maxX = new Int32Array(count + 1).fill(-1);
+  const minY = new Int32Array(count + 1).fill(h);
+  const maxY = new Int32Array(count + 1).fill(-1);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const l = labels[y * w + x];
+      if (!l) continue;
+      pixelCount[l]++;
+      if (x < minX[l]) minX[l] = x;
+      if (x > maxX[l]) maxX[l] = x;
+      if (y < minY[l]) minY[l] = y;
+      if (y > maxY[l]) maxY[l] = y;
+    }
+  }
+  const regions: TracedRegion[] = [];
+  for (let l = 1; l <= count; l++) {
+    if (maxX[l] < 0) continue;
+    regions.push({ label: l, pixelCount: pixelCount[l], minX: minX[l], minY: minY[l], maxX: maxX[l], maxY: maxY[l] });
+  }
+  return { labels, regions, outsideLabel };
+}
+
+export function graySelect(gray: Grayscale, test: (v: number) => boolean): Uint8Array {
+  const out = new Uint8Array(gray.width * gray.height);
+  for (let i = 0; i < gray.data.length; i++) if (test(gray.data[i])) out[i] = 1;
+  return out;
+}

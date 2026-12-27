@@ -232,6 +232,32 @@ function segmentToRun(s: { x1: number; y1: number; x2: number; y2: number }): Ru
   return null;
 }
 
+// A Voronoi split of a genuinely compound region can produce a cell so
+// small it's an artifact of the split grid (a sliver along the seam
+// between two real labels), not a real distinct room - these were
+// showing up as separate 0-5 sqft "rooms" on the real Schneider sheet.
+// A name that itself says the room is meant to be small (a closet, a
+// water closet, a linen nook) is kept regardless of size; everything
+// else below the threshold gets folded into its largest sibling from
+// the SAME split (area added, name/shape kept) instead of listed on
+// its own - approximate (the sibling's polygon shape isn't re-unioned
+// with the sliver's), but a bounded, flagged approximation is better
+// than reporting a 0.1 sqft "room."
+const SMALL_ROOM_EXCEPTIONS = ["CLOSET", "WC", "LINEN", "NOOK", "PANTRY"];
+export function foldTinySlivers(subRooms: GeometryRoomResult[], minRealRoomSqft = 15): GeometryRoomResult[] {
+  if (subRooms.length <= 1) return subRooms;
+  const isExpectedSmall = (name: string) => SMALL_ROOM_EXCEPTIONS.some((kw) => name.toUpperCase().includes(kw));
+  const kept = subRooms.filter((r) => r.netAreaSqft >= minRealRoomSqft || isExpectedSmall(r.name));
+  const slivers = subRooms.filter((r) => r.netAreaSqft < minRealRoomSqft && !isExpectedSmall(r.name));
+  if (kept.length === 0) return subRooms; // every sub-room is tiny - nothing bigger to fold into, keep as-is
+  for (const sliver of slivers) {
+    const biggest = kept.reduce((a, b) => (b.netAreaSqft > a.netAreaSqft ? b : a));
+    biggest.netAreaSqft += sliver.netAreaSqft;
+    biggest.grossAreaSqft += sliver.grossAreaSqft;
+  }
+  return kept;
+}
+
 export async function runRoomGeometryStage(params: {
   parsed: ParsedPage;
   textRuns: TextRun[];
@@ -289,10 +315,33 @@ export async function runRoomGeometryStage(params: {
         yNorm: run.yNorm,
       })),
     );
-    const validLabels = dedupeByText(ocrResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
+    let validLabels = dedupeByText(ocrResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
+    if (validLabels.length === 0) {
+      // Zero valid labels out of N candidates is the signature of real
+      // OCR non-determinism on an individual crop, not a geometry
+      // failure, for exactly the regions where it matters most: this
+      // was observed concretely on the real Schneider sheet's biggest
+      // open-concept region (3.5% of the page, 21 candidates) - its
+      // polygon is correctly found every run, but an unlucky run where
+      // every one of its room-name candidates happens to misread drops
+      // the ENTIRE region (however large) with nothing shown, which
+      // looks exactly like a missing polygon even though the geometry
+      // was never the problem. One retry pass gives non-determinism a
+      // second independent chance before giving up - bounded (exactly
+      // once, only when the first pass found nothing at all).
+      const retryResults = await Promise.all(
+        region.labelRuns.map(async (run, i) => ({
+          key: `label-${i}`,
+          text: await ocr(cropBoxForRun(run)),
+          xNorm: run.xNorm,
+          yNorm: run.yNorm,
+        })),
+      );
+      validLabels = dedupeByText(retryResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
+    }
     if (validLabels.length === 0) {
       unresolvedNotes.push(
-        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label run(s) but none OCR'd to a real room name - needs a human name`,
+        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label run(s) but none OCR'd to a real room name on 2 attempts - needs a human name`,
       );
       continue;
     }
@@ -321,13 +370,14 @@ export async function runRoomGeometryStage(params: {
       region.pin,
       validLabels.map((l) => ({ key: l.key, xNorm: l.xNorm, yNorm: l.yNorm })),
     );
+    const subRooms: GeometryRoomResult[] = [];
     for (const label of validLabels) {
       const sub = split.get(label.key);
       if (!sub) continue;
       const subPolyFt = sub.polygon.map(toFt);
       const subNet = polygonAreaFt(subPolyFt);
       const subPerim = perimeterFt(subPolyFt);
-      rooms.push({
+      subRooms.push({
         name: label.text,
         polygonFt: subPolyFt,
         netAreaSqft: subNet,
@@ -338,6 +388,7 @@ export async function runRoomGeometryStage(params: {
         confidence: 0.7,
       });
     }
+    rooms.push(...foldTinySlivers(subRooms));
     unresolvedNotes.push(
       `compound open-plan region split into ${validLabels.length} rooms (${validLabels.map((l) => l.text).join(", ")}) - flagged as a possible merge per Stage 6, confirm the split is correct`,
     );

@@ -297,4 +297,31 @@ describe("runRoomGeometryStage - two-room fixture (real geometry, not mocked)", 
     expect(bedroom.sourceRegionLabelCount).toBe(1);
     expect(bedroom.confidence).toBe(0.9);
   });
+
+  // Real-sheet finding: a correctly-found region (confirmed via a free
+  // geometry-only diagnostic - no flood-fill/wall bug) can still show up
+  // as entirely missing from the result if every one of its label
+  // candidates happens to misread on a given run - real OCR non-
+  // determinism, not a geometry failure. One retry pass gives it a
+  // second independent chance before giving up.
+  it("retries once when every label candidate fails to OCR to a real name on the first pass", async () => {
+    const { parsed, textRuns } = buildTwoRoomFixture();
+    let attempt = 0;
+    const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+      const cx = (crop.x0 + crop.x1) / 2;
+      const cy = (crop.y0 + crop.y1) / 2;
+      if (Math.abs(cx - 0.7) < 0.05 && Math.abs(cy - 0.3) < 0.05) return "BATHROOM #2";
+      if (Math.abs(cx - 0.3) < 0.05 && Math.abs(cy - 0.3) < 0.05) {
+        attempt++;
+        // misreads as noise on the first pass, reads correctly on retry
+        return attempt === 1 ? "6A/A8.0" : "Bedroom #2";
+      }
+      return "";
+    };
+    const result = await runRoomGeometryStage({ parsed, textRuns, agreedRatioFeetPerPoint: AGREED_RATIO, ocr });
+
+    expect(result.rooms).toHaveLength(2);
+    expect(result.rooms.map((r) => r.name).sort()).toEqual(["BATHROOM #2", "Bedroom #2"]);
+    expect(attempt).toBe(2); // confirms the retry actually happened, not a lucky first pass
+  });
 });

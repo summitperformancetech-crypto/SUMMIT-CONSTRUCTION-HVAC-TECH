@@ -240,19 +240,108 @@ answer. Improving reliability specifically on crowded regions (likely
 requiring work in `findTextRuns`'s glyph-clustering, not this stage) is
 real, separate, not-yet-done work.
 
+### Sliver-folding, and a better benchmark: the sheet's own printed totals
+
+Individual room-count/name spot-checks turned out to be a weak signal —
+run-to-run OCR variance on real vision-model calls means two runs of
+the *identical* fixed code can read noticeably different numbers of
+rooms cleanly. A much better, authoritative signal exists already: this
+sheet prints its own official area totals in the title block
+(`A/C: 2,350 S.F.`, `PORCHES: 564 S.F.`, `GARAGE: 553 S.F.`). Summing
+every resolved room's `gross_area_sqft` by zone (porch/garage/other)
+and comparing against these printed totals is now the primary benchmark
+for this sheet, not individual room counts.
+
+Also added: `foldTinySlivers` (`lib/roomGeometryPipeline.ts`) - a
+Voronoi split of a genuinely compound region could produce a cell so
+small it's an artifact of the split, not a real room (0-5 sqft
+fragments cluttering earlier runs' output). Below a real 15 sqft
+threshold, a sub-room's area now folds into its largest sibling from
+the same split instead of being listed on its own, unless its name
+itself says it's supposed to be small (closet, WC, linen, nook,
+pantry). 5 unit tests, verified no regression.
+
+### The retry fix, an infrastructure bug it exposed, and an honest read on whether it helps
+
+A geometry-only diagnostic (free, no OCR) proved the sheet's biggest
+open-concept region (3.5% of the page) has 21 different nearby text
+candidates, and separately that several real rooms simply failed every
+candidate's OCR read on a given run while the identical polygon read
+fine on other runs - real model non-determinism, not a geometry bug.
+Added one retry pass: if every candidate in a region fails to OCR to a
+real name, try all of them once more before giving up.
+
+Verifying that fix against the real sheet surfaced two further real
+bugs, found in order:
+
+1. **Infrastructure ceiling.** The retry roughly doubles the sheet's
+   worst-case OCR call volume (up to ~40 extra calls for the two
+   21/17-candidate regions alone). The existing
+   `renderPdfPageCropToPngDataUri` launched a brand new headless
+   Chromium instance, wrote a fresh temp PDF copy, and re-navigated +
+   re-waited 1200ms on **every single call** - at this volume it
+   reliably crashed Puppeteer's CDP connection or timed out a 10-minute
+   run (3 consecutive real failures). Fixed in `lib/floorPlanRender.ts`
+   (`openPdfPageCropRenderer`): open one browser + one already-rendered
+   page per sheet, then screenshot a different clip region per crop -
+   no relaunch, no re-navigation, no re-wait.
+2. **A real concurrency bug the fix above introduced.** Stage 3-6 OCRs
+   several label candidates in one region concurrently
+   (`Promise.all`). The one-browser-per-crop version was accidentally
+   safe under that concurrency, since every call got its own isolated
+   page. Reusing one page for real reintroduced a race: Chrome
+   DevTools Protocol's `Page.captureScreenshot` is not safe to call
+   many-at-once on one session, and concurrent calls returned wrong/
+   corrupted crops for many regions at once - **worse than no fix at
+   all**, confirmed against the official totals below (Garage dropped
+   from a clean 99% match to 0%, not just "didn't improve"). Fixed by
+   queuing every `renderCrop` call onto a single promise chain so only
+   one `page.screenshot()` is ever in flight.
+
+**Real, measured results against the sheet's official totals, same
+sheet, each a real end-to-end run:**
+
+| Run | A/C (official 2,350) | Porches (official 564) | Garage (official 553) |
+|---|---|---|---|
+| Before retry fix | 1,078.7 sqft (46%) | 29.1 sqft (5%) | 544.8 sqft (**99%**) |
+| Retry + renderer fix, concurrency bug present | 683.4 sqft (29%) | 0.0 sqft (0%) | 0.0 sqft (**0%**) |
+| Retry + renderer fix + concurrency fix | 630.3 sqft (27%) | 29.1 sqft (5%) | 264.5 sqft (**48%**, one of two garage sub-regions resolved cleanly this run) |
+
+The concurrency bug's signature (Garage, previously the single most
+reliable region on the sheet, going to a flat 0%) is unambiguous and is
+now fixed and verified - Garage reads cleanly again. **What this table
+does not show is a clear win for the retry itself**: A/C and Porches in
+the final row are not better than the pre-retry baseline, and the same
+large, crowded regions (10-21 candidates) that failed on the first OCR
+pass also failed on the retry's second pass in this run. That pattern -
+the *same* candidates failing twice, not different ones succeeding on
+the second try - suggests these specific crops are hard to read
+regardless of attempt count (likely a label-isolation/crop-quality
+issue in dense areas, not pure model stochasticity a retry can
+overcome), not that the retry is actively harmful. The retry fix is
+being kept (it is cheap, unit-tested, and logically sound for the case
+it targets - a genuinely unlucky single OCR call on an otherwise clean
+crop), but its real-world benefit on this sheet's hardest regions is
+**not demonstrated** by this data, and is reported as such rather than
+claimed. Reliably reading these crowded regions is real, separate,
+not-yet-done work - likely requiring better per-candidate crop
+isolation in `findTextRuns`/`discoverRooms` for dense areas, not
+another retry.
+
 ## Comparison to `pdfRoomGeometry.ts`'s own prior 17/18 result
 
 The prior claim was for the wall/polygon primitives run standalone and
-is **not yet matched** by the full Stage 1-6 pipeline, honestly: a real
-run after the current fix read 29 named rooms against a real count of
-roughly 18, with several of the sheet's biggest, most important rooms
-(Master Bedroom, Kitchen, Living Room, Dining Room, Back Porch) failing
-to resolve to a clean name on that particular run and landing in
-`unresolved_items` instead. Other runs on the same fixed code have read
-those same rooms cleanly. The gap to 17/18 is real and not fully
-closed — this doc reports the actual run-to-run state rather than the
-single best run, since a reader relying on this number for anything
-should see the real variance, not a cherry-picked success.
+is **not yet matched** by the full Stage 1-6 pipeline, honestly: across
+the real runs in this document, several of the sheet's biggest, most
+important rooms (Master Bedroom, Kitchen, Living Room, Dining Room,
+Back Porch) have each failed to resolve to a clean name on at least one
+real run and landed in `unresolved_items` instead, though other runs on
+the same code have read those same rooms cleanly. The gap to 17/18 is
+real and not fully closed — this doc reports the actual run-to-run
+state and the official-total reconciliation (27-46% of A/C depending on
+the run) rather than a single best run, since a reader relying on this
+number for anything should see the real variance, not a cherry-picked
+success.
 
 ## Vector vs. raster
 

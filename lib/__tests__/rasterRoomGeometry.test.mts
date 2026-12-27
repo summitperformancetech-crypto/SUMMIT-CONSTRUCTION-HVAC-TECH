@@ -7,7 +7,7 @@
 // suite for those (doors, openings, rotation/mirroring) is build-order
 // step 8, not yet written.
 import { describe, it, expect } from "vitest";
-import { traceRegionPolygon, simplifyPolygon, snapRightAngles, type PolyPoint } from "../rasterRoomGeometry";
+import { traceRegionPolygon, simplifyPolygon, snapRightAngles, flagUnmatchedRegions, MIN_ROOM_SQFT, type PolyPoint, type TracedRegion } from "../rasterRoomGeometry";
 
 function shoelace(points: PolyPoint[]): number {
   let sum = 0;
@@ -135,5 +135,30 @@ describe("snapRightAngles", () => {
     ];
     const snapped = snapRightAngles(diagonal, 10);
     expect(snapped[1]).toEqual({ x: 10, y: 10 });
+  });
+});
+
+describe("flagUnmatchedRegions", () => {
+  const S = 24; // px per ft
+  const region = (label: number, sqft: number): TracedRegion => ({ label, pixelCount: Math.round(sqft * S * S), minX: 0, minY: 0, maxX: 1, maxY: 1 });
+
+  it("flags an unnamed region at or above the minimum size", () => {
+    const regions = [region(1, MIN_ROOM_SQFT)];
+    expect(flagUnmatchedRegions(regions, 99, new Set(), S)).toEqual(regions);
+  });
+
+  it("does not flag a region below the minimum size (digitization noise)", () => {
+    const regions = [region(1, MIN_ROOM_SQFT - 0.1)];
+    expect(flagUnmatchedRegions(regions, 99, new Set(), S)).toEqual([]);
+  });
+
+  it("does not flag a region that was already matched to a name", () => {
+    const regions = [region(1, 50)];
+    expect(flagUnmatchedRegions(regions, 99, new Set([1]), S)).toEqual([]);
+  });
+
+  it("never flags the outside label, regardless of size", () => {
+    const regions = [region(99, 5000)];
+    expect(flagUnmatchedRegions(regions, 99, new Set(), S)).toEqual([]);
   });
 });

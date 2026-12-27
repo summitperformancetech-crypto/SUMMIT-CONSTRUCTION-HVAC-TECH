@@ -487,6 +487,35 @@ export function traceRegions(barrier: Uint8Array, w: number, h: number): { label
   return { labels, regions, outsideLabel };
 }
 
+// Build-order step 5's minimum real-room size: smaller than this is
+// digitization noise (a stray sliver between two near-coincident wall
+// faces), not a room - but AT or ABOVE it, an unnamed region must be
+// surfaced for human review, never silently dropped (see
+// flagUnmatchedRegions below).
+export const MIN_ROOM_SQFT = 6;
+
+// Every traced region that isn't the outside label, is big enough to
+// plausibly be a real room (>=MIN_ROOM_SQFT), and that the caller's own
+// name-matching pass (build-order step 6, OCR against the printed
+// names) couldn't assign a name to. This is the "don't drop silently"
+// half of step 5 - the caller surfaces these to a human rather than
+// quietly omitting them from the room list.
+//
+// Known gap, not yet handled by this function or anything else in this
+// module: porches. Every porch on the real Schneider sheet has at
+// least one open (column-and-beam, no wall) side, so this pipeline's
+// wall-based flood fill always merges it into the single outsideLabel
+// region - it never becomes its own traceable region at all, named or
+// not. The task spec calls for tracing a porch to its SLAB edge (a
+// separate line from the wall network) instead, which needs its own
+// real-data investigation before it can be built - not done yet. A
+// porch is therefore invisible to flagUnmatchedRegions, not wrongly
+// flagged by it; it simply isn't produced as a region in the first
+// place until that work exists.
+export function flagUnmatchedRegions(regions: TracedRegion[], outsideLabel: number, matchedLabels: ReadonlySet<number>, pxPerFt: number): TracedRegion[] {
+  return regions.filter((r) => r.label !== outsideLabel && !matchedLabels.has(r.label) && r.pixelCount / pxPerFt / pxPerFt >= MIN_ROOM_SQFT);
+}
+
 export function graySelect(gray: Grayscale, test: (v: number) => boolean): Uint8Array {
   const out = new Uint8Array(gray.width * gray.height);
   for (let i = 0; i < gray.data.length; i++) if (test(gray.data[i])) out[i] = 1;

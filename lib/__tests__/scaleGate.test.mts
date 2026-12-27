@@ -59,6 +59,21 @@ describe("parseDimensionLabelToFeet", () => {
   it("rejects inches >= 12 as malformed", () => {
     expect(parseDimensionLabelToFeet("24'-14\"")).toBeNull();
   });
+  it("normalizes the architectural slashed-zero in the feet position", () => {
+    expect(parseDimensionLabelToFeet("1Ø'-6\"")).toBeCloseTo(10.5, 5);
+  });
+  it("normalizes the architectural slashed-zero in the inches position", () => {
+    expect(parseDimensionLabelToFeet("24'-Ø\"")).toBeCloseTo(24, 5);
+  });
+  it("normalizes a lowercase slashed-zero", () => {
+    expect(parseDimensionLabelToFeet("1ø'-6\"")).toBeCloseTo(10.5, 5);
+  });
+  it("normalizes a slashed-zero combined with a fraction", () => {
+    expect(parseDimensionLabelToFeet("2'-Ø 1/2\"")).toBeCloseTo(2 + 0.5 / 12, 5);
+  });
+  it("rejects a dimension-shaped label with a trailing sheet-note word", () => {
+    expect(parseDimensionLabelToFeet("9'-0\" CLG.")).toBeNull();
+  });
   it("rejects garbage text", () => {
     expect(parseDimensionLabelToFeet("BEDROOM #2")).toBeNull();
   });

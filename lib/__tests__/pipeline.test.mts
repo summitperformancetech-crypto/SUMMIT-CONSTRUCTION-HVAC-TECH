@@ -209,6 +209,18 @@ describe("computePipelineState - fully valid project", () => {
 describe("stage exit predicates", () => {
   const rk = new Set<string>();
 
+  it("rooms: blocks while a newly measured size has not reached the room", () => {
+    const i = clone(fullInput());
+    const target = i.rooms[0];
+    i.drawings[0].extracted_data!.rooms = [
+      { name: target.name, floor_area_sqft: 231, floor_area_check: { status: "measured", measured_sqft: 231, ai_sqft: target.floor_area_sqft, reason: null } },
+    ] as never;
+    expect(computePipelineState(i).stages.rooms_envelope.blockers.join()).toMatch(/now gives 231 sf but the load still uses 200 sf/);
+    expect(computePipelineState(i).canFinalize).toBe(false);
+    target.floor_area_sqft = 231;
+    expect(computePipelineState(i).stages.rooms_envelope.exitGateMet).toBe(true);
+  });
+
   it("project: rejects non-residential", () => {
     const i = clone(fullInput());
     i.project.project_type = "commercial";

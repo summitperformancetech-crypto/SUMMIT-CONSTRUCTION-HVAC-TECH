@@ -1,3 +1,4 @@
+import type { FloorAreaCheck } from "./roomArea";
 import { DUCT_LOCATION_VALUES, normalizeDuctLocation } from "./constants/ductLocations";
 import { buildAecKnowledgeBaseBlock } from "./aecDrawingConventions";
 
@@ -282,11 +283,12 @@ export type ExtractedRoom = {
   // room_position above, for the identical reason: most rooms (any
   // extraction without a vector-content, scale-confirmed floor plan)
   // never get this populated at all - always read defensively. Distinct
-  // from floor_area_sqft (the pre-existing, still-live Manual J input,
-  // untouched by this feature) - net_area_sqft is the new, precisely-
-  // measured figure; carrying it into rooms.net_area_sqft does not
-  // redirect what Manual J itself reads.
+  // from floor_area_sqft (the live Manual J input):
+  // lib/roomArea.ts decides when the measured figure becomes that input.
   polygon?: [number, number][] | null;
+  // How floor_area_sqft was settled - see lib/roomArea.ts. Missing on
+  // drawings extracted before it existed; those behave as they always did.
+  floor_area_check?: FloorAreaCheck | null;
   net_area_sqft?: number | null;
   gross_area_sqft?: number | null;
   perimeter_ft?: number | null;
@@ -1060,9 +1062,12 @@ export function collectUnresolvedItems(
     // logic at all. Mirrors lib/dataCompleteness.ts's own two room-level
     // checks exactly (missing floor area; floor area present but no
     // walls) - same nesting, same reasoning, so the two stay consistent.
-    if (room.floor_area_sqft == null) {
+    if (room.floor_area_check?.status === "review") {
+      items.push(`room[${index}].floor_area:${room.name || "unnamed"} - ${room.floor_area_check.reason}`);
+    } else if (room.floor_area_sqft == null) {
       items.push(`room[${index}].floor_area:${room.name || "unnamed"}`);
-    } else {
+    }
+    if (room.floor_area_sqft != null) {
       const hasAnyWall = [
         room.wall_north_len_ft,
         room.wall_south_len_ft,

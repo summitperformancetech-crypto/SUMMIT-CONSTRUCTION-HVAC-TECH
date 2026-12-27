@@ -109,6 +109,7 @@ export async function buildPipelineInput(
       name: r.name,
       is_conditioned: r.is_conditioned,
       floor_area_sqft: r.floor_area_sqft,
+      net_area_sqft: r.net_area_sqft,
       zone_id: r.zone_id,
       position_x_norm: r.position_x_norm,
       position_y_norm: r.position_y_norm,

@@ -14,7 +14,8 @@
 // bundle server-side; tests drive `computePipelineState` directly.
 
 import { isCardinalCompass, type Compass8 } from "./constants/compass";
-import { countUnresolvedFields, resolutionKey, type FieldResolution } from "./fieldResolutions";
+import { unappliedFloorAreas } from "./roomArea";
+import { countUnresolvedFields, latestResolutions, resolutionKey, type FieldResolution } from "./fieldResolutions";
 import { checkDataCompleteness } from "./dataCompleteness";
 import {
   listOutstandingProposals,
@@ -108,6 +109,7 @@ export type PipelineRoomInput = {
   name: string;
   is_conditioned: boolean;
   floor_area_sqft: number | null;
+  net_area_sqft?: number | null;
   zone_id: string | null;
   position_x_norm: number | null;
   position_y_norm: number | null;
@@ -274,6 +276,14 @@ export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>)
   if (cond.length === 0) blockers.push("No conditioned rooms have been created yet.");
   for (const w of checkDataCompleteness(i.rooms)) {
     blockers.push(w.roomName ? `${w.roomName}: ${w.reason}` : w.reason);
+  }
+  // Reading a drawing again does not update rooms that already exist until
+  // someone applies it, so a settled size could sit unused.
+  const latest = latestResolutions(i.fieldResolutions);
+  for (const a of unappliedFloorAreas(i.drawings, i.rooms, (t, id, f) => latest.get(resolutionKey(t, id, f)))) {
+    blockers.push(
+      `${a.name}: the drawing now gives ${a.to.toFixed(0)} sf but the load still uses ${a.from == null ? "no size" : `${a.from.toFixed(0)} sf`}. Open the drawing under Drawings and click "Re-Apply / Update Form".`,
+    );
   }
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.rooms));
   if (proposalPending) blockers.push("The AI-proposed room set has not been Accepted or Overridden.");

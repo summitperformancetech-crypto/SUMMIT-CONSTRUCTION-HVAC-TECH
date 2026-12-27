@@ -6,13 +6,15 @@ import {
   ACCEPTED_DRAWING_MIME_TYPES,
   DRAWING_COLUMNS,
   type DrawingRow,
-  type ExtractedRoom,
 } from "@/lib/drawingExtraction";
 import {
   latestResolutions,
   resolutionKey,
   type FieldResolution,
 } from "@/lib/fieldResolutions";
+import { resolveRoomForApply, type RoomForApply } from "@/lib/extractionApply";
+import { decideFloorArea, floorAreaReviewField, pendingFloorAreas } from "@/lib/roomArea";
+import { FloorAreaReview } from "@/components/floor-area-review";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
 import type { Compass8 } from "@/lib/constants/compass";
 import type {
@@ -45,7 +47,7 @@ export function DrawingsSection({
   initialFieldResolutions: FieldResolution[];
   onApply: (
     envelope: ExtractableEnvelopeFields,
-    rooms: ExtractedRoom[],
+    rooms: RoomForApply[],
   ) => Promise<ApplyExtractedDataResult>;
   // FIX-PIPELINE: called after any change that could move a pipeline gate
   // (a drawing finished extracting, a floor-plan page was marked/cleared,
@@ -68,6 +70,15 @@ export function DrawingsSection({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const resolutionMap = useMemo(() => latestResolutions(resolutions), [resolutions]);
+  const pendingAreas = useMemo(
+    () =>
+      new Set(
+        pendingFloorAreas(drawings, (id, field) => resolutionMap.has(resolutionKey("drawings", id, field))).map(
+          (p) => `${p.drawingId}:${p.index}`,
+        ),
+      ),
+    [drawings, resolutionMap],
+  );
 
   const [floorPlanPageInputs, setFloorPlanPageInputs] = useState<Record<string, string>>({});
   const [floorPlanError, setFloorPlanError] = useState<string | null>(null);
@@ -266,35 +277,6 @@ export function DrawingsSection({
     return resolution?.final_value ?? rawValue;
   }
 
-  // Same "prefer the human-resolved value" rule as resolvedEnvelopeNumber/
-  // resolvedEnvelopeString above, applied to a room's per-drawing duct
-  // fields (table_name="drawings", field_name="room[<index>].duct_*" - see
-  // migration 20260810195313_add_field_resolutions.sql). Without this,
-  // clicking "Accept"/"Override" on a duct Unresolved badge only recorded
-  // an audit row and never changed what "Apply to Form" actually sends
-  // through to the room record.
-  function resolvedRoom(drawingId: string, index: number, room: ExtractedRoom): ExtractedRoom {
-    const locResolution = resolutionMap.get(
-      resolutionKey("drawings", drawingId, `room[${index}].duct_location`),
-    );
-    const rResolution = resolutionMap.get(
-      resolutionKey("drawings", drawingId, `room[${index}].duct_insulation_r_value`),
-    );
-    if (!locResolution && !rResolution) return room;
-    return {
-      ...room,
-      duct_location: locResolution
-        ? { value: locResolution.final_value, unresolved: false }
-        : room.duct_location,
-      duct_insulation_r_value: rResolution
-        ? {
-            value: rResolution.final_value != null ? Number(rResolution.final_value) : null,
-            unresolved: false,
-          }
-        : room.duct_insulation_r_value,
-    };
-  }
-
   async function handleApply(drawing: DrawingRow) {
     if (!drawing.extracted_data) return;
     setApplying(true);
@@ -343,9 +325,8 @@ export function DrawingsSection({
       ),
     };
 
-    const resolvedRooms = drawing.extracted_data.rooms.map((room, index) =>
-      resolvedRoom(drawing.id, index, room),
-    );
+    const extracted = drawing.extracted_data.rooms;
+    const resolvedRooms = extracted.map((_, index) => resolveRoomForApply(extracted, index, drawing.id, resolutionMap));
     const result = await onApply(envelope, resolvedRooms);
 
     // applied_to_field_data only drives the button's label below - it must
@@ -532,6 +513,7 @@ export function DrawingsSection({
           applyMessageIsError={applyMessageIsError}
           onApply={() => handleApply(reviewingDrawing)}
           resolutionMap={resolutionMap}
+          pendingAreas={pendingAreas}
           onResolved={handleResolved}
           buildingFrontFaces={buildingFrontFaces}
         />
@@ -548,6 +530,7 @@ function ReviewPanel({
   applyMessageIsError,
   onApply,
   resolutionMap,
+  pendingAreas,
   onResolved,
   buildingFrontFaces,
 }: {
@@ -558,11 +541,16 @@ function ReviewPanel({
   applyMessageIsError: boolean;
   onApply: () => void;
   resolutionMap: Map<string, FieldResolution>;
+  /** "drawingId:index" of rooms still waiting for a floor area. */
+  pendingAreas: ReadonlySet<string>;
   onResolved: (resolution: FieldResolution) => void;
   buildingFrontFaces: Compass8 | null;
 }) {
   const data = drawing.extracted_data!;
   const envelope = data.building_envelope;
+
+  // Measuring notes about a whole sheet: unnamed spaces, unread plans.
+  const planNotes = [...new Set((drawing.unresolved_items ?? []).filter((item) => /^page \d+: /.test(item)))];
 
   return (
     <div className="mt-4 space-y-4 rounded-lg border border-brand-gold/50 bg-zinc-900 p-4">
@@ -635,6 +623,17 @@ function ReviewPanel({
         </p>
       </div>
 
+      {planNotes.length > 0 && (
+        <div className="rounded-md border border-brand-gold/50 bg-brand-gold/10 px-3 py-3 text-xs text-brand-gold">
+          <p className="font-semibold">Check these on the plan</p>
+          <ul className="mt-1 list-inside list-disc space-y-0.5">
+            {planNotes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <div>
         <h3 className="mb-2 text-sm font-semibold text-brand-gold">
           Rooms ({data.rooms.length})
@@ -665,8 +664,8 @@ function ReviewPanel({
                   )}
                 </div>
                 <p className="mt-1 text-xs text-brand-grey-text">
-                  {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"}
-                  {" · "}
+                  {!room.floor_area_check &&
+                    `${room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"} · `}
                   {room.door_count != null ? `${room.door_count} door(s)` : "doors unknown"}
                   {" · "}
                   {room.window_count != null
@@ -677,21 +676,40 @@ function ReviewPanel({
                   <p className="mt-1 text-xs text-brand-gold">{room.reason}</p>
                 )}
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Floor area: {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "—"}
-                  </span>
-                  {room.floor_area_sqft == null && (
-                    <FieldResolutionBadge
+                  {room.floor_area_check ? (
+                    <FloorAreaReview
                       projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].floor_area`}
-                      aiExtractedValue={null}
-                      resolution={resolutionMap.get(
-                        resolutionKey("drawings", drawing.id, `room[${index}].floor_area`),
+                      drawingId={drawing.id}
+                      fieldName={floorAreaReviewField(data.rooms, index)}
+                      roomName={room.name}
+                      check={room.floor_area_check}
+                      decision={decideFloorArea(
+                        data.rooms,
+                        index,
+                        resolutionMap.get(resolutionKey("drawings", drawing.id, floorAreaReviewField(data.rooms, index))),
                       )}
+                      needed={pendingAreas.has(`${drawing.id}:${index}`)}
                       onResolved={onResolved}
                     />
+                  ) : (
+                    <>
+                      <span className="text-xs text-brand-grey-text">
+                        Floor area: {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "—"}
+                      </span>
+                      {room.floor_area_sqft == null && (
+                        <FieldResolutionBadge
+                          projectId={projectId}
+                          tableName="drawings"
+                          recordId={drawing.id}
+                          fieldName={`room[${index}].floor_area`}
+                          aiExtractedValue={null}
+                          resolution={resolutionMap.get(
+                            resolutionKey("drawings", drawing.id, `room[${index}].floor_area`),
+                          )}
+                          onResolved={onResolved}
+                        />
+                      )}
+                    </>
                   )}
                 </div>
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">

@@ -1,3 +1,4 @@
+import { pendingFloorAreas } from "./roomArea";
 import { WALL_ORIENTATION_UNRESOLVED_REASON, type DrawingExtraction } from "@/lib/drawingExtraction";
 
 export type FieldResolution = {
@@ -48,7 +49,8 @@ export function countUnresolvedFields(
   resolvedKeys: Set<string>,
   projectId: string,
 ): number {
-  let count = 0;
+  // Floor areas the plan could not settle (lib/roomArea.ts).
+  let count = pendingFloorAreas(drawings, (id, field) => resolvedKeys.has(resolutionKey("drawings", id, field))).length;
   for (const drawing of drawings) {
     if (drawing.extraction_status !== "completed" || !drawing.extracted_data) continue;
 

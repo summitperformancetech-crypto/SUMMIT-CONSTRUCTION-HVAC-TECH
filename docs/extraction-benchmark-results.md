@@ -32,9 +32,19 @@ OCR; the label pictures were checked by eye, not with the live model.
   bath to its entry (5 of 38 on Set B). Any room that opens into an unnamed
   space is held at 0.6 confidence with a note, even when the sheet total passes.
 - Porches are not measured. Detached wall groups are reported, not traced.
-- `floor_area_sqft`, the number the load calculation uses, still comes from the
-  AI reading. The app now flags each room where it is over 5% off the measured
-  area, but does not overwrite it.
+- Wall lengths and window sizes in the load calculation still come from the AI
+  reading. Only floor areas are measured.
+
+**Which floor area the load calculation uses** (`lib/roomArea.ts`)
+1. Measured and every check passes: the measured size, automatically.
+2. Measured but in doubt (possible split room, open space with two names,
+   repeated name, floor total not matched to a printed area within 1%): a
+   person picks in drawing review, and the project cannot advance until then.
+3. Not measured: a person enters it. The AI reading is shown, never used alone.
+4. A size a person typed, picked or approved is never replaced by the app.
+5. Drawings extracted before this existed behave as they did.
+
+Decisions are rows in `field_resolutions`; there is no migration.
 
 ---
 

@@ -209,6 +209,7 @@ function StepperShell(props: ProjectWorkspaceProps) {
     ductInsulationCodeMinimums: props.ductInsulationCodeMinimums,
     initialBuildingFrontFaces: buildingFrontFaces,
     initialDrawings: props.initialDrawings,
+    initialFieldResolutions: props.initialFieldResolutions,
     initialPreferredManufacturer: props.initialPreferredManufacturer,
     initialSystemConfiguration: props.initialSystemConfiguration,
     userRole: props.userRole,

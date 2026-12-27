@@ -26,10 +26,12 @@ import {
   resolutionKey,
   FIELD_RESOLUTION_COLUMNS,
   type FieldResolution,
+  latestResolutions,
 } from "@/lib/fieldResolutions";
 import { applyOrientationTransform } from "@/lib/orientation";
 import { inferRoomTypeFromName, computeLocalExhaustRequirement } from "@/lib/localExhaust";
-import { buildEnvelopeAndRoomsForApply, orderDrawingsForApply } from "@/lib/extractionApply";
+import { buildEnvelopeAndRoomsForApply, orderDrawingsForApply, type RoomForApply } from "@/lib/extractionApply";
+import { ROOM_AREA_FIELD, floorAreaOrigin, shouldReplaceFloorArea } from "@/lib/roomArea";
 import { proposeZoning } from "@/lib/zoning";
 import { proposeRoomPins, proposeMechanicalPins } from "@/lib/pinPlacement";
 import { evaluateEquipment, rankEquipment } from "@/lib/manualS";
@@ -101,8 +103,8 @@ export type RoomRow = ManualJRoom & {
   position_source_page_number: number | null;
   // Takeoff-pipeline v2, Stages 3-6 - a TRUE wall polygon, not consumed
   // by computeManualJ (same reasoning as every other field on this type
-  // vs. ManualJRoom - floor_area_sqft remains the live Manual J input,
-  // untouched by this feature).
+  // vs. ManualJRoom - floor_area_sqft is the live Manual J input, and
+  // lib/roomArea.ts decides when it takes the measured net_area_sqft).
   polygon: [number, number][] | null;
   net_area_sqft: number | null;
   gross_area_sqft: number | null;
@@ -346,7 +348,7 @@ export type ApplyExtractedDataResult = {
 export type ManualJWorkflowHandle = {
   applyExtractedData: (
     envelope: ExtractableEnvelopeFields,
-    extractedRooms: ExtractedRoom[],
+    extractedRooms: RoomForApply[],
   ) => Promise<ApplyExtractedDataResult>;
   // FIX-PIPELINE guided-stepper auto-propose hooks - each runs against this
   // component's own live rooms/zones state so downstream stages see the
@@ -536,6 +538,15 @@ function formToRoomPayload(
   };
 }
 
+/** Latest hand-set size per room id. */
+function personSetAreas(resolutions: FieldResolution[]): Map<string, FieldResolution> {
+  return new Map(
+    [...latestResolutions(resolutions).values()]
+      .filter((r) => r.table_name === "rooms" && r.field_name === ROOM_AREA_FIELD)
+      .map((r) => [r.record_id, r]),
+  );
+}
+
 function fmt(value: number): string {
   return Math.round(value).toLocaleString();
 }
@@ -578,6 +589,7 @@ export const ManualJWorkflow = forwardRef<
     ductInsulationCodeMinimums: { duct_location: string; min_r_value: number }[];
     initialBuildingFrontFaces: Compass8 | null;
     initialDrawings: DrawingRow[];
+    initialFieldResolutions: FieldResolution[];
     initialPreferredManufacturer: string | null;
     initialSystemConfiguration: HvacSystemConfiguration;
     userRole: string;
@@ -638,6 +650,7 @@ export const ManualJWorkflow = forwardRef<
     // no button), via lib/orientation.ts's applyOrientationTransform.
     initialBuildingFrontFaces,
     initialDrawings,
+    initialFieldResolutions,
     initialPreferredManufacturer,
     initialSystemConfiguration,
     userRole,
@@ -666,6 +679,31 @@ export const ManualJWorkflow = forwardRef<
   const [envelopeSaved, setEnvelopeSaved] = useState(false);
 
   const [rooms, setRooms] = useState<RoomRow[]>(initialRooms);
+  // Latest "a person set this size" record per room (lib/roomArea.ts).
+  const [areaSetBy, setAreaSetBy] = useState<Map<string, FieldResolution>>(() => personSetAreas(initialFieldResolutions));
+
+  // Records that a person chose a room's size, so the app never replaces
+  // it. Queues offline along with the room edit itself.
+  async function recordAreaSetByPerson(roomId: string, previous: number | null, sqft: number, reason: string) {
+    const supabase = createClient();
+    const { data } = await supabase.auth.getSession();
+    const userId = data.session?.user.id;
+    if (!userId) throw new Error("The size was saved, but not who set it: you are signed out.");
+    const row = {
+      project_id: projectId,
+      table_name: "rooms",
+      record_id: roomId,
+      field_name: ROOM_AREA_FIELD,
+      ai_extracted_value: previous?.toString() ?? null,
+      final_value: String(sqft),
+      resolution_type: "overridden" as const,
+      override_reason: reason,
+      resolved_by: userId,
+    };
+    const result = await mutateOrQueue(supabase, { table: "field_resolutions", operation: "insert", payload: row, match: null });
+    if (result.error) throw new Error(`The size was saved, but not who set it: ${result.error}`);
+    setAreaSetBy((prev) => new Map(prev).set(roomId, { ...row, id: "", resolved_at: new Date().toISOString() }));
+  }
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -825,6 +863,11 @@ export const ManualJWorkflow = forwardRef<
     if (error) throw new Error(error.message);
     setRooms((prev) => [...prev, data]);
     setShowAddForm(false);
+    if (data.floor_area_sqft != null) {
+      await recordAreaSetByPerson(data.id, null, data.floor_area_sqft, "Entered by hand on the room").catch((e: Error) =>
+        setListError(e.message),
+      );
+    }
     notifyPipeline();
   }
 
@@ -974,6 +1017,12 @@ export const ManualJWorkflow = forwardRef<
 
     if (result.error) throw new Error(result.error);
 
+    if (original && payload.floor_area_sqft != null && payload.floor_area_sqft !== original.floor_area_sqft) {
+      await recordAreaSetByPerson(id, original.floor_area_sqft, payload.floor_area_sqft, "Entered by hand on the room").catch(
+        (e: Error) => setListError(e.message),
+      );
+    }
+
     if (result.queued) {
       setRooms((prev) =>
         prev.map((room) => (room.id === id ? ({ ...room, ...payload } as RoomRow) : room)),
@@ -1009,9 +1058,17 @@ export const ManualJWorkflow = forwardRef<
 
   async function applyExtractedDataImpl(
     extractedEnvelope: ExtractableEnvelopeFields,
-    extractedRooms: ExtractedRoom[],
+    extractedRooms: RoomForApply[],
   ): Promise<ApplyExtractedDataResult> {
     {
+      // Sizes a person picked in drawing review, recorded on the room once
+      // they are saved there.
+      const pickedByPerson: { roomId: string; previous: number | null; sqft: number }[] = [];
+      const notePicked = (saved: RoomRow, extracted: RoomForApply | undefined, previous: number | null) => {
+        const d = extracted?.floor_area_decision;
+        // approving the measured size counts too: it must not change later
+        if (d?.decidedAt && d.sqft != null) pickedByPerson.push({ roomId: saved.id, previous, sqft: d.sqft });
+      };
       let appliedEnvelope = false;
       setEnvelopeForm((prev) => {
         const next = { ...prev };
@@ -1082,6 +1139,10 @@ export const ManualJWorkflow = forwardRef<
           applyError = `Failed to create rooms: ${error.message}`;
         } else if (data) {
           setRooms(data);
+          for (const saved of data) {
+            const sameName = extractedRooms.filter((r) => (r.name || "Untitled room") === saved.name);
+            notePicked(saved, sameName.find((r) => r.floor_area_sqft === saved.floor_area_sqft), null);
+          }
           roomsCreated = data.length;
           allCreatedRooms = data;
         }
@@ -1103,6 +1164,20 @@ export const ManualJWorkflow = forwardRef<
         // existing room's, since a name match alone isn't proof it's the
         // same physical room across two independent extraction passes.
         const supabase = createClient();
+        // Read fresh: the size may have been changed on another device.
+        const { data: areaRows, error: areaError } = await supabase
+          .from("field_resolutions")
+          .select(FIELD_RESOLUTION_COLUMNS)
+          .eq("project_id", projectId)
+          .eq("table_name", "rooms")
+          .eq("field_name", ROOM_AREA_FIELD)
+          .returns<FieldResolution[]>();
+        if (areaError) {
+          // Without this record a typed size could be replaced, so stop.
+          return { appliedEnvelope, roomsCreated, roomsUpdated, error: `Could not check hand-entered sizes: ${areaError.message}`, unmatchedRoomNotes };
+        }
+        const setByPerson = personSetAreas(areaRows ?? []);
+        setAreaSetBy(setByPerson);
         const nameCounts = new Map<string, number>();
         for (const existing of rooms) {
           const key = normalizeRoomNameForMatch(existing.name);
@@ -1152,6 +1227,7 @@ export const ManualJWorkflow = forwardRef<
               updateErrors.push(`${extractedRoom.name || "unnamed room"} (new room): ${error.message}`);
             } else if (data) {
               createdRooms.push(data);
+              notePicked(data, extractedRoom, null);
               roomsCreated += 1;
             }
             continue;
@@ -1208,7 +1284,13 @@ export const ManualJWorkflow = forwardRef<
             target != null &&
             target.ceiling_height_ft == null;
 
-          if (!hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill && !hasGeometryData) continue;
+          const decision = extractedRoom.floor_area_decision;
+          const replaceFloorArea =
+            target != null &&
+            decision != null &&
+            shouldReplaceFloorArea(target, decision, extractedRoom.floor_area_check, setByPerson.get(target.id)?.resolved_at ?? null);
+
+          if (!hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill && !hasGeometryData && !replaceFloorArea) continue;
 
           if (!key || matchCount > 1) {
             if (extractedRoom.name) {
@@ -1224,6 +1306,13 @@ export const ManualJWorkflow = forwardRef<
 
           const floorAreaMismatch =
             (hasWallData || hasWindowData) &&
+            !replaceFloorArea &&
+            // the saved size may still be the AI's own earlier reading
+            !(
+              extractedRoom.floor_area_check?.ai_sqft != null &&
+              target.floor_area_sqft != null &&
+              Math.abs(extractedRoom.floor_area_check.ai_sqft - target.floor_area_sqft) <= FLOOR_AREA_MISMATCH_TOLERANCE_SQFT
+            ) &&
             extractedRoom.floor_area_sqft != null &&
             target.floor_area_sqft != null &&
             Math.abs(extractedRoom.floor_area_sqft - target.floor_area_sqft) >
@@ -1240,6 +1329,17 @@ export const ManualJWorkflow = forwardRef<
           // extraction pass didn't see any) and extends the same
           // invariant to wall data.
           const updatePayload: Record<string, unknown> = {};
+          if (replaceFloorArea) {
+            updatePayload.floor_area_sqft = decision.sqft;
+          } else if (
+            decision?.source === "measured" &&
+            target.floor_area_sqft != null &&
+            Math.abs(target.floor_area_sqft / decision.sqft! - 1) > 0.05
+          ) {
+            unmatchedRoomNotes.push(
+              `"${target.name}" - kept the ${target.floor_area_sqft} sf already on the room; the plan measures ${decision.sqft} sf. Edit the room to change it`,
+            );
+          }
           if (hasDuctData) {
             updatePayload.duct_location = ductLocation;
             updatePayload.duct_insulation_r_value = ductR;
@@ -1288,6 +1388,7 @@ export const ManualJWorkflow = forwardRef<
             updateErrors.push(`${target.name}: ${error.message}`);
           } else if (data) {
             updatedRooms.push(data);
+            if (replaceFloorArea) notePicked(data, extractedRoom, target.floor_area_sqft);
             roomsUpdated += 1;
           }
         }
@@ -1302,6 +1403,12 @@ export const ManualJWorkflow = forwardRef<
           ]);
         }
         allCreatedRooms = createdRooms;
+      }
+
+      for (const p of pickedByPerson) {
+        await recordAreaSetByPerson(p.roomId, p.previous, p.sqft, "Picked in drawing review").catch((e: Error) => {
+          applyError ??= e.message;
+        });
       }
 
       if (allCreatedRooms.length > 0) {
@@ -1860,6 +1967,7 @@ export const ManualJWorkflow = forwardRef<
                     </p>
                     <p className="text-sm text-brand-grey-text">
                       {levelLabel(room.level)} · {room.floor_area_sqft ?? "—"} sqft
+                      {room.floor_area_sqft != null && ` · ${floorAreaOrigin(room, areaSetBy.get(room.id))}`}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

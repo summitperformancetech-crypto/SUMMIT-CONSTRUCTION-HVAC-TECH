@@ -21,6 +21,7 @@ import {
   mergeFollowUpResponse,
   detectUnambiguousFloorPlanPage,
   type DrawingExtraction,
+  type ExtractedRoom,
   type FollowUpResponse,
   type KnownBuildingOrientation,
 } from "@/lib/drawingExtraction";
@@ -38,8 +39,8 @@ import {
   ratioFromScaleBarCandidate,
   computeScaleGate,
 } from "@/lib/scaleGate";
-import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
-import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
+import { runRoomGeometryStage } from "@/lib/roomGeometryPipeline";
+import { mergeMeasuredRooms, type MeasuredSheet } from "@/lib/roomArea";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
 // took 222.5s (diagnosed 2026-08-14 verifying the switch to streaming
@@ -319,16 +320,10 @@ async function runSheetIndexAndScaleGate(params: {
 // determine (windows, ducts, compass wall lengths) is left null/
 // unresolved, the same as any other genuine information gap - never
 // guessed to fill out the shape.
-function buildMinimalRoomFromGeometry(
-  geomRoom: GeometryRoomResult,
-  geometryFields: Pick<
-    DrawingExtraction["rooms"][number],
-    "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
-  >,
-): DrawingExtraction["rooms"][number] {
+function buildMinimalRoomFromGeometry(name: string, geometryFields: Partial<ExtractedRoom>): ExtractedRoom {
   return {
-    name: geomRoom.name,
-    floor_area_sqft: geomRoom.netAreaSqft,
+    name,
+    floor_area_sqft: null,
     wall_north_len_ft: null,
     wall_south_len_ft: null,
     wall_east_len_ft: null,
@@ -358,7 +353,7 @@ function buildMinimalRoomFromGeometry(
     duct_confidence: null,
     ceiling_height_ft: null,
     ceiling_height_ft_elevation_derived: null,
-    room_label_text: geomRoom.name,
+    room_label_text: name,
     source_sheet: null,
     ...geometryFields,
   };
@@ -773,7 +768,7 @@ export async function POST(request: Request) {
   // stage applies this same extracted_data) - and persists
   // wall_segments rows directly (not part of the extraction JSON).
   const stage36Notes: string[] = [];
-  const measuredKeys = new Set<string>();
+  const measuredSheets: MeasuredSheet[] = [];
   for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
     if (!fp.plan || fp.agreedRatio == null) {
       stage36Notes.push(
@@ -789,53 +784,7 @@ export async function POST(request: Request) {
         ocr: (png) => ocrCropText(anthropic, png),
       });
 
-      const keyOf = (name: string) => normalizeRoomNameForMatch(name);
-      const timesOnSheet = (key: string) => geometry.rooms.filter((r) => r.labels.some((l) => keyOf(l) === key)).length;
-      for (const geomRoom of geometry.rooms) {
-        const area = `${geomRoom.netAreaSqft.toFixed(0)} sf`;
-        const findRoom = (label: string) => extraction.rooms.findIndex((r) => keyOf(r.name) === keyOf(label));
-
-        // An open space with several names holds their TOTAL area. Putting
-        // that on any one of them, or adding it beside them, would count
-        // floor area twice - the note already asks a person to divide it.
-        if (geomRoom.labels.length > 1 && geomRoom.labels.some((l) => findRoom(l) >= 0)) continue;
-
-        const key = keyOf(geomRoom.name);
-        if (timesOnSheet(key) > 1 || measuredKeys.has(key)) {
-          stage36Notes.push(`room:${geomRoom.name} - more than one space has this name; one measures ${area}. Match each one by hand`);
-          continue;
-        }
-        measuredKeys.add(key);
-
-        const existingIndex = findRoom(geomRoom.name);
-        const geometryFields: Pick<
-          DrawingExtraction["rooms"][number],
-          "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
-        > = {
-          polygon: geomRoom.polygonFt,
-          net_area_sqft: geomRoom.netAreaSqft,
-          gross_area_sqft: geomRoom.grossAreaSqft,
-          perimeter_ft: geomRoom.perimeterFt,
-          label_text_exact: geomRoom.name,
-          polygon_confidence: geomRoom.confidence,
-          polygon_source_sheet_id: fp.sheetId,
-        };
-        if (existingIndex >= 0) {
-          const existing = extraction.rooms[existingIndex];
-          // floor_area_sqft feeds the load calculation and is not changed
-          // here, so say so when the two disagree.
-          if (existing.floor_area_sqft != null && Math.abs(existing.floor_area_sqft / geomRoom.netAreaSqft - 1) > 0.05) {
-            stage36Notes.push(
-              `room:${geomRoom.name} - the AI read ${existing.floor_area_sqft.toFixed(0)} sf but the walls measure ${area}. The load calculation uses the first number until you change it`,
-            );
-          }
-          extraction.rooms[existingIndex] = { ...existing, ...geometryFields };
-        } else {
-          // A room the whole-document read missed or named differently.
-          // Everything geometry does not determine stays unresolved.
-          extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
-        }
-      }
+      measuredSheets.push({ sheetId: fp.sheetId, result: geometry });
       stage36Notes.push(...geometry.unresolvedNotes.map((n) => `page ${fp.pageIndex}: ${n}`));
 
       if (geometry.wallSegments.length > 0) {
@@ -869,6 +818,18 @@ export async function POST(request: Request) {
       console.error("runRoomGeometryStage failed", drawingId, fp.pageIndex, err);
     }
   }
+
+  // Decide, room by room, whether the measured size feeds the load
+  // calculation or a person has to pick (lib/roomArea.ts).
+  extraction = {
+    ...extraction,
+    rooms: mergeMeasuredRooms(
+      extraction.rooms,
+      measuredSheets,
+      buildMinimalRoomFromGeometry,
+      stage36Notes[0]?.replace(/^page \d+: /, "") ?? "no floor plan with a confirmed scale was found",
+    ),
+  };
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).
   extraction = computeRoomVolumes(extraction);

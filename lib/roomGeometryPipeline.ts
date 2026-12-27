@@ -38,6 +38,8 @@ export type GeometryRoomResult = {
   /** 0.9 only when the sheet's printed area agrees with the traced one;
    *  see sheetCheck. Never a constant. */
   confidence: number;
+  /** why a person should confirm this area, null when nothing is in doubt. */
+  reviewReason: string | null;
 };
 
 export type WallSegmentResult = {
@@ -229,6 +231,14 @@ export async function runRoomGeometryStage(params: {
       }
       return;
     }
+    const doubts: string[] = [];
+    if (names[i].length > 1) doubts.push("it is one open space with more than one room name");
+    if (maybeSplit.has(i)) {
+      const pieces = [...maybeSplit.get(i)!].map((k) => `${traced.rooms[k].areaSqft.toFixed(0)} sf`).join(" and ");
+      doubts.push(`it opens into an unnamed space of ${pieces} that may be part of it`);
+    }
+    if (sheetCheck.status === "unchecked") doubts.push("this floor's total could not be matched to a printed area");
+    else if (sheetCheck.status !== "pass") doubts.push(`this floor's total is ${Math.abs(sheetCheck.differencePct!).toFixed(1)}% off the printed area`);
     const polygonFt = room.polygon.map(([x, y]): [number, number] => [x * fpp, y * fpp]);
     const perim = perimeterFt(polygonFt);
     rooms.push({
@@ -242,6 +252,7 @@ export async function runRoomGeometryStage(params: {
       pinNorm: [pin[0] / W, pin[1] / H],
       sourceRegionLabelCount: names[i].length,
       confidence: names[i].length > 1 || maybeSplit.has(i) ? Math.min(0.6, CONFIDENCE[sheetCheck.status]) : CONFIDENCE[sheetCheck.status],
+      reviewReason: doubts.length ? doubts.join("; ") : null,
     });
     if (maybeSplit.has(i)) {
       const pieces = [...maybeSplit.get(i)!].map((k) => `${traced.rooms[k].areaSqft.toFixed(0)} sf`).join(" and ");

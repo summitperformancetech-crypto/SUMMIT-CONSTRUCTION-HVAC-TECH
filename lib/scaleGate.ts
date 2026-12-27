@@ -20,7 +20,7 @@
 // dimension string's own text) - that I/O happens in the route; this
 // module only takes the already-OCR'd text as a plain string input, so
 // the agreement/tolerance logic stays unit-testable without a mocked
-// Anthropic client. See detectScaleBarCandidate / detectDimensionCheckCandidate
+// Anthropic client. See detectScaleBarCandidate / detectDimensionLineCandidates
 // below for the geometry-only half of each method (what region to crop
 // and OCR), and computeScaleGate for the actual three-way decision.
 
@@ -41,7 +41,15 @@ import type { NormSegment, TextRun } from "./pdfRoomGeometry";
 // numeric text (a room number, a detail tag) - returns null rather than
 // guess when the text doesn't fit the pattern.
 export function parseDimensionLabelToFeet(text: string): number | null {
-  const normalized = text.replace(/[′’]/g, "'").replace(/[″”]/g, '"').trim();
+  // Ø/ø ("slashed zero") is a common architectural-font rendering of a
+  // plain 0 (seen literally on real sheets, e.g. "2'-Ø 1/2""/"3Ø8Ø" door
+  // tags) - an OCR read of it as the symbol, not a digit, would
+  // otherwise silently fail to parse as a dimension at all.
+  const normalized = text
+    .replace(/[Øø]/g, "0")
+    .replace(/[′’]/g, "'")
+    .replace(/[″”]/g, '"')
+    .trim();
   const match = normalized.match(/^(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)(?:\s+(\d+)\/(\d+))?\s*"?)?$/);
   if (!match) return null;
   const feet = Number(match[1]);
@@ -189,32 +197,67 @@ export function ratioFromScaleBarCandidate(
 }
 
 // -----------------------------------------------------------------------
-// Method 3 - a long dimension string vs. its own drawn length
-// (geometry-only half, mirrors Method 2's split).
+// Method 3 (rewritten, build-order step 2 of the 2026-12-27
+// FIX-ROOM-TAKEOFF workstream) - many independently tick-validated
+// dimension lines, cross-checked directly against EACH OTHER instead of
+// trusting a single OCR read of one "overall" dimension. The old
+// single-candidate version (pick the longest labelled run) had no way
+// to catch a misread digit on that one label - a wrong read there was
+// silently taken as truth. Requiring >=8 real candidates and >=3 of
+// them to mutually agree within 1%, with at least one from each axis,
+// means one bad OCR read is just an outlier, not the whole method's
+// answer.
 // -----------------------------------------------------------------------
 
-export type DimensionCheckCandidate = {
-  /** the drawn extent of the dimension line this label sits on,
-   *  normalized [0,1] page space. */
-  drawnLengthNorm: number;
+export type DimensionLineCandidate = {
   axis: "h" | "v";
+  /** the drawn extent of this dimension line, normalized [0,1] page space. */
+  drawnLengthNorm: number;
   /** crop region around the label itself, for the caller to OCR. */
   labelCropNorm: { x0: number; y0: number; x1: number; y1: number };
 };
 
-// Finds the LONGEST axis-aligned run on the sheet that has a text run
-// sitting on/near its midpoint (the standard convention for a dimension
-// string - the label sits centred on its own dimension line) and is
-// long enough to plausibly be an overall exterior dimension, not a
-// single room's width. Prefers the longest such candidate, per the
-// task's own "prefer an overall exterior dimension" guidance - the
-// longest run on a sheet is the one likeliest to span the whole
-// building, which is also the one most sensitive to (and therefore most
-// diagnostic of) a wrong scale.
-export function detectDimensionCheckCandidate(
-  segments: NormSegment[],
-  textRuns: TextRun[],
-): DimensionCheckCandidate | null {
+// A real dimension line on these sheets has a small diagonal tick mark
+// (two short strokes crossing it, forming a shallow "X") at EACH end,
+// distinct from a plain wall or leader line, which has none - confirmed
+// by inspecting the real geometry around a known dimension line on a
+// real sheet before writing this (the tick strokes measured ~0.0005 to
+// ~0.005 of the page diagonal, at roughly 45-60 degrees off the line's
+// own axis - never within ~20 degrees of parallel or perpendicular to
+// it, which is what a crossing wall or the line's own continuation
+// would look like instead). Requiring marks at BOTH ends - not just a
+// nearby label - is what lets this method consider every dimension
+// line on the sheet instead of only the single longest one.
+function hasTickMarkNear(segments: NormSegment[], axis: "h" | "v", alongPos: number, crossPos: number, radius: number): boolean {
+  for (const s of segments) {
+    const midx = (s.x1 + s.x2) / 2;
+    const midy = (s.y1 + s.y2) / 2;
+    const along = axis === "h" ? midx : midy;
+    const cross = axis === "h" ? midy : midx;
+    if (Math.abs(along - alongPos) > radius || Math.abs(cross - crossPos) > radius) continue;
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    if (len <= 0 || len > 0.01) continue;
+    const angleDeg = (Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI;
+    const a = ((angleDeg % 180) + 180) % 180; // 0-180, direction doesn't matter
+    if (a < 20 || a > 160 || Math.abs(a - 90) < 20) continue;
+    return true;
+  }
+  return false;
+}
+
+export const MIN_DIMENSION_LINE_CANDIDATES = 8;
+export const MIN_AGREEING_DIMENSION_CANDIDATES = 3;
+
+// Finds every axis-aligned run that (a) is long enough to be a real
+// dimension line and not noise, (b) is short enough to not be the
+// sheet's own drawing border/frame (confirmed on a real sheet: its
+// frame runs edge-to-edge at ~0.86-0.97 of the page; even the longest
+// genuine overall-building dimension measured well under that), (c) has
+// a tick mark at both ends, and (d) has a text label sitting on/near
+// its midpoint. Returns them longest-first - cheaper to reach agreement
+// on fewer, more legible, more measurement-sensitive candidates before
+// spending OCR calls on short ones.
+export function detectDimensionLineCandidates(segments: NormSegment[], textRuns: TextRun[]): DimensionLineCandidate[] {
   const dark = segments.filter((s) => s.gray <= 0.4);
   type Run = { axis: "h" | "v"; pos: number; lo: number; hi: number };
   const axisTol = 0.0016;
@@ -225,43 +268,137 @@ export function detectDimensionCheckCandidate(
     if (dx <= axisTol && dy >= dx) return { axis: "v", pos: (s.x1 + s.x2) / 2, lo: Math.min(s.y1, s.y2), hi: Math.max(s.y1, s.y2) };
     return null;
   };
-  const runs = dark.map(toRun).filter((r): r is Run => r != null && r.hi - r.lo >= 0.15);
-  runs.sort((a, b) => b.hi - b.lo - (a.hi - a.lo));
+  const runs = dark.map(toRun).filter((r): r is Run => r != null && r.hi - r.lo >= 0.015 && r.hi - r.lo <= 0.7);
 
+  const tickRadius = 0.015;
+  const seen: Run[] = [];
+  const candidates: DimensionLineCandidate[] = [];
   for (const run of runs) {
+    // dedupe near-identical runs - the same physical line is often
+    // re-traced by several overlapping path segments.
+    if (seen.some((d) => d.axis === run.axis && Math.abs(d.pos - run.pos) < 0.002 && Math.abs(d.lo - run.lo) < 0.004 && Math.abs(d.hi - run.hi) < 0.004)) continue;
+
+    if (!hasTickMarkNear(segments, run.axis, run.lo, run.pos, tickRadius)) continue;
+    if (!hasTickMarkNear(segments, run.axis, run.hi, run.pos, tickRadius)) continue;
+
     const mid = (run.lo + run.hi) / 2;
     const label = textRuns.find((t) => {
       const alongAxis = run.axis === "h" ? t.xNorm : t.yNorm;
       const crossAxis = run.axis === "h" ? t.yNorm : t.xNorm;
-      return Math.abs(alongAxis - mid) <= (run.hi - run.lo) * 0.15 && Math.abs(crossAxis - run.pos) <= 0.015;
+      return Math.abs(alongAxis - mid) <= (run.hi - run.lo) * 0.2 + 0.01 && Math.abs(crossAxis - run.pos) <= 0.02;
     });
     if (!label) continue;
+
+    seen.push(run);
     const pad = 0.008;
-    return {
-      drawnLengthNorm: run.hi - run.lo,
+    candidates.push({
       axis: run.axis,
+      drawnLengthNorm: run.hi - run.lo,
       labelCropNorm: {
         x0: label.bbox.x0 - pad,
         y0: label.bbox.y0 - pad,
         x1: label.bbox.x1 + pad,
         y1: label.bbox.y1 + pad,
       },
-    };
+    });
   }
-  return null;
+  candidates.sort((a, b) => b.drawnLengthNorm - a.drawnLengthNorm);
+  return candidates;
 }
 
-export function ratioFromDimensionCheckCandidate(
-  candidate: DimensionCheckCandidate,
-  labelOcrText: string,
+// Ø/ø ("slashed zero") is a common architectural-font rendering of a
+// plain 0 - see parseDimensionLabelToFeet's own note. Exported
+// separately so a caller can normalize text before ALSO checking
+// isJunkDimensionOcrText below (normalizing can't turn real dimension
+// text into junk text or vice versa, so order between the two doesn't
+// matter, but callers should do both before parsing).
+export function normalizeDimensionOcrText(text: string): string {
+  return text.replace(/[Øø]/g, "0");
+}
+
+// Rejects OCR text that reads as some OTHER sheet annotation that
+// happened to sit near a dimension line's midpoint - a room area call-out
+// ("350 S.F."), a note tag ("SQ", short for square), a ceiling height
+// ("9'-0\" CLG."), or a door/window header height ("8'-0\" HDR.") - per
+// the task's explicit instruction never to treat one of these as a
+// measurable dimension. parseDimensionLabelToFeet's strict whole-string
+// pattern already can't match most of these (they have trailing words
+// after the dimension-like part), but this check makes the rejection
+// explicit and independent of that pattern happening to stay strict.
+export function isJunkDimensionOcrText(text: string): boolean {
+  return /\b(S\.?\s*F\.?|SQ|CLG|HDR)\b/i.test(text);
+}
+
+export type MultiDimensionResult = {
+  ratio: number | null;
+  /** how many of the readable candidates ended up in the winning
+   *  agreement cluster (0 if no cluster reached the required size). */
+  agreeingCount: number;
+  blockers: string[];
+};
+
+// Cross-checks many independently-read dimension lines against EACH
+// OTHER rather than trusting any single one: finds the largest cluster
+// of candidate ratios that mutually agree within
+// SCALE_AGREEMENT_TOLERANCE_PCT, and requires that cluster to have at
+// least MIN_AGREEING_DIMENSION_CANDIDATES members with at least one
+// from each axis (a sheet scanned/printed with non-uniform x/y scaling
+// would otherwise still "pass" on an h-only or v-only cluster). Reads
+// that fail to parse, or that read as junk sheet text, are dropped
+// before clustering - they're treated as unreadable, not as a vote
+// against agreement.
+export function computeMultiDimensionRatio(
+  reads: { candidate: DimensionLineCandidate; ocrText: string }[],
   pageWidthPt: number,
   pageHeightPt: number,
-): number | null {
-  const feet = parseDimensionLabelToFeet(labelOcrText);
-  if (feet == null) return null;
-  const pagePoints = candidate.drawnLengthNorm * (candidate.axis === "h" ? pageWidthPt : pageHeightPt);
-  if (pagePoints <= 0) return null;
-  return feet / pagePoints;
+): MultiDimensionResult {
+  if (reads.length < MIN_DIMENSION_LINE_CANDIDATES) {
+    return {
+      ratio: null,
+      agreeingCount: 0,
+      blockers: [`Only ${reads.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES} before this method can be trusted.`],
+    };
+  }
+
+  const parsed: { ratio: number; axis: "h" | "v" }[] = [];
+  for (const { candidate, ocrText } of reads) {
+    if (isJunkDimensionOcrText(ocrText)) continue;
+    const feet = parseDimensionLabelToFeet(normalizeDimensionOcrText(ocrText));
+    if (feet == null) continue;
+    const pagePoints = candidate.drawnLengthNorm * (candidate.axis === "h" ? pageWidthPt : pageHeightPt);
+    if (pagePoints <= 0) continue;
+    parsed.push({ ratio: feet / pagePoints, axis: candidate.axis });
+  }
+
+  if (parsed.length === 0) {
+    return { ratio: null, agreeingCount: 0, blockers: ["No candidate's OCR text parsed as a usable dimension."] };
+  }
+
+  let best: { members: typeof parsed } | null = null;
+  for (const seed of parsed) {
+    const members = parsed.filter((p) => (Math.abs(p.ratio - seed.ratio) / Math.max(p.ratio, seed.ratio)) * 100 <= SCALE_AGREEMENT_TOLERANCE_PCT);
+    if (!best || members.length > best.members.length) best = { members };
+  }
+
+  if (!best || best.members.length < MIN_AGREEING_DIMENSION_CANDIDATES) {
+    return {
+      ratio: null,
+      agreeingCount: best?.members.length ?? 0,
+      blockers: [`Only ${best?.members.length ?? 0} of ${parsed.length} readable candidates agree within ${SCALE_AGREEMENT_TOLERANCE_PCT}% - need at least ${MIN_AGREEING_DIMENSION_CANDIDATES}.`],
+    };
+  }
+  const hasH = best.members.some((m) => m.axis === "h");
+  const hasV = best.members.some((m) => m.axis === "v");
+  if (!hasH || !hasV) {
+    return {
+      ratio: null,
+      agreeingCount: best.members.length,
+      blockers: [`Agreeing candidates are all ${hasH ? "horizontal" : "vertical"} - need at least one from each direction to rule out a non-uniform scale.`],
+    };
+  }
+
+  const ratio = best.members.reduce((s, m) => s + m.ratio, 0) / best.members.length;
+  return { ratio, agreeingCount: best.members.length, blockers: [] };
 }
 
 // -----------------------------------------------------------------------

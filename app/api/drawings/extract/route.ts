@@ -34,8 +34,9 @@ import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
   ratioFromScaleBarCandidate,
-  detectDimensionCheckCandidate,
-  ratioFromDimensionCheckCandidate,
+  detectDimensionLineCandidates,
+  computeMultiDimensionRatio,
+  MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
 } from "@/lib/scaleGate";
 import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
@@ -91,6 +92,15 @@ function imageMediaTypeFromFileName(fileName: string): SupportedImageMediaType |
 // near-zero raster floor, so it isn't a knife-edge threshold between
 // two close real populations.
 const VECTOR_CONTENT_SEGMENT_THRESHOLD = 50;
+
+// Scale gate Method 3 (lib/scaleGate.ts's computeMultiDimensionRatio):
+// a real sheet's geometry alone (free) often turns up dozens of
+// tick-validated dimension-line candidates - OCR-ing (paid) every one
+// would be wasteful. This caps how many of the longest candidates get
+// read per floor-plan sheet; comfortably above MIN_DIMENSION_LINE_CANDIDATES
+// (8) so a handful of unreadable/junk reads can't by themselves prevent
+// reaching the required >=3-agreeing-with->=1-per-axis consensus.
+const DIMENSION_CHECK_OCR_READ_CAP = 12;
 
 // A tiny, isolated OCR read of one cropped page region (far more
 // reliable than reading the whole dense sheet - see
@@ -229,7 +239,7 @@ async function runSheetIndexAndScaleGate(params: {
 
     let scaleBarRatio: number | null = null;
     let dimensionCheckRatio: number | null = null;
-    let dimensionCheckBbox: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    let dimensionCheckDetail: { totalCandidates: number; readCandidates: number; agreeingCandidates: number; blockers: string[] } | null = null;
 
     // Methods 2/3 both need real vector line geometry to locate a
     // candidate - not attempted on a raster-only sheet (no geometric
@@ -255,18 +265,43 @@ async function runSheetIndexAndScaleGate(params: {
         }
       }
 
-      const dimensionCandidate = detectDimensionCheckCandidate(parsed.segments, textRuns);
-      if (dimensionCandidate) {
-        dimensionCheckBbox = dimensionCandidate.labelCropNorm;
-        try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, dimensionCandidate.labelCropNorm);
-          const ocrText = await ocrCropText(anthropic, crop);
-          if (ocrText) {
-            dimensionCheckRatio = ratioFromDimensionCheckCandidate(dimensionCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+      // Method 3: many tick-validated dimension lines cross-checked
+      // against each other (lib/scaleGate.ts's computeMultiDimensionRatio
+      // doc comment has the full reasoning). detectDimensionLineCandidates
+      // itself is free (pure geometry) and often finds dozens of
+      // candidates on a real sheet; OCR-ing all of them would be wasteful,
+      // so only the longest DIMENSION_CHECK_OCR_READ_CAP are actually
+      // read - plenty of headroom above MIN_DIMENSION_LINE_CANDIDATES (8)
+      // for some reads to fail/be junk and still reach the required >=3
+      // agreeing with >=1 per axis.
+      const dimensionCandidates = detectDimensionLineCandidates(parsed.segments, textRuns);
+      if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES) {
+        const toRead = dimensionCandidates.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
+        const reads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
+        for (const candidate of toRead) {
+          try {
+            const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, candidate.labelCropNorm);
+            const ocrText = await ocrCropText(anthropic, crop);
+            if (ocrText) reads.push({ candidate, ocrText });
+          } catch (err) {
+            console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
           }
-        } catch (err) {
-          console.error("dimension-check crop/OCR failed", drawingId, pageIndex, err);
         }
+        const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
+        dimensionCheckRatio = multi.ratio;
+        dimensionCheckDetail = {
+          totalCandidates: dimensionCandidates.length,
+          readCandidates: reads.length,
+          agreeingCandidates: multi.agreeingCount,
+          blockers: multi.blockers,
+        };
+      } else {
+        dimensionCheckDetail = {
+          totalCandidates: dimensionCandidates.length,
+          readCandidates: 0,
+          agreeingCandidates: 0,
+          blockers: [`Only ${dimensionCandidates.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES}.`],
+        };
       }
     }
 
@@ -281,7 +316,7 @@ async function runSheetIndexAndScaleGate(params: {
       stated_ratio: statedRatio,
       scale_bar_ratio: scaleBarRatio,
       dimension_check_ratio: dimensionCheckRatio,
-      dimension_check_source_bbox: dimensionCheckBbox,
+      dimension_check_source_bbox: dimensionCheckDetail,
       agreed_ratio: gate.agreedRatio,
       max_disagreement_pct: gate.maxDisagreementPct,
       status: gate.status,

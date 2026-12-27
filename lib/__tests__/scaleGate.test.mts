@@ -1,14 +1,20 @@
 // Stage 2 (scale gate) of the takeoff-pipeline v2 rebuild. Covers the
-// dimension-label parser, both geometric candidate detectors, and the
-// three-way agreement/tolerance decision in computeScaleGate.
+// dimension-label parser, the geometric candidate detectors (including
+// the rewritten multi-candidate dimension-line method - build-order
+// step 2 of the 2026-12-27 FIX-ROOM-TAKEOFF workstream), and the
+// agreement/tolerance decisions in computeMultiDimensionRatio and
+// computeScaleGate.
 import { describe, it, expect } from "vitest";
 import {
   parseDimensionLabelToFeet,
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
   ratioFromScaleBarCandidate,
-  detectDimensionCheckCandidate,
-  ratioFromDimensionCheckCandidate,
+  detectDimensionLineCandidates,
+  normalizeDimensionOcrText,
+  isJunkDimensionOcrText,
+  computeMultiDimensionRatio,
+  MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
   SCALE_AGREEMENT_TOLERANCE_PCT,
 } from "../scaleGate";
@@ -120,42 +126,157 @@ describe("ratioFromScaleBarCandidate", () => {
   });
 });
 
-describe("detectDimensionCheckCandidate", () => {
-  it("finds the longest run with a centred label", () => {
+// A tick mark per hasTickMarkNear's real-sheet-measured convention: a
+// short (0.0005-0.005 norm) diagonal (not near 0/90/180 degrees) stroke
+// whose midpoint sits within ~0.015 of the dimension line's endpoint.
+function tick(atX: number, atY: number): NormSegment {
+  return seg(atX - 0.003, atY - 0.003, atX + 0.003, atY + 0.003); // 45 degrees, length ~0.0042
+}
+
+describe("detectDimensionLineCandidates", () => {
+  it("finds a run with tick marks at both ends and a centred label", () => {
     const segments: NormSegment[] = [
-      seg(0.05, 0.05, 0.95, 0.05), // long run, 0.9
-      seg(0.3, 0.3, 0.5, 0.3), // shorter run, 0.2 - should lose to the longer one
+      seg(0.2, 0.1, 0.6, 0.1), // real dimension line, length 0.4
+      tick(0.2, 0.1),
+      tick(0.6, 0.1),
+    ];
+    const textRuns: TextRun[] = [run("label", 0.4, 0.1, { x0: 0.37, y0: 0.095, x1: 0.43, y1: 0.105 })];
+    const candidates = detectDimensionLineCandidates(segments, textRuns);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].axis).toBe("h");
+    expect(candidates[0].drawnLengthNorm).toBeCloseTo(0.4, 5);
+  });
+
+  it("rejects a run with a label but no tick marks (an ordinary wall, not a dimension line)", () => {
+    const segments: NormSegment[] = [seg(0.2, 0.1, 0.6, 0.1)];
+    const textRuns: TextRun[] = [run("label", 0.4, 0.1, { x0: 0.37, y0: 0.095, x1: 0.43, y1: 0.105 })];
+    expect(detectDimensionLineCandidates(segments, textRuns)).toHaveLength(0);
+  });
+
+  it("rejects a run with only one end ticked", () => {
+    const segments: NormSegment[] = [seg(0.2, 0.1, 0.6, 0.1), tick(0.2, 0.1)];
+    const textRuns: TextRun[] = [run("label", 0.4, 0.1, { x0: 0.37, y0: 0.095, x1: 0.43, y1: 0.105 })];
+    expect(detectDimensionLineCandidates(segments, textRuns)).toHaveLength(0);
+  });
+
+  it("rejects a too-short run (noise)", () => {
+    const segments: NormSegment[] = [seg(0.2, 0.1, 0.21, 0.1), tick(0.2, 0.1), tick(0.21, 0.1)];
+    expect(detectDimensionLineCandidates(segments, [])).toHaveLength(0);
+  });
+
+  it("rejects a run spanning nearly the whole page (the sheet's own border/frame, not a dimension line)", () => {
+    const segments: NormSegment[] = [seg(0.02, 0.1, 0.98, 0.1), tick(0.02, 0.1), tick(0.98, 0.1)];
+    const textRuns: TextRun[] = [run("label", 0.5, 0.1, { x0: 0.47, y0: 0.095, x1: 0.53, y1: 0.105 })];
+    expect(detectDimensionLineCandidates(segments, textRuns)).toHaveLength(0);
+  });
+
+  it("finds multiple independent candidates, longest first", () => {
+    const segments: NormSegment[] = [
+      seg(0.1, 0.1, 0.7, 0.1), // 0.6 - long, but still well under the border-rejection cutoff
+      tick(0.1, 0.1),
+      tick(0.7, 0.1),
+      seg(0.1, 0.5, 0.3, 0.5), // 0.2
+      tick(0.1, 0.5),
+      tick(0.3, 0.5),
     ];
     const textRuns: TextRun[] = [
-      run("label", 0.5, 0.05, { x0: 0.47, y0: 0.045, x1: 0.53, y1: 0.055 }),
-      run("other", 0.4, 0.3, { x0: 0.38, y0: 0.295, x1: 0.42, y1: 0.305 }),
+      run("a", 0.4, 0.1, { x0: 0.37, y0: 0.095, x1: 0.43, y1: 0.105 }),
+      run("b", 0.2, 0.5, { x0: 0.17, y0: 0.495, x1: 0.23, y1: 0.505 }),
     ];
-    const candidate = detectDimensionCheckCandidate(segments, textRuns);
-    expect(candidate).not.toBeNull();
-    expect(candidate!.drawnLengthNorm).toBeCloseTo(0.9, 5);
-    expect(candidate!.axis).toBe("h");
-  });
-
-  it("returns null when no run is long enough to be an overall dimension", () => {
-    const segments: NormSegment[] = [seg(0.1, 0.1, 0.2, 0.1)];
-    expect(detectDimensionCheckCandidate(segments, [])).toBeNull();
-  });
-
-  it("returns null when a long run exists but has no centred label", () => {
-    const segments: NormSegment[] = [seg(0.05, 0.05, 0.95, 0.05)];
-    expect(detectDimensionCheckCandidate(segments, [])).toBeNull();
+    const candidates = detectDimensionLineCandidates(segments, textRuns);
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0].drawnLengthNorm).toBeCloseTo(0.6, 5);
+    expect(candidates[1].drawnLengthNorm).toBeCloseTo(0.2, 5);
   });
 });
 
-describe("ratioFromDimensionCheckCandidate", () => {
-  const candidate = { drawnLengthNorm: 0.5, axis: "v" as const, labelCropNorm: { x0: 0, y0: 0, x1: 1, y1: 1 } };
-  it("computes a ratio along the vertical axis", () => {
-    const ratio = ratioFromDimensionCheckCandidate(candidate, "58'-10\"", 1000, 2000);
-    // 58.833... ft over 0.5*2000 = 1000 page points
-    expect(ratio).toBeCloseTo((58 + 10 / 12) / 1000, 6);
+describe("normalizeDimensionOcrText", () => {
+  it("replaces the architectural slashed-zero with a plain 0", () => {
+    expect(normalizeDimensionOcrText("2'-Ø 1/2\"")).toBe("2'-0 1/2\"");
+    expect(normalizeDimensionOcrText("3ø8ø")).toBe("3080");
   });
-  it("returns null when the label isn't a parseable dimension", () => {
-    expect(ratioFromDimensionCheckCandidate(candidate, "BEDROOM", 1000, 2000)).toBeNull();
+});
+
+describe("isJunkDimensionOcrText", () => {
+  it.each(["350 S.F.", "120 SQ", "9'-0\" CLG.", "8'-0\" HDR."])("flags %s as junk", (text) => {
+    expect(isJunkDimensionOcrText(text)).toBe(true);
+  });
+  it("does not flag a genuine dimension", () => {
+    expect(isJunkDimensionOcrText("24'-6\"")).toBe(false);
+  });
+});
+
+describe("computeMultiDimensionRatio", () => {
+  const h = (n: number): ReturnType<typeof detectDimensionLineCandidates>[number] => ({
+    axis: "h",
+    drawnLengthNorm: n,
+    labelCropNorm: { x0: 0, y0: 0, x1: 1, y1: 1 },
+  });
+  const v = (n: number): ReturnType<typeof detectDimensionLineCandidates>[number] => ({
+    axis: "v",
+    drawnLengthNorm: n,
+    labelCropNorm: { x0: 0, y0: 0, x1: 1, y1: 1 },
+  });
+  const PAGE_W = 1000;
+  const PAGE_H = 1000;
+
+  it("unresolved: fewer than MIN_DIMENSION_LINE_CANDIDATES reads", () => {
+    const reads = Array.from({ length: MIN_DIMENSION_LINE_CANDIDATES - 1 }, () => ({ candidate: h(0.1), ocrText: "10'" }));
+    const result = computeMultiDimensionRatio(reads, PAGE_W, PAGE_H);
+    expect(result.ratio).toBeNull();
+    expect(result.blockers[0]).toMatch(/need at least/);
+  });
+
+  it("confirmed: >=3 agreeing reads within tolerance, with both axes represented", () => {
+    // each reads back as 10ft per 0.1 norm-length on a 1000pt page -> ratio 0.1
+    const reads = [
+      { candidate: h(0.1), ocrText: "10'" },
+      { candidate: h(0.2), ocrText: "20'" },
+      { candidate: v(0.3), ocrText: "30'" },
+      { candidate: h(0.05), ocrText: "5'" },
+      // padding reads to reach the minimum candidate pool, all junk/unreadable
+      ...Array.from({ length: MIN_DIMENSION_LINE_CANDIDATES - 4 }, () => ({ candidate: h(0.07), ocrText: "???" })),
+    ];
+    const result = computeMultiDimensionRatio(reads, PAGE_W, PAGE_H);
+    expect(result.ratio).toBeCloseTo(0.1, 6);
+    expect(result.agreeingCount).toBe(4);
+  });
+
+  it("unresolved: agreeing cluster is all one axis", () => {
+    const reads = [
+      { candidate: h(0.1), ocrText: "10'" },
+      { candidate: h(0.2), ocrText: "20'" },
+      { candidate: h(0.3), ocrText: "30'" },
+      ...Array.from({ length: MIN_DIMENSION_LINE_CANDIDATES - 3 }, () => ({ candidate: h(0.07), ocrText: "???" })),
+    ];
+    const result = computeMultiDimensionRatio(reads, PAGE_W, PAGE_H);
+    expect(result.ratio).toBeNull();
+    expect(result.blockers[0]).toMatch(/one from each direction/);
+  });
+
+  it("unresolved: too few reads agree", () => {
+    const reads = [
+      { candidate: h(0.1), ocrText: "10'" },
+      { candidate: h(0.2), ocrText: "25'" }, // disagrees
+      { candidate: v(0.3), ocrText: "45'" }, // disagrees
+      ...Array.from({ length: MIN_DIMENSION_LINE_CANDIDATES - 3 }, () => ({ candidate: h(0.07), ocrText: "???" })),
+    ];
+    const result = computeMultiDimensionRatio(reads, PAGE_W, PAGE_H);
+    expect(result.ratio).toBeNull();
+    expect(result.blockers[0]).toMatch(/agree within/);
+  });
+
+  it("ignores junk sheet text and normalizes the slashed zero before parsing, not as a vote against agreement", () => {
+    const reads = [
+      { candidate: h(0.1), ocrText: "1Ø'" }, // 10' with a slashed zero
+      { candidate: h(0.2), ocrText: "20'" },
+      { candidate: v(0.3), ocrText: "30'" },
+      { candidate: h(0.4), ocrText: "350 S.F." }, // junk - dropped, not a disagreement
+      ...Array.from({ length: MIN_DIMENSION_LINE_CANDIDATES - 4 }, () => ({ candidate: h(0.07), ocrText: "???" })),
+    ];
+    const result = computeMultiDimensionRatio(reads, PAGE_W, PAGE_H);
+    expect(result.ratio).toBeCloseTo(0.1, 6);
+    expect(result.agreeingCount).toBe(3);
   });
 });
 

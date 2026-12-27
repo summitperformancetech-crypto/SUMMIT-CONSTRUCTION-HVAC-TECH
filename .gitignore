@@ -48,3 +48,10 @@ next-env.d.ts
 
 # personal Claude account/history export - not project code
 CLAUD-HISTORY-COMPLETE-RECORD/
+
+# Real client drawings/renders must never be committed (public repo) -
+# keep them locally, gitignored. See docs/extraction-benchmark-results.md
+# and the 2026-12-27 history scrub for context.
+REFERENCE-DOCS/*.pdf
+REFERENCE-DOCS/*.PDF
+reference/

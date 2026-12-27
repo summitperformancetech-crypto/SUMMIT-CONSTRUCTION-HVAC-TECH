@@ -175,4 +175,38 @@ describe("runRoomGeometryStage - two-room fixture (real geometry, not mocked)", 
       expect(w.thicknessIn!).toBeLessThan(24);
     }
   });
+
+  // Real-sheet regression (docs/extraction-benchmark-results.md,
+  // Schneider): a room with several nearby small dimension-string-sized
+  // text runs (its OWN real name is wide; the stray runs are narrow,
+  // mimicking "16'-0"", "2'-6"", a sheet-detail tag) must NOT get
+  // treated as a 4-label compound region and split 4 ways - the
+  // filterRegionLabelRuns step in runRoomGeometryStage must narrow
+  // these down to the one real name before the 1-vs-split decision.
+  it("does not split a room over nearby dimension-string-sized text (over-segmentation fix)", async () => {
+    const { parsed, textRuns } = buildTwoRoomFixture();
+    const clutteredTextRuns: TextRun[] = [
+      ...textRuns,
+      // three small, narrow "dimension string" runs near room 1's real
+      // label (0.3, 0.3) - same segCount as the real labels (the mock
+      // run() helper always uses 20) but much narrower bbox, so
+      // width*segCount scores them far below the real wide label.
+      run(0.3, 0.33, { x0: 0.295, y0: 0.325, x1: 0.305, y1: 0.335 }),
+      run(0.32, 0.27, { x0: 0.315, y0: 0.265, x1: 0.325, y1: 0.275 }),
+      run(0.28, 0.27, { x0: 0.275, y0: 0.265, x1: 0.285, y1: 0.275 }),
+    ];
+    const ocr = mockOcr({ "0.3,0.3": "Bedroom #2", "0.7,0.3": "BATHROOM #2" });
+    const result = await runRoomGeometryStage({
+      parsed,
+      textRuns: clutteredTextRuns,
+      agreedRatioFeetPerPoint: AGREED_RATIO,
+      ocr,
+    });
+
+    expect(result.rooms).toHaveLength(2);
+    const names = result.rooms.map((r) => r.name).sort();
+    expect(names).toEqual(["BATHROOM #2", "Bedroom #2"]);
+    const bedroom = result.rooms.find((r) => r.name === "Bedroom #2")!;
+    expect(bedroom.sourceRegionLabelCount).toBe(1);
+  });
 });

@@ -27,7 +27,7 @@ import {
 // that findTextRuns's own glyph-clustering was merging a room's name
 // with nearby dimension strings into one oversized run. A second real
 // benchmark run after that fix proved it wrong - the garbling was
-// identical. The actual cause is below, at the two OCR call sites: the
+// identical. The actual cause was below, at the two OCR call sites: the
 // crop box sent to the vision OCR was `run.bbox` padded by a FIXED 0.02
 // (normalized page fraction) margin on every side, regardless of the
 // run's own size. A correctly-clustered, correctly-sized single-line
@@ -53,6 +53,44 @@ function cropBoxForRun(
     x1: run.bbox.x1 + padX,
     y1: run.bbox.y1 + padY,
   };
+}
+
+// Second, separate real-sheet defect (same Schneider benchmark, found
+// after the crop-padding fix above already made individual label TEXT
+// clean): the room *count* was still wildly inflated - 92 reported
+// "rooms" on a sheet with ~18 real ones. Confirmed with a geometry-only
+// diagnostic (no OCR): discoverRooms's own flood fill finds 27 raw
+// regions on this sheet - already close to correct - but
+// region.labelRuns (pdfRoomGeometry.ts) attaches EVERY nearby text run
+// with no filtering, so one open region sitting near 10 dimension
+// strings/ceiling-height callouts/sheet-detail tags ("6A/A8.0") gets
+// treated as 10 candidate room names and split into 10 bogus sub-rooms
+// below; summed across the sheet, 27 real regions inflate to 92.
+//
+// A GLOBAL size threshold (tried first: keep only textRuns taller than
+// some page-wide cutoff) does not work on this sheet - measured
+// directly, height has no clean bimodal cut between room names and
+// dimension strings here, and neither does width or stroke count alone
+// (every single-metric global percentile cutoff tested still left the
+// projected room count at 40-115, or started dropping some regions'
+// only label entirely). What actually works, measured the same way: a
+// PER-REGION RELATIVE filter - within one region, keep only the
+// candidates within a fraction of THAT region's own largest candidate,
+// scored by width*segCount (both width and raw stroke count - a short
+// dimension string like "16'-0"" is reliably smaller on both axes than
+// a multi-word room name, even on a sheet where font HEIGHT alone
+// doesn't separate them). This is scale-invariant (no page-wide
+// constant to re-tune per sheet) and structurally safe - the region's
+// own largest candidate always passes its own filter, so this can never
+// drop a region's only label the way a global cutoff could. Measured on
+// this real sheet: unfiltered 188 projected rooms -> 32 at ratio 0.85
+// (27 raw regions + 3 still-legitimate compound splits + rounding).
+function filterRegionLabelRuns(labelRuns: TextRun[], ratio = 0.85): TextRun[] {
+  if (labelRuns.length <= 1) return labelRuns;
+  const score = (t: TextRun) => (t.bbox.x1 - t.bbox.x0) * t.segCount;
+  const maxScore = Math.max(...labelRuns.map(score));
+  if (maxScore <= 0) return labelRuns;
+  return labelRuns.filter((t) => score(t) >= maxScore * ratio);
 }
 
 export type GeometryRoomResult = {
@@ -171,7 +209,13 @@ export async function runRoomGeometryStage(params: {
   const rooms: GeometryRoomResult[] = [];
   const unresolvedNotes: string[] = [];
 
-  for (const region of discovered.regions) {
+  for (const rawRegion of discovered.regions) {
+    // Narrow this region's own label candidates (see filterRegionLabelRuns
+    // above) before using the count to decide 0/1/split - never changes
+    // which regions exist or which one is each region's real name
+    // candidate, only drops the dimension-string/tag noise that would
+    // otherwise inflate the split count.
+    const region = { ...rawRegion, labelRuns: filterRegionLabelRuns(rawRegion.labelRuns) };
     const polyFt = region.polygon.map(toFt);
     const net = polygonAreaFt(polyFt);
     const perim = perimeterFt(polyFt);

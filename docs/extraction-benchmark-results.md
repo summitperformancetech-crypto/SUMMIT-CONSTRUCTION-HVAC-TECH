@@ -155,47 +155,64 @@ the pre-fix blobs, and these compound splits are already routed to
 `unresolved_items` as "possible merge — confirm the split is correct"
 per Stage 6's own design, not silently accepted.
 
-### A separate, pre-existing gap: over-segmentation
+### A second, separate real-sheet defect: over-segmentation (found and fixed)
 
-Room *counts* did not improve with the label fix, and are not what it
-targeted: page 6 discovered 74 regions before the fix and 92 after
-(page 7: 6 before, 15 after) against a real room count of roughly
-18–19 on page 6 and 5–6 on page 7 (per the vision extraction's own
-24-room total split across both floors). The flood-fill region
-discovery (`buildBarrierGrid`/`discoverRooms`, tuned originally against
-a clean synthetic fixture) over-segments a dense real sheet into many
-small sliver regions — door swings, closet-within-closet corners,
-porch-corner leftovers — each of which, once OCR crops got more
-precise, now more often successfully reads *some* nearby text (a stray
-dimension, a sheet-detail tag) instead of returning empty. That is why
-the after-fix room count went *up*, not down: more slivers got a
-non-empty (if often meaningless) label instead of silently failing OCR.
+Room *counts* did not improve with the label fix above, and were not
+what it targeted: page 6 reported 92 "rooms" even after labels read
+cleanly, against a real count of roughly 18 (per the vision
+extraction's own room list for the 1st floor). The first hypothesis —
+written in this doc's earlier revision — guessed this was the
+flood-fill itself over-segmenting the sheet into many small sliver
+regions. That guess was wrong. A direct geometry-only diagnostic (no
+OCR, zero added cost) against the real page found:
 
-This is a real, separate, bounded limitation — not something this
-session's fix introduced or was scoped to solve — and it is already
-correctly gated: every compound/split region is flagged
-`unresolved_items` as a possible merge needing human confirmation, per
-the existing Stage 6 design. Tuning the flood-fill's own area/seed
-thresholds against real dense sheets (vs. only the synthetic two-room
-fixture) is explicitly left for a follow-up.
+- `discoverRooms`'s flood fill produces exactly **27 raw regions** on
+  this sheet — already close to the real ~18, not "many slivers."
+- A connectivity check on the wall-pair graph found 224 of 225
+  centerline runs in one connected network (the real building), only 1
+  isolated — ruling out furniture/casework being misclassified as
+  walls, the second hypothesis considered.
+- The real cause: `region.labelRuns` (`pdfRoomGeometry.ts`) attaches
+  **every** nearby text run as a label candidate with no filtering, so
+  one region sitting near several dimension strings, ceiling-height
+  callouts, and sheet-detail tags ("6A/A8.0") was treated as having
+  that many candidate room names and split into that many sub-rooms.
+  27 real regions, several with 5–12 "labels" each, inflate to 92.
+
+Fixed in `lib/roomGeometryPipeline.ts` (`filterRegionLabelRuns`): a
+**per-region relative** filter, not a page-wide constant — within one
+region, keep only label candidates within 85% of that region's own
+largest candidate, scored by `width × segCount` (a short dimension
+string like `16'-0"` scores far below a multi-word room name on both
+axes, even on sheets — this one included — where raw font *height*
+alone doesn't cleanly separate the two populations, which a first,
+global-threshold attempt tried and measured as insufficient). Because
+the filter is relative to each region's own data, it can never drop a
+region's only label the way a global cutoff risked.
+
+Verified end to end with real OCR against the same real sheet:
+**92 → 25 final rooms.** The arithmetic reconciles exactly against the
+27 raw regions: 19 single-label rooms + 3 legitimately-flagged compound
+regions (6 sub-rooms, correctly sent to `unresolved_items` as "possible
+merge, confirm the split") + 5 regions whose label OCR genuinely failed
+(correctly sent to `unresolved_items` as "needs a human name") = 27.
+Some residual noise remains in a handful of names (a stray dimension
+fragment occasionally still outscores a short real name, e.g. a
+stairwell notation) — a real, bounded, honestly-reported limitation,
+not claimed as fully solved.
 
 ## Comparison to `pdfRoomGeometry.ts`'s own prior 17/18 result
 
-The prior claim was for the wall/polygon primitives run standalone. The
-full Stage 1–6 pipeline reproduces that same underlying wall geometry
-faithfully (confirmed via wall-segment counts and the correct
-interior/exterior classification in the synthetic regression suite),
-and — after this fix — now also reads clean, correct names for the
-large majority of real, correctly-sized single-label rooms on this same
-sheet. It does **not** yet match 17/18 at the room-*count* level,
-because of the over-segmentation gap above: the full pipeline reports
-far more discovered regions than real rooms, several of which carry a
-spurious non-room label. Read at the level of "does a correctly
-discovered single-room region get a correct name," the fix closes the
-gap the prior claim was about. Read at "does the pipeline report
-exactly the right number of rooms with exactly the right names and
-nothing else," it does not yet, and that is accurately reflected in
-`unresolved_items` rather than hidden.
+The prior claim was for the wall/polygon primitives run standalone.
+After both fixes above (crop padding, then the label-count filter), the
+full Stage 1–6 pipeline now reads 25 named rooms on this sheet against
+a real count of roughly 18 — close, with the gap explained rather than
+hidden: several of the 25 are real, distinct enclosed areas (a knee
+space, a utility nook) that the whole-document vision pass's informal
+room list didn't bother naming separately but that genuinely exist as
+their own wall-bounded regions, plus a few residual naming errors on
+compound/low-confidence regions, all surfaced through
+`unresolved_items` rather than silently accepted.
 
 ## Vector vs. raster
 

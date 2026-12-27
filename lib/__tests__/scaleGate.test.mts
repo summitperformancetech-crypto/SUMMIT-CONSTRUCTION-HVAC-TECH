@@ -17,6 +17,8 @@ import {
   MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
   SCALE_AGREEMENT_TOLERANCE_PCT,
+  summarizeSheetScales,
+  mixedScaleBlockers,
 } from "../scaleGate";
 import type { NormSegment, TextRun } from "../pdfRoomGeometry";
 
@@ -337,5 +339,88 @@ describe("computeScaleGate", () => {
   it("unresolved: three methods present but the worst pair disagrees beyond tolerance", () => {
     const result = computeScaleGate({ stated: 0.01, scaleBar: 0.01001, dimensionCheck: 0.02 });
     expect(result.status).toBe("unresolved");
+  });
+});
+
+describe("computeMultiDimensionRatio: second scale on the same sheet (takeoff standard v4, per viewport)", () => {
+  const c = (axis: "h" | "v", n: number) => ({ axis, drawnLengthNorm: n, labelCropNorm: { x0: 0, y0: 0, x1: 1, y1: 1 } });
+  it("reports a second agreeing cluster instead of dropping it as outliers", () => {
+    // main plan: 0.1 ft/pt (5 reads, both axes). Enlarged detail: 0.05 ft/pt (3 reads).
+    const reads = [
+      { candidate: c("h", 0.1), ocrText: "10'" },
+      { candidate: c("h", 0.2), ocrText: "20'" },
+      { candidate: c("v", 0.3), ocrText: "30'" },
+      { candidate: c("v", 0.15), ocrText: "15'" },
+      { candidate: c("h", 0.4), ocrText: "40'" },
+      { candidate: c("h", 0.1), ocrText: "5'" },
+      { candidate: c("v", 0.2), ocrText: "10'" },
+      { candidate: c("h", 0.3), ocrText: "15'" },
+    ];
+    const result = computeMultiDimensionRatio(reads, 1000, 1000);
+    expect(result.ratio).toBeCloseTo(0.1, 6);
+    expect(result.agreeingCount).toBe(5);
+    expect(result.secondaryRatios).toHaveLength(1);
+    expect(result.secondaryRatios[0]).toBeCloseTo(0.05, 6);
+  });
+  it("two stray disagreeing reads are not a second scale", () => {
+    const reads = [
+      { candidate: c("h", 0.1), ocrText: "10'" },
+      { candidate: c("h", 0.2), ocrText: "20'" },
+      { candidate: c("v", 0.3), ocrText: "30'" },
+      { candidate: c("v", 0.15), ocrText: "15'" },
+      { candidate: c("h", 0.1), ocrText: "5'" },
+      { candidate: c("v", 0.2), ocrText: "10'" },
+      ...Array.from({ length: 2 }, () => ({ candidate: c("h", 0.07), ocrText: "???" })),
+    ];
+    expect(computeMultiDimensionRatio(reads, 1000, 1000).secondaryRatios).toEqual([]);
+  });
+});
+
+describe("summarizeSheetScales", () => {
+  it("groups the same scale written two ways and keeps different scales apart", () => {
+    const s = summarizeSheetScales(['1/4" = 1\'-0"', '1/4"=1\'-0"', '1/2" = 1\'-0"']);
+    expect(s.scales).toHaveLength(2);
+    expect(s.scales[0].texts).toHaveLength(2);
+  });
+  it("separates NTS, ignores AS NOTED, and flags unreadable notations", () => {
+    const s = summarizeSheetScales(["SCALE: AS NOTED", "N.T.S.", "1:50", '1/4" = 1\'-0"']);
+    expect(s.scales).toHaveLength(1);
+    expect(s.ntsTexts).toEqual(["N.T.S."]);
+    expect(s.unreadable).toEqual(["1:50"]);
+  });
+});
+
+describe("mixedScaleBlockers", () => {
+  const main = '1/4" = 1\'-0"';
+  it("no blocker for a single-scale sheet (main scale repeated in the list)", () => {
+    expect(mixedScaleBlockers({ statedScaleText: main, notations: [main], secondaryDimensionRatios: [] })).toEqual([]);
+  });
+  it("no blocker when the title block says AS NOTED and one drawing scale is printed", () => {
+    expect(mixedScaleBlockers({ statedScaleText: main, notations: ["AS NOTED", main], secondaryDimensionRatios: [] })).toEqual([]);
+  });
+  it("blocks a plan with an enlarged detail at another scale, naming both", () => {
+    const b = mixedScaleBlockers({ statedScaleText: main, notations: [main, '1-1/2" = 1\'-0"'], secondaryDimensionRatios: [] });
+    expect(b).toHaveLength(1);
+    expect(b[0]).toMatch(/2 drawings at different scales/);
+    expect(b[0]).toContain('1-1/2"');
+  });
+  it("blocks when any drawing on the sheet is NTS", () => {
+    expect(mixedScaleBlockers({ statedScaleText: main, notations: [main, "NTS"], secondaryDimensionRatios: [] })[0]).toMatch(/NTS/);
+  });
+  it("blocks on the geometric signal alone when notations were not read", () => {
+    const b = mixedScaleBlockers({ statedScaleText: main, notations: null, secondaryDimensionRatios: [0.05] });
+    expect(b[0]).toMatch(/second scale/);
+  });
+});
+
+describe("computeScaleGate: mixed scales", () => {
+  it("unresolved even when the main scale's methods agree", () => {
+    const result = computeScaleGate({ stated: 0.01, scaleBar: null, dimensionCheck: 0.01, mixedScaleBlockers: ["two scales"] });
+    expect(result.status).toBe("unresolved");
+    expect(result.agreedRatio).toBeNull();
+    expect(result.blockers).toEqual(["two scales"]);
+  });
+  it("an empty blocker list leaves the ordinary decision unchanged", () => {
+    expect(computeScaleGate({ stated: 0.01, scaleBar: null, dimensionCheck: 0.0101, mixedScaleBlockers: [] }).status).toBe("confirmed");
   });
 });

@@ -90,6 +90,12 @@ describe("parseArchitecturalScaleText", () => {
     expect(parseArchitecturalScaleText("1/4″ = 1′-0″")).toEqual({ numeratorInches: 0.25, denominatorFeet: 1 });
   });
 
+  it("parses a whole-plus-fraction numerator (1-1/2\" detail scale), not just the fraction", () => {
+    expect(parseArchitecturalScaleText('1-1/2" = 1\'-0"')).toEqual({ numeratorInches: 1.5, denominatorFeet: 1 });
+    expect(parseArchitecturalScaleText('1 1/2" = 1\'-0"')).toEqual({ numeratorInches: 1.5, denominatorFeet: 1 });
+    expect(parseArchitecturalScaleText('SCALE: 1/4" = 1\'-0"')).toEqual({ numeratorInches: 0.25, denominatorFeet: 1 });
+  });
+
   it("returns null for text with no real scale pattern", () => {
     expect(parseArchitecturalScaleText("NOT TO SCALE")).toBeNull();
     expect(parseArchitecturalScaleText("")).toBeNull();

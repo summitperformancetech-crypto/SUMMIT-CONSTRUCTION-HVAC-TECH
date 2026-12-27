@@ -334,6 +334,13 @@ export type MultiDimensionResult = {
   /** how many of the readable candidates ended up in the winning
    *  agreement cluster (0 if no cluster reached the required size). */
   agreeingCount: number;
+  /** ratios of every OTHER cluster of >= MIN_AGREEING_DIMENSION_CANDIDATES
+   *  mutually-agreeing reads, disjoint from the winning one and outside
+   *  tolerance of it. Non-empty means the sheet's dimension strings
+   *  themselves show a second drawing scale (an enlarged plan or detail
+   *  beside the main plan) - computeScaleGate blocks on it. Before
+   *  2026-12-27 these reads were silently dropped as outliers. */
+  secondaryRatios: number[];
   blockers: string[];
 };
 
@@ -356,6 +363,7 @@ export function computeMultiDimensionRatio(
     return {
       ratio: null,
       agreeingCount: 0,
+      secondaryRatios: [],
       blockers: [`Only ${reads.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES} before this method can be trusted.`],
     };
   }
@@ -371,19 +379,40 @@ export function computeMultiDimensionRatio(
   }
 
   if (parsed.length === 0) {
-    return { ratio: null, agreeingCount: 0, blockers: ["No candidate's OCR text parsed as a usable dimension."] };
+    return { ratio: null, agreeingCount: 0, secondaryRatios: [], blockers: ["No candidate's OCR text parsed as a usable dimension."] };
   }
 
-  let best: { members: typeof parsed } | null = null;
-  for (const seed of parsed) {
-    const members = parsed.filter((p) => (Math.abs(p.ratio - seed.ratio) / Math.max(p.ratio, seed.ratio)) * 100 <= SCALE_AGREEMENT_TOLERANCE_PCT);
-    if (!best || members.length > best.members.length) best = { members };
+  const agrees = (a: number, b: number) => (Math.abs(a - b) / Math.max(a, b)) * 100 <= SCALE_AGREEMENT_TOLERANCE_PCT;
+  const largestCluster = (pool: typeof parsed) => {
+    let found: { members: typeof parsed } | null = null;
+    for (const seed of pool) {
+      const members = pool.filter((p) => agrees(p.ratio, seed.ratio));
+      if (!found || members.length > found.members.length) found = { members };
+    }
+    return found;
+  };
+  const best = largestCluster(parsed);
+
+  // Keep looking after the winner: every further disjoint cluster big
+  // enough to count is a second scale on the sheet, not noise.
+  const secondaryRatios: number[] = [];
+  if (best && best.members.length >= MIN_AGREEING_DIMENSION_CANDIDATES) {
+    const mainRatio = best.members.reduce((sum, m) => sum + m.ratio, 0) / best.members.length;
+    let rest = parsed.filter((p) => !best.members.includes(p));
+    for (;;) {
+      const next = largestCluster(rest);
+      if (!next || next.members.length < MIN_AGREEING_DIMENSION_CANDIDATES) break;
+      const r = next.members.reduce((sum, m) => sum + m.ratio, 0) / next.members.length;
+      if (!agrees(r, mainRatio)) secondaryRatios.push(r);
+      rest = rest.filter((p) => !next.members.includes(p));
+    }
   }
 
   if (!best || best.members.length < MIN_AGREEING_DIMENSION_CANDIDATES) {
     return {
       ratio: null,
       agreeingCount: best?.members.length ?? 0,
+      secondaryRatios,
       blockers: [`Only ${best?.members.length ?? 0} of ${parsed.length} readable candidates agree within ${SCALE_AGREEMENT_TOLERANCE_PCT}% - need at least ${MIN_AGREEING_DIMENSION_CANDIDATES}.`],
     };
   }
@@ -393,17 +422,98 @@ export function computeMultiDimensionRatio(
     return {
       ratio: null,
       agreeingCount: best.members.length,
+      secondaryRatios,
       blockers: [`Agreeing candidates are all ${hasH ? "horizontal" : "vertical"} - need at least one from each direction to rule out a non-uniform scale.`],
     };
   }
 
   const ratio = best.members.reduce((s, m) => s + m.ratio, 0) / best.members.length;
-  return { ratio, agreeingCount: best.members.length, blockers: [] };
+  return { ratio, agreeingCount: best.members.length, secondaryRatios, blockers: [] };
 }
 
 // -----------------------------------------------------------------------
 // The gate itself - combine whichever methods produced a ratio.
 // -----------------------------------------------------------------------
+
+// -----------------------------------------------------------------------
+// One sheet, more than one drawing scale (takeoff standard v4, 2B: the
+// scale gate runs per sheet AND viewport). The room stages apply ONE
+// ratio to the whole page, so a sheet that also carries an enlarged plan
+// or detail at another scale would have that drawing's rooms measured
+// at the wrong size. Until drawings on a sheet can be bounded and
+// calibrated one by one, a sheet with more than one distinct scale is
+// blocked - never measured at its main scale.
+// -----------------------------------------------------------------------
+
+const NTS_PATTERN = /\bN\.?T\.?S\.?\b|not\s+to\s+scale/i;
+// "SCALE: AS NOTED" points at the scales printed under each drawing; it
+// is not a scale itself and is not evidence of a second one.
+const AS_NOTED_PATTERN = /\bAS\s+(NOTED|SHOWN|INDICATED)\b|\bVARIES\b/i;
+
+export function isNtsScaleText(text: string | null | undefined): boolean {
+  return text != null && NTS_PATTERN.test(text);
+}
+
+export type SheetScaleSummary = {
+  /** distinct readable scales, grouped within SCALE_AGREEMENT_TOLERANCE_PCT. */
+  scales: { ratio: number; texts: string[] }[];
+  ntsTexts: string[];
+  /** printed scale notations that are neither a readable scale, NTS, nor
+   *  "as noted" - a drawing whose scale cannot be read. */
+  unreadable: string[];
+};
+
+export function summarizeSheetScales(notations: string[]): SheetScaleSummary {
+  const summary: SheetScaleSummary = { scales: [], ntsTexts: [], unreadable: [] };
+  for (const raw of notations) {
+    const text = raw.trim();
+    if (!text) continue;
+    if (isNtsScaleText(text)) {
+      summary.ntsTexts.push(text);
+      continue;
+    }
+    const ratio = ratioFromStatedScaleText(text);
+    if (ratio == null) {
+      if (!AS_NOTED_PATTERN.test(text)) summary.unreadable.push(text);
+      continue;
+    }
+    const group = summary.scales.find((g) => (Math.abs(g.ratio - ratio) / Math.max(g.ratio, ratio)) * 100 <= SCALE_AGREEMENT_TOLERANCE_PCT);
+    if (group) group.texts.push(text);
+    else summary.scales.push({ ratio, texts: [text] });
+  }
+  return summary;
+}
+
+// Returns the blockers for a sheet that mixes scales, or [] when nothing
+// on the sheet shows a second scale. `notations` undefined/null means the
+// extraction predates the field (not read) - only the geometric signal
+// is checked then, and that is a known gap, not a pass.
+export function mixedScaleBlockers(input: {
+  statedScaleText: string | null;
+  notations: string[] | null | undefined;
+  secondaryDimensionRatios: number[];
+}): string[] {
+  const all = [...(input.statedScaleText ? [input.statedScaleText] : []), ...(input.notations ?? [])];
+  const summary = summarizeSheetScales(all);
+  const blockers: string[] = [];
+  if (summary.scales.length > 1) {
+    blockers.push(
+      `Sheet carries ${summary.scales.length} drawings at different scales (${summary.scales.map((g) => g.texts[0]).join(", ")}). Each drawing needs its own confirmed scale and boundary before anything on this sheet is measured.`,
+    );
+  }
+  if (summary.ntsTexts.length > 0) {
+    blockers.push(`A drawing on this sheet is marked "${summary.ntsTexts[0]}" - it cannot be measured, and the room stages cannot yet keep it apart from the rest of the sheet.`);
+  }
+  if (summary.unreadable.length > 0) {
+    blockers.push(`Scale notation(s) on this sheet could not be read: ${summary.unreadable.map((t) => `"${t}"`).join(", ")}.`);
+  }
+  for (const r of input.secondaryDimensionRatios) {
+    blockers.push(
+      `Dimension strings on this sheet agree on a second scale (${r.toPrecision(4)} ft/pt) beside the main one - likely an enlarged plan or detail drawn at another scale.`,
+    );
+  }
+  return blockers;
+}
 
 export type ScaleGateResult = {
   status: "confirmed" | "unresolved";
@@ -431,6 +541,9 @@ export function computeScaleGate(ratios: {
    *  "not to scale" - always unresolved regardless of any other method,
    *  per the task's explicit instruction. */
   statedTextIsNts?: boolean;
+  /** blockers from mixedScaleBlockers - any one blocks the sheet even
+   *  when the main scale's methods agree. */
+  mixedScaleBlockers?: string[];
 }): ScaleGateResult {
   if (ratios.statedTextIsNts) {
     return {
@@ -439,6 +552,10 @@ export function computeScaleGate(ratios: {
       maxDisagreementPct: null,
       blockers: ['Sheet is marked "NTS" (not to scale) - a real scale can never be assumed.'],
     };
+  }
+
+  if (ratios.mixedScaleBlockers && ratios.mixedScaleBlockers.length > 0) {
+    return { status: "unresolved", agreedRatio: null, maxDisagreementPct: null, blockers: ratios.mixedScaleBlockers };
   }
 
   const sources: { name: string; ratio: number }[] = [];

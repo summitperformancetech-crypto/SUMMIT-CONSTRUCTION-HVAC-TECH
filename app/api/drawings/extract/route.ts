@@ -38,6 +38,8 @@ import {
   computeMultiDimensionRatio,
   MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
+  isNtsScaleText,
+  mixedScaleBlockers,
 } from "@/lib/scaleGate";
 import { runRoomGeometryStage, type GeometryRoomResult, type WallSegmentResult } from "@/lib/roomGeometryPipeline";
 import { tryRasterRoomGeometry } from "@/lib/rasterRoomGeometryStage";
@@ -235,11 +237,12 @@ async function runSheetIndexAndScaleGate(params: {
     floorPlanCount += 1;
 
     const statedScaleText = sheet.printed_scale_text ?? null;
-    const statedTextIsNts = statedScaleText != null && /\bN\.?T\.?S\.?\b|not to scale/i.test(statedScaleText);
+    const statedTextIsNts = isNtsScaleText(statedScaleText);
     const statedRatio = ratioFromStatedScaleText(statedScaleText);
 
     let scaleBarRatio: number | null = null;
     let dimensionCheckRatio: number | null = null;
+    let secondaryDimensionRatios: number[] = [];
     let dimensionCheckDetail: { totalCandidates: number; readCandidates: number; agreeingCandidates: number; blockers: string[] } | null = null;
 
     // Methods 2/3 both need real vector line geometry to locate a
@@ -290,6 +293,7 @@ async function runSheetIndexAndScaleGate(params: {
         }
         const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
         dimensionCheckRatio = multi.ratio;
+        secondaryDimensionRatios = multi.secondaryRatios;
         dimensionCheckDetail = {
           totalCandidates: dimensionCandidates.length,
           readCandidates: reads.length,
@@ -306,7 +310,19 @@ async function runSheetIndexAndScaleGate(params: {
       }
     }
 
-    const gate = computeScaleGate({ stated: statedRatio, scaleBar: scaleBarRatio, dimensionCheck: dimensionCheckRatio, statedTextIsNts });
+    // Takeoff standard v4 (2B): the gate runs per viewport, not only per
+    // sheet. A sheet showing a second scale - in its printed notations or
+    // in its own dimension strings - is blocked rather than measured at
+    // its main scale (lib/scaleGate.ts's mixedScaleBlockers).
+    const allScaleNotations = sheet.all_printed_scale_texts ?? null;
+    const viewportBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios });
+    const gate = computeScaleGate({
+      stated: statedRatio,
+      scaleBar: scaleBarRatio,
+      dimensionCheck: dimensionCheckRatio,
+      statedTextIsNts,
+      mixedScaleBlockers: viewportBlockers,
+    });
     if (gate.status === "confirmed") confirmedScaleCount += 1;
     else unresolvedScaleCount += 1;
 
@@ -317,7 +333,19 @@ async function runSheetIndexAndScaleGate(params: {
       stated_ratio: statedRatio,
       scale_bar_ratio: scaleBarRatio,
       dimension_check_ratio: dimensionCheckRatio,
-      dimension_check_source_bbox: dimensionCheckDetail,
+      // jsonb detail blob (column name predates its use): the dimension
+      // check's counts plus the per-viewport check and the gate's own
+      // blockers, so a blocked sheet records why.
+      dimension_check_source_bbox: {
+        ...(dimensionCheckDetail ?? {}),
+        viewportCheck: {
+          scaleNotations: allScaleNotations,
+          notationsRead: allScaleNotations != null,
+          secondaryDimensionRatios,
+          blockers: viewportBlockers,
+        },
+        gateBlockers: gate.blockers,
+      },
       agreed_ratio: gate.agreedRatio,
       max_disagreement_pct: gate.maxDisagreementPct,
       status: gate.status,

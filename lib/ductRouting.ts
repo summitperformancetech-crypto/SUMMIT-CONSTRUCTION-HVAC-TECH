@@ -146,15 +146,19 @@ export function parseArchitecturalScaleText(
 ): { numeratorInches: number; denominatorFeet: number } | null {
   const normalized = text.replace(/[′’']/g, "'").replace(/[″”]/g, '"');
   const match = normalized.match(
-    /(\d+)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+)\s*'-?\s*(\d+)?\s*"?/,
+    // optional whole inches before a fraction: "1-1/2" = 1'-0"" or
+    // "1 1/2" = 1'-0"" is 1.5 in, not 1/2 in (the unanchored match used
+    // to skip the leading "1-" and read a common detail scale 3x too small).
+    /(?:(\d+)[\s-]+(?=\d+\s*\/))?(\d+)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+)\s*'-?\s*(\d+)?\s*"?/,
   );
   if (!match) return null;
-  const numeratorWhole = Number(match[1]);
-  const numeratorDenominator = match[2] ? Number(match[2]) : 1;
+  const leadingWhole = match[1] ? Number(match[1]) : 0;
+  const numeratorWhole = Number(match[2]);
+  const numeratorDenominator = match[3] ? Number(match[3]) : 1;
   if (numeratorDenominator === 0) return null;
-  const numeratorInches = numeratorWhole / numeratorDenominator;
-  const feet = Number(match[3]);
-  const extraInches = match[4] ? Number(match[4]) : 0;
+  const numeratorInches = leadingWhole + numeratorWhole / numeratorDenominator;
+  const feet = Number(match[4]);
+  const extraInches = match[5] ? Number(match[5]) : 0;
   const denominatorFeet = feet + extraInches / 12;
   if (numeratorInches <= 0 || denominatorFeet <= 0) return null;
   return { numeratorInches, denominatorFeet };

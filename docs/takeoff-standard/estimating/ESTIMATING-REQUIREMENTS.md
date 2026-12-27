@@ -118,3 +118,5 @@ v4 regroups the work and pulls in the takeoff standard. Most of it is already co
 ## Open item found while applying v4 (2026-12-27)
 
 The scale gate built on `fix-room-takeoff` stores one calibration per sheet (`sheet_scale_calibrations`, one row per `sheet_id`). v4 asks for a check per viewport. Until that is added, a sheet that mixes scales must be blocked as Open rather than measured at the sheet's main scale. Decide whether this is fixed on `fix-room-takeoff` before merging, or as the first step of prompt 2.
+
+**Update, same day:** fixed on `fix-room-takeoff` by blocking. A sheet showing more than one scale, in its printed notations or its own dimension strings, is now Open and is not measured. Measuring each viewport separately, and a screen for a person to confirm a blocked scale, are still to build. See `PHASE.md`, FIX-ROOM-TAKEOFF follow-up.

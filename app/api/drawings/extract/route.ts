@@ -29,7 +29,7 @@ import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
 import { PDFDocument } from "pdf-lib";
 import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
-import { renderPdfPageCropToPngDataUri } from "@/lib/floorPlanRender";
+import { renderPdfPageCropToPngDataUri, openPdfPageCropRenderer } from "@/lib/floorPlanRender";
 import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
@@ -764,16 +764,27 @@ export async function POST(request: Request) {
     if (!fp.parsed || fp.agreedRatio == null) continue;
     try {
       const textRuns = findTextRuns(fp.parsed.segments);
-      const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
-        const dataUri = await renderPdfPageCropToPngDataUri(fileBuffer, fp.pageIndex, crop);
-        return ocrCropText(anthropic, dataUri);
-      };
-      const geometry = await runRoomGeometryStage({
-        parsed: fp.parsed,
-        textRuns,
-        agreedRatioFeetPerPoint: fp.agreedRatio,
-        ocr,
-      });
+      // One browser + one already-rendered page per sheet, reused for
+      // every label candidate's crop - see openPdfPageCropRenderer's own
+      // comment (lib/floorPlanRender.ts) for why a fresh browser launch
+      // per crop is a real infrastructure ceiling at this call volume,
+      // not just slower.
+      const cropRenderer = await openPdfPageCropRenderer(fileBuffer, fp.pageIndex);
+      let geometry;
+      try {
+        const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+          const dataUri = await cropRenderer.renderCrop(crop);
+          return ocrCropText(anthropic, dataUri);
+        };
+        geometry = await runRoomGeometryStage({
+          parsed: fp.parsed,
+          textRuns,
+          agreedRatioFeetPerPoint: fp.agreedRatio,
+          ocr,
+        });
+      } finally {
+        await cropRenderer.close();
+      }
 
       for (const geomRoom of geometry.rooms) {
         const key = normalizeRoomNameForMatch(geomRoom.name);

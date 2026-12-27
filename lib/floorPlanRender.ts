@@ -76,13 +76,38 @@ export type NormBoxSimple = { x0: number; y0: number; x1: number; y1: number };
 // pixel space as renderPdfPageToPngDataUri's viewport - the standard
 // Puppeteer way to get a sharp crop without touching the PDF viewer's
 // own layout.
-export async function renderPdfPageCropToPngDataUri(
+export type PdfPageCropRenderer = {
+  /** Screenshots one more crop from the SAME already-loaded page - no
+   *  new browser, no re-navigating the PDF, no re-waiting for the
+   *  viewer to render. */
+  renderCrop(bboxNorm: NormBoxSimple, opts?: { padNorm?: number }): Promise<string>;
+  /** Always call this when done - closes the one browser and removes
+   *  the one temp dir this renderer opened. */
+  close(): Promise<void>;
+};
+
+// Diagnosed 2026-12-27 against a real dense sheet (Schneider): Stage 3-6
+// calls renderPdfPageCropToPngDataUri once per label candidate - up to
+// ~20 on this sheet's biggest open-plan region alone, 60-130+ across a
+// whole sheet - and the original implementation launched a brand new
+// Chromium instance, wrote a fresh temp copy of the PDF, and re-
+// navigated + re-waited 1200ms EVERY single call. At that volume this
+// reliably crashed Puppeteer's CDP connection or timed out a 10-minute
+// test run - a real infrastructure ceiling, not a logic bug in whatever
+// was calling it. The PDF and its rendered viewport are identical for
+// every crop from the same page; only the clip region changes. Open
+// one browser + one already-rendered page per (pdfBytes, pageNumber)
+// via this function, then call renderCrop(...) as many times as
+// needed - each call is just a screenshot with a different clip, no
+// relaunch, no re-navigation, no re-wait. renderPdfPageCropToPngDataUri
+// below is kept as a convenience wrapper for genuine one-off crops
+// (Stage 2's scale-bar/dimension-check reads, one or two per sheet) -
+// it is NOT what Stage 3-6's per-label OCR loop should call directly.
+export async function openPdfPageCropRenderer(
   pdfBytes: Buffer,
   pageNumber: number,
-  bboxNorm: NormBoxSimple,
-  opts: { padNorm?: number; zoom?: number } = {},
-): Promise<string> {
-  const pad = opts.padNorm ?? 0.02;
+  opts: { zoom?: number } = {},
+): Promise<PdfPageCropRenderer> {
   const zoom = opts.zoom ?? 3;
 
   const pdfDoc = await PDFDocument.load(pdfBytes);
@@ -94,35 +119,56 @@ export async function renderPdfPageCropToPngDataUri(
   const viewportWidth = Math.min(Math.round((width / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
   const viewportHeight = Math.min(Math.round((height / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
 
-  const clipX0 = Math.max(0, (bboxNorm.x0 - pad) * viewportWidth);
-  const clipY0 = Math.max(0, (bboxNorm.y0 - pad) * viewportHeight);
-  const clipX1 = Math.min(viewportWidth, (bboxNorm.x1 + pad) * viewportWidth);
-  const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
-  const clipWidth = Math.max(1, clipX1 - clipX0);
-  const clipHeight = Math.max(1, clipY1 - clipY0);
-
   const tmpDir = await mkdtemp(join(tmpdir(), "summit-floorplan-crop-"));
   const tmpPdfPath = join(tmpDir, "drawing.pdf");
   await writeFile(tmpPdfPath, pdfBytes);
 
-  let browser;
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  await page.setViewport({ width: viewportWidth, height: viewportHeight, deviceScaleFactor: zoom });
+  await page.goto(`file://${tmpPdfPath}#toolbar=0&navpanes=0&page=${pageNumber}`, {
+    waitUntil: "networkidle0",
+    timeout: 30000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+
+  let closed = false;
+  return {
+    async renderCrop(bboxNorm, cropOpts = {}) {
+      if (closed) throw new Error("renderCrop called after close() on this PdfPageCropRenderer");
+      const pad = cropOpts.padNorm ?? 0.02;
+      const clipX0 = Math.max(0, (bboxNorm.x0 - pad) * viewportWidth);
+      const clipY0 = Math.max(0, (bboxNorm.y0 - pad) * viewportHeight);
+      const clipX1 = Math.min(viewportWidth, (bboxNorm.x1 + pad) * viewportWidth);
+      const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
+      const clipWidth = Math.max(1, clipX1 - clipX0);
+      const clipHeight = Math.max(1, clipY1 - clipY0);
+      const screenshotBase64 = await page.screenshot({
+        encoding: "base64",
+        clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+      });
+      return `data:image/png;base64,${screenshotBase64}`;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      await browser.close().catch(() => {});
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
+
+export async function renderPdfPageCropToPngDataUri(
+  pdfBytes: Buffer,
+  pageNumber: number,
+  bboxNorm: NormBoxSimple,
+  opts: { padNorm?: number; zoom?: number } = {},
+): Promise<string> {
+  const renderer = await openPdfPageCropRenderer(pdfBytes, pageNumber, { zoom: opts.zoom });
   try {
-    browser = await launchBrowser();
-    const page = await browser.newPage();
-    await page.setViewport({ width: viewportWidth, height: viewportHeight, deviceScaleFactor: zoom });
-    await page.goto(`file://${tmpPdfPath}#toolbar=0&navpanes=0&page=${pageNumber}`, {
-      waitUntil: "networkidle0",
-      timeout: 30000,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    const screenshotBase64 = await page.screenshot({
-      encoding: "base64",
-      clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
-    });
-    return `data:image/png;base64,${screenshotBase64}`;
+    return await renderer.renderCrop(bboxNorm, { padNorm: opts.padNorm });
   } finally {
-    await browser?.close();
-    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    await renderer.close();
   }
 }
 

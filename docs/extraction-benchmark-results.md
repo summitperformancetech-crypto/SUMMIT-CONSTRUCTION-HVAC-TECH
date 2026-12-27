@@ -32,8 +32,32 @@ OCR; the label pictures were checked by eye, not with the live model.
   bath to its entry (5 of 38 on Set B). Any room that opens into an unnamed
   space is held at 0.6 confidence with a note, even when the sheet total passes.
 - Porches are not measured. Detached wall groups are reported, not traced.
-- Wall lengths and window sizes in the load calculation still come from the AI
-  reading. Only floor areas are measured.
+- Window and door HEIGHTS come from the AI's copy of the schedule. The width is
+  checked against the plan, the height is not.
+- Not measured: gable and vault height, attic knee walls, upper walls hidden by
+  a lower roof, windows marked ABOVE or shown only on elevations. The review
+  screen lists vaulted rooms and ABOVE windows.
+- Which rooms sit under another floor. Lining the plans up by wall position
+  matched only 32-40%, so a person marks them once per drawing.
+
+**Outside walls, windows and doors** (`lib/exteriorWalls.ts`, `lib/roomWalls.ts`),
+against a separate hand takeoff of the same two CAD sets:
+
+| | Set A floor 1 | Set A floor 2 | Set B floor 1 | Set B floor 2 |
+|---|---|---|---|---|
+| Glass, app (sf) | 479 | 114 | 654 | 72 |
+| Glass, by hand (sf) | 479 | 90 | 679 | 78 |
+
+The differences: Set A floor 2 repeats a 24 sf stair window drawn on both plans
+(flagged for review); Set B leaves out windows marked ABOVE (listed in the
+notes). Where the hand takeoff lists an outside wall for a room, the app's length
+is within 0.8 ft, with three exceptions: two neighbors on Set A that divide the
+same wall differently, a bath on Set B whose label sits outside its outline, and
+the Set B bonus room. Upstairs walls that back onto an attic with no label on the
+plan are counted as outdoor walls, which overstates their load: the bonus room
+gets 31 ft on its right side where 15 ft faces outdoors. Set A's tags are drawn as strokes:
+all 50 were found and checked by eye, and typed in for this test, not read live.
+The same five rules below apply to walls.
 
 **Which floor area the load calculation uses** (`lib/roomArea.ts`)
 1. Measured and every check passes: the measured size, automatically.

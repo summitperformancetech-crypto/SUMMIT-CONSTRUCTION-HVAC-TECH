@@ -297,6 +297,20 @@ describe("stage exit predicates", () => {
       (r) => r.field_name !== `proposal:${PROPOSAL_NAMES.rooms}`,
     );
     expect(roomsEnvelopeExitGate(proposalPending, keySet(proposalPending)).met).toBe(false);
+
+    // measured drawings: no room may count its walls or ceilings as zero
+    const measured = clone(fullInput());
+    measured.drawings[0].extracted_data = {
+      building_envelope: {},
+      floors_check: { status: "one_floor" },
+      rooms: [{ name: "Somewhere else", wall_check: { status: "review", measured: null, ai: null, reason: "x" } }],
+    } as unknown as PipelineInput["drawings"][number]["extracted_data"];
+    for (const r of measured.rooms) Object.assign(r, { ceiling_exposed: true, ceiling_height_ft: 9 });
+    expect(roomsEnvelopeExitGate(measured, keySet(measured)).blockers).toEqual([]);
+    for (const r of measured.rooms) Object.assign(r, { ceiling_exposed: false, ceiling_height_ft: null });
+    const { blockers } = roomsEnvelopeExitGate(measured, keySet(measured));
+    expect(blockers.some((b) => /no ceiling height/.test(b))).toBe(true);
+    expect(blockers.some((b) => /No room is marked as having an attic/.test(b))).toBe(true);
   });
 
   it("zones: every conditioned room zoned, and the accepted proposal", () => {

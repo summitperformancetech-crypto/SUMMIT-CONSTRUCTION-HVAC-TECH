@@ -15,6 +15,7 @@
 
 import { isCardinalCompass, type Compass8 } from "./constants/compass";
 import { unappliedFloorAreas } from "./roomArea";
+import { floorsCheckFor, unappliedWalls, type WallColumns } from "./roomWalls";
 import { countUnresolvedFields, latestResolutions, resolutionKey, type FieldResolution } from "./fieldResolutions";
 import { checkDataCompleteness } from "./dataCompleteness";
 import {
@@ -121,7 +122,9 @@ export type PipelineRoomInput = {
   window_south_area_sqft: number | null;
   window_east_area_sqft: number | null;
   window_west_area_sqft: number | null;
-};
+  ceiling_exposed?: boolean;
+  ceiling_height_ft?: number | null;
+} & Partial<WallColumns>;
 
 export type PipelineZoneInput = {
   id: string;
@@ -284,6 +287,19 @@ export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>)
     blockers.push(
       `${a.name}: the drawing now gives ${a.to.toFixed(0)} sf but the load still uses ${a.from == null ? "no size" : `${a.from.toFixed(0)} sf`}. Open the drawing under Drawings and click "Re-Apply / Update Form".`,
     );
+  }
+  for (const name of unappliedWalls(i.drawings, i.rooms, i.project.building_front_faces, (t, id, f) => latest.get(resolutionKey(t, id, f)))) {
+    blockers.push(`${name}: the load does not use the latest outside walls and windows yet. Open the drawing under Drawings and click "Re-Apply / Update Form".`);
+  }
+  const wallsMeasured = i.drawings.some((d) => d.extracted_data?.rooms.some((r) => r.wall_check));
+  // Wall area is length times height, so with no height the walls count as zero.
+  for (const r of wallsMeasured ? cond : []) {
+    const ft = (r.wall_north_len_ft ?? 0) + (r.wall_south_len_ft ?? 0) + (r.wall_east_len_ft ?? 0) + (r.wall_west_len_ft ?? 0);
+    if (ft > 0 && r.ceiling_height_ft === null) blockers.push(`${r.name}: no ceiling height, so its outside walls count as zero. Edit the room and enter one.`);
+  }
+  // Every house has some ceiling under an attic or roof.
+  if (cond.length > 0 && cond.every((r) => r.ceiling_exposed === false) && i.drawings.some((d) => floorsCheckFor(d.id, i.drawings))) {
+    blockers.push("No room is marked as having an attic or roof above it, so the ceiling load is zero. Edit the rooms on the top floor and turn on the exposed ceiling.");
   }
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.rooms));
   if (proposalPending) blockers.push("The AI-proposed room set has not been Accepted or Overridden.");

@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { createClient } from "@/lib/supabase/client";
-import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
+import { saveDrawingAnswers } from "@/components/save-resolution";
+import type { FieldResolution } from "@/lib/fieldResolutions";
 import type { FloorAreaCheck, FloorAreaDecision } from "@/lib/roomArea";
 
 const sf = (n: number) => `${n.toLocaleString("en-US", { maximumFractionDigits: 1 })} sf`;
@@ -38,31 +38,12 @@ export function FloorAreaReview({
     setError(null);
     setSaving(true);
     try {
-      const supabase = createClient();
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user) throw new Error("You must be signed in.");
-      const { data, error: insertError } = await supabase
-        .from("field_resolutions")
-        .insert({
-          project_id: projectId,
-          table_name: "drawings",
-          record_id: drawingId,
-          field_name: fieldName,
-          ai_extracted_value: check.ai_sqft != null ? String(check.ai_sqft) : null,
-          final_value: String(sqft),
-          // "accepted" in this table means the AI's own value was kept
-          resolution_type: reason == null ? "accepted" : "overridden",
-          override_reason: reason,
-          resolved_by: user.id,
-        })
-        .select(FIELD_RESOLUTION_COLUMNS)
-        .single<FieldResolution>();
-      if (insertError || !data) throw new Error(insertError?.message ?? "Failed to save.");
+      const saved = await saveDrawingAnswers(projectId, drawingId, [
+        { fieldName, aiValue: check.ai_sqft != null ? String(check.ai_sqft) : null, finalValue: String(sqft), reason },
+      ]);
       setChanging(false);
       setTyped("");
-      onResolved(data);
+      saved.forEach(onResolved);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save.");
     } finally {

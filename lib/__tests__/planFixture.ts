@@ -9,8 +9,8 @@ export type Transform = "none" | "rotate" | "mirror";
 
 const WALL = 0.64;
 
-export function housePlan(opts: { transform?: Transform; wallLayer?: string; triangles?: boolean; names?: boolean } = {}): PlanVectors {
-  const { transform = "none", wallLayer = "WALL", triangles = false, names = true } = opts;
+export function housePlan(opts: { transform?: Transform; wallLayer?: string; triangles?: boolean; names?: boolean; windows?: boolean } = {}): PlanVectors {
+  const { transform = "none", wallLayer = "WALL", triangles = false, names = true, windows = false } = opts;
   const [W, H] = [80, 60]; // sheet, feet
   const at = (x: number, y: number): Pt => {
     const [px, py] = [(x + 8) * PT, (y + 8) * PT];
@@ -34,10 +34,27 @@ export function housePlan(opts: { transform?: Transform; wallLayer?: string; tri
   };
 
   // outside walls, with an 18 ft garage door shown only by its header
-  wall(0, 0, 60, 0.5);
+  if (windows) {
+    // 4 ft window set into the outer part of the wall, a thin strip behind it
+    wall(0, 0, 5, 0.5);
+    wall(5, 0.4, 9, 0.5);
+    wall(9, 0, 60, 0.5);
+    for (const y of [0.05, 0.15, 0.3]) line(5, y, 9, y);
+    text("B", 7, -1.5, 8);
+  } else wall(0, 0, 60, 0.5);
   wall(0, 0, 0.5, 40);
   wall(59.5, 0, 60, 40);
-  wall(0, 39.5, 41, 40);
+  if (windows) {
+    // a pair of 3 ft windows, a 3 ft solid door, and a tag with no opening
+    wall(0, 39.5, 10, 40);
+    wall(16.3, 39.5, 25, 40);
+    wall(28, 39.5, 41, 40);
+    line(10, 39.6, 16.3, 39.6);
+    line(10, 39.9, 16.3, 39.9);
+    line(25, 39.5, 27.1, 37.4);
+    text("A", 13, 41.5, 8);
+    text("1", 26.5, 41.5, 8);
+  } else wall(0, 39.5, 41, 40);
   wall(59, 39.5, 60, 40);
   line(41, 39.6, 59, 39.6, 0.6);
   line(41, 39.9, 59, 39.9, 0.6);

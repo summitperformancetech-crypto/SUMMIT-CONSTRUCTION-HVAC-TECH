@@ -9,6 +9,7 @@
 // building_front_faces, per-zone equipment_selection_source, drawing
 // extraction_status, exhaust_sources review_status) are fetched alongside.
 
+import { WALL_COLUMN_NAMES, type WallColumns } from "./roomWalls";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getReportData } from "./reportData";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "./fieldResolutions";
@@ -113,14 +114,10 @@ export async function buildPipelineInput(
       zone_id: r.zone_id,
       position_x_norm: r.position_x_norm,
       position_y_norm: r.position_y_norm,
-      wall_north_len_ft: r.wall_north_len_ft,
-      wall_south_len_ft: r.wall_south_len_ft,
-      wall_east_len_ft: r.wall_east_len_ft,
-      wall_west_len_ft: r.wall_west_len_ft,
-      window_north_area_sqft: r.window_north_area_sqft,
-      window_south_area_sqft: r.window_south_area_sqft,
-      window_east_area_sqft: r.window_east_area_sqft,
-      window_west_area_sqft: r.window_west_area_sqft,
+      ceiling_exposed: r.ceiling_exposed,
+      ceiling_height_ft: r.ceiling_height_ft,
+      // outside walls, windows and doors
+      ...(Object.fromEntries(WALL_COLUMN_NAMES.map((k) => [k, r[k]])) as WallColumns),
     })),
     zones: (res?.zones ?? []).map((z) => ({
       id: z.id,

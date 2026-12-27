@@ -1,4 +1,5 @@
 import type { FloorAreaCheck } from "./roomArea";
+import type { FloorsCheck, WallCheck } from "./roomWalls";
 import { DUCT_LOCATION_VALUES, normalizeDuctLocation } from "./constants/ductLocations";
 import { buildAecKnowledgeBaseBlock } from "./aecDrawingConventions";
 
@@ -289,6 +290,9 @@ export type ExtractedRoom = {
   // How floor_area_sqft was settled - see lib/roomArea.ts. Missing on
   // drawings extracted before it existed; those behave as they always did.
   floor_area_check?: FloorAreaCheck | null;
+  // Outside walls, windows and doors measured from the plan, and who has to
+  // confirm them - see lib/roomWalls.ts. Missing on older drawings.
+  wall_check?: WallCheck | null;
   net_area_sqft?: number | null;
   gross_area_sqft?: number | null;
   perimeter_ft?: number | null;
@@ -613,6 +617,8 @@ export type DrawingExtraction = {
   // DrawingExtraction that might be old (i.e. anything other than a
   // freshly-parsed API response) must default with `?? []`.
   sheets?: ExtractedSheet[];
+  // Whether the app knows what is above each room (lib/roomWalls.ts).
+  floors_check?: FloorsCheck | null;
   window_schedule?: ExtractedWindowScheduleEntry[];
   door_schedule?: ExtractedDoorScheduleEntry[];
   hvac_equipment?: ExtractedHvacEquipmentEntry[];
@@ -1062,6 +1068,9 @@ export function collectUnresolvedItems(
     // logic at all. Mirrors lib/dataCompleteness.ts's own two room-level
     // checks exactly (missing floor area; floor area present but no
     // walls) - same nesting, same reasoning, so the two stay consistent.
+    if (room.wall_check?.status === "review") {
+      items.push(`room[${index}].walls:${room.name || "unnamed"} - ${room.wall_check.reason}`);
+    }
     if (room.floor_area_check?.status === "review") {
       items.push(`room[${index}].floor_area:${room.name || "unnamed"} - ${room.floor_area_check.reason}`);
     } else if (room.floor_area_sqft == null) {

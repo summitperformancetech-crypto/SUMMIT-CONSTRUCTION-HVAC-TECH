@@ -7,11 +7,17 @@
 import type { DrawingRow, ExtractedRoom } from "./drawingExtraction";
 import { latestResolutions, resolutionKey, type FieldResolution } from "./fieldResolutions";
 import { decideFloorArea, floorAreaReviewField, type FloorAreaDecision } from "./roomArea";
+import { ceilingAndFloor, decideWalls, floorsReviewField, wallReviewField, type FloorsCheck, type WallDecision } from "./roomWalls";
 import type { ExtractableEnvelopeFields } from "@/components/manual-j-workflow";
 
 /** A room ready to save: floor_area_sqft is the settled size (null while a
  *  person still has to pick one), never an unconfirmed AI reading. */
-export type RoomForApply = ExtractedRoom & { floor_area_decision?: FloorAreaDecision };
+export type RoomForApply = ExtractedRoom & {
+  floor_area_decision?: FloorAreaDecision;
+  wall_decision?: WallDecision;
+  /** what is above and below the room; null when not known. */
+  above_below?: { ceiling_exposed: boolean; floor_exposed: boolean } | null;
+};
 
 /** Overlays every human answer on one extracted room. */
 export function resolveRoomForApply(
@@ -19,6 +25,7 @@ export function resolveRoomForApply(
   index: number,
   drawingId: string,
   latest: Map<string, FieldResolution>,
+  floors: FloorsCheck | null = null,
 ): RoomForApply {
   const room = rooms[index];
   const get = (field: string) => latest.get(resolutionKey("drawings", drawingId, field));
@@ -29,6 +36,8 @@ export function resolveRoomForApply(
     ...room,
     floor_area_sqft: decision.sqft,
     floor_area_decision: decision,
+    wall_decision: decideWalls(rooms, index, get(wallReviewField(rooms, index))),
+    above_below: ceilingAndFloor(floors, get(floorsReviewField(rooms)), room.name),
     duct_location: loc ? { value: loc.final_value, unresolved: false } : room.duct_location,
     duct_insulation_r_value: rval
       ? { value: rval.final_value != null ? Number(rval.final_value) : null, unresolved: false }
@@ -67,6 +76,7 @@ export function buildEnvelopeAndRoomsForApply(
   drawing: Pick<DrawingRow, "id" | "extracted_data">,
   resolutions: FieldResolution[],
   projectId: string,
+  floors: FloorsCheck | null = null,
 ): { envelope: ExtractableEnvelopeFields; rooms: RoomForApply[] } | null {
   const data = drawing.extracted_data;
   if (!data) return null;
@@ -95,7 +105,7 @@ export function buildEnvelopeAndRoomsForApply(
     attic_construction_type: envStr("attic_construction_type", e.attic_construction_type.value),
   };
 
-  const rooms = data.rooms.map((_, index) => resolveRoomForApply(data.rooms, index, drawing.id, map));
+  const rooms = data.rooms.map((_, index) => resolveRoomForApply(data.rooms, index, drawing.id, map, floors));
 
   return { envelope, rooms };
 }

@@ -40,7 +40,9 @@ import {
   computeScaleGate,
 } from "@/lib/scaleGate";
 import { runRoomGeometryStage } from "@/lib/roomGeometryPipeline";
-import { mergeMeasuredRooms, type MeasuredSheet } from "@/lib/roomArea";
+import { mergeMeasuredRooms } from "@/lib/roomArea";
+import { attachRoomWalls, type SheetWalls } from "@/lib/roomWalls";
+import { buildOpeningSchedule } from "@/lib/exteriorWalls";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
 // took 222.5s (diagnosed 2026-08-14 verifying the switch to streaming
@@ -768,7 +770,13 @@ export async function POST(request: Request) {
   // stage applies this same extracted_data) - and persists
   // wall_segments rows directly (not part of the extraction JSON).
   const stage36Notes: string[] = [];
-  const measuredSheets: MeasuredSheet[] = [];
+  const measuredSheets: SheetWalls[] = [];
+  const openingSchedule = buildOpeningSchedule(extraction.window_schedule ?? [], extraction.door_schedule ?? []);
+  // Which edge of the page the front of the house is on. It only decides
+  // which side each wall is listed under, never how long a wall is.
+  const floorSheets = (extraction.sheets ?? []).filter((s) => s.classification === "floor_plan");
+  const frontEdgeOf = (page: number) =>
+    floorSheets.find((s) => s.page_number === page)?.frontAnchorPageEdge ?? floorSheets.find((s) => s.frontAnchorPageEdge)?.frontAnchorPageEdge ?? null;
   for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
     if (!fp.plan || fp.agreedRatio == null) {
       stage36Notes.push(
@@ -781,10 +789,13 @@ export async function POST(request: Request) {
         plan: fp.plan,
         agreedRatioFeetPerPoint: fp.agreedRatio,
         printedAreas: extraction.square_footage_summary,
+        schedule: openingSchedule,
         ocr: (png) => ocrCropText(anthropic, png),
       });
 
-      measuredSheets.push({ sheetId: fp.sheetId, result: geometry });
+      const frontEdge = frontEdgeOf(fp.pageIndex);
+      if (!frontEdge) stage36Notes.push(`page ${fp.pageIndex}: the front of the house was not found on the plan - walls are listed as if it faces the bottom of the page`);
+      measuredSheets.push({ sheetId: fp.sheetId, result: geometry, frontEdge: frontEdge ?? "bottom" });
       stage36Notes.push(...geometry.unresolvedNotes.map((n) => `page ${fp.pageIndex}: ${n}`));
 
       if (geometry.wallSegments.length > 0) {
@@ -829,6 +840,15 @@ export async function POST(request: Request) {
       buildMinimalRoomFromGeometry,
       stage36Notes[0]?.replace(/^page \d+: /, "") ?? "no floor plan with a confirmed scale was found",
     ),
+  };
+
+  // The same for outside walls, windows and doors (lib/roomWalls.ts), and
+  // whether anyone has to say which rooms have another floor above.
+  const floorPlans = stageOneTwoSummary?.floorPlanCount ?? 0;
+  extraction = {
+    ...extraction,
+    rooms: attachRoomWalls(extraction.rooms, measuredSheets, buildingFrontFaces),
+    floors_check: floorPlans === 0 ? null : { status: floorPlans === 1 ? "one_floor" : "ask" },
   };
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).

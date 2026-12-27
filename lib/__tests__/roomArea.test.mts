@@ -15,6 +15,7 @@ const build = (name: string, fields: Partial<ExtractedRoom>) => ({ ...ai(name, n
 const space = (labels: string[], sqft: number, reviewReason: string | null = null): GeometryRoomResult => ({
   name: labels.join(" / "), labels, polygonFt: [[0, 0], [1, 0], [1, 1]], netAreaSqft: sqft, grossAreaSqft: sqft, perimeterFt: 4,
   pinNorm: [0, 0], sourceRegionLabelCount: labels.length, confidence: reviewReason || labels.length > 1 ? 0.6 : 0.9, reviewReason,
+  walls: null, unheated: false, namedUnheated: false, ceilingFt: null,
 });
 const sheet = (rooms: GeometryRoomResult[], sheetId = "s1") => ({
   sheetId,

@@ -17,7 +17,7 @@ import {
   type RoomTypeDefault,
   type WallExposureType,
 } from "@/lib/manualJ";
-import type { ExtractedRoom, DrawingRow } from "@/lib/drawingExtraction";
+import type { DrawingRow } from "@/lib/drawingExtraction";
 import { DuctRoutingCanvas } from "@/components/duct-routing-canvas";
 import type { CorridorGraph } from "@/lib/ductCorridorGraph";
 import { normalizeDuctLocation, buildCodeMinimumsByLocation } from "@/lib/constants/ductLocations";
@@ -32,6 +32,19 @@ import { applyOrientationTransform } from "@/lib/orientation";
 import { inferRoomTypeFromName, computeLocalExhaustRequirement } from "@/lib/localExhaust";
 import { buildEnvelopeAndRoomsForApply, orderDrawingsForApply, type RoomForApply } from "@/lib/extractionApply";
 import { ROOM_AREA_FIELD, floorAreaOrigin, shouldReplaceFloorArea } from "@/lib/roomArea";
+import {
+  MEASURED_BY_APP,
+  PICKED_IN_REVIEW,
+  ROOM_WALLS_FIELD,
+  WALL_COLUMN_NAMES,
+  describeTakeoff,
+  floorsCheckFor,
+  sameWalls,
+  shouldReplaceWalls,
+  wallColumns,
+  wallsOrigin,
+  type WallColumns,
+} from "@/lib/roomWalls";
 import { proposeZoning } from "@/lib/zoning";
 import { proposeRoomPins, proposeMechanicalPins } from "@/lib/pinPlacement";
 import { evaluateEquipment, rankEquipment } from "@/lib/manualS";
@@ -203,21 +216,31 @@ const ZONE_COLUMNS =
 // should be created, the same way every room is on a brand-new project's
 // first apply. Shared by both call sites below so the two paths can't
 // drift out of sync with each other.
+const NO_WALLS_YET: Partial<WallColumns> = {
+  ...Object.fromEntries(WALL_COLUMN_NAMES.filter((k) => /_len_ft$|_area_sqft$/.test(k)).map((k) => [k, null])),
+  door_count: 0,
+};
+
 function buildRoomInsertPayload(
-  room: ExtractedRoom,
+  room: RoomForApply,
   projectId: string,
   zoneId: string | null,
   envelopeCeilingHeightFt: number | null,
+  frontFaces: Compass8 | null,
 ) {
+  const takeoff = room.wall_decision?.takeoff;
   return {
     project_id: projectId,
     name: room.name || "Untitled room",
     level: "single_story",
     zone_id: zoneId,
     floor_area_sqft: room.floor_area_sqft,
-    ceiling_height_ft: envelopeCeilingHeightFt,
-    ceiling_exposed: false,
-    floor_exposed: false,
+    ceiling_height_ft: room.ceiling_height_ft ?? envelopeCeilingHeightFt,
+    ceiling_exposed: room.above_below?.ceiling_exposed ?? false,
+    floor_exposed: room.above_below?.floor_exposed ?? false,
+    // Every row of a bulk insert needs the same fields, or the database
+    // writes null instead of its default.
+    is_conditioned: takeoff?.heated ?? true,
     is_bedroom: false,
     // Real, deterministic name-based classification (lib/localExhaust.ts)
     // - never invented by the AI extraction call itself, and never
@@ -256,6 +279,13 @@ function buildRoomInsertPayload(
     polygon_confidence: room.polygon_confidence ?? null,
     polygon_source_sheet_id: room.polygon_source_sheet_id ?? null,
     volume_cuft: room.volume_cuft ?? null,
+    wall_north_exposure_type: "exterior" as WallExposureType,
+    wall_south_exposure_type: "exterior" as WallExposureType,
+    wall_east_exposure_type: "exterior" as WallExposureType,
+    wall_west_exposure_type: "exterior" as WallExposureType,
+    // Settled walls replace the AI's reading. While a room still waits for
+    // a person, neither is used.
+    ...(room.wall_check ? (takeoff ? wallColumns(takeoff, frontFaces) : NO_WALLS_YET) : {}),
   };
 }
 
@@ -538,11 +568,11 @@ function formToRoomPayload(
   };
 }
 
-/** Latest hand-set size per room id. */
-function personSetAreas(resolutions: FieldResolution[]): Map<string, FieldResolution> {
+/** Latest record of one room field, by room id. */
+function roomRecords(resolutions: FieldResolution[], field: string): Map<string, FieldResolution> {
   return new Map(
     [...latestResolutions(resolutions).values()]
-      .filter((r) => r.table_name === "rooms" && r.field_name === ROOM_AREA_FIELD)
+      .filter((r) => r.table_name === "rooms" && r.field_name === field)
       .map((r) => [r.record_id, r]),
   );
 }
@@ -680,7 +710,9 @@ export const ManualJWorkflow = forwardRef<
 
   const [rooms, setRooms] = useState<RoomRow[]>(initialRooms);
   // Latest "a person set this size" record per room (lib/roomArea.ts).
-  const [areaSetBy, setAreaSetBy] = useState<Map<string, FieldResolution>>(() => personSetAreas(initialFieldResolutions));
+  const [areaSetBy, setAreaSetBy] = useState<Map<string, FieldResolution>>(() => roomRecords(initialFieldResolutions, ROOM_AREA_FIELD));
+  // Latest "who set these walls" record per room (lib/roomWalls.ts).
+  const [wallsSetBy, setWallsSetBy] = useState<Map<string, FieldResolution>>(() => roomRecords(initialFieldResolutions, ROOM_WALLS_FIELD));
 
   // Records that a person chose a room's size, so the app never replaces
   // it. Queues offline along with the room edit itself.
@@ -703,6 +735,36 @@ export const ManualJWorkflow = forwardRef<
     const result = await mutateOrQueue(supabase, { table: "field_resolutions", operation: "insert", payload: row, match: null });
     if (result.error) throw new Error(`The size was saved, but not who set it: ${result.error}`);
     setAreaSetBy((prev) => new Map(prev).set(roomId, { ...row, id: "", resolved_at: new Date().toISOString() }));
+  }
+  // The same for outside walls, windows, doors, ceiling and floor. `reason`
+  // MEASURED_BY_APP marks the app's own numbers, which a newer drawing may
+  // replace; anything else is a person's and stays.
+  async function recordWalls(rows: { roomId: string; value: string; reason: string }[]) {
+    if (!rows.length) return;
+    const supabase = createClient();
+    const { data } = await supabase.auth.getSession();
+    const userId = data.session?.user.id;
+    if (!userId) throw new Error("The walls were saved, but not who set them: you are signed out.");
+    const records = rows.map((r) => ({
+      project_id: projectId,
+      table_name: "rooms",
+      record_id: r.roomId,
+      field_name: ROOM_WALLS_FIELD,
+      ai_extracted_value: null,
+      final_value: r.value,
+      resolution_type: "overridden" as const,
+      override_reason: r.reason,
+      resolved_by: userId,
+    }));
+    for (const payload of records) {
+      const result = await mutateOrQueue(supabase, { table: "field_resolutions", operation: "insert", payload, match: null });
+      if (result.error) throw new Error(`The walls were saved, but not who set them: ${result.error}`);
+    }
+    setWallsSetBy((prev) => {
+      const next = new Map(prev);
+      for (const r of records) next.set(r.record_id, { ...r, id: "", resolved_at: new Date().toISOString() });
+      return next;
+    });
   }
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
@@ -868,6 +930,9 @@ export const ManualJWorkflow = forwardRef<
         setListError(e.message),
       );
     }
+    await recordWalls([{ roomId: data.id, value: "entered on the room", reason: "Entered by hand on the room" }]).catch((e: Error) =>
+      setListError(e.message),
+    );
     notifyPipeline();
   }
 
@@ -1022,6 +1087,17 @@ export const ManualJWorkflow = forwardRef<
         (e: Error) => setListError(e.message),
       );
     }
+    const shellChanged =
+      original &&
+      (!sameWalls(original, { ...original, ...payload } as RoomRow) ||
+        payload.ceiling_exposed !== original.ceiling_exposed ||
+        payload.floor_exposed !== original.floor_exposed ||
+        payload.is_conditioned !== original.is_conditioned);
+    if (shellChanged) {
+      await recordWalls([{ roomId: id, value: "entered on the room", reason: "Entered by hand on the room" }]).catch((e: Error) =>
+        setListError(e.message),
+      );
+    }
 
     if (result.queued) {
       setRooms((prev) =>
@@ -1068,6 +1144,14 @@ export const ManualJWorkflow = forwardRef<
         const d = extracted?.floor_area_decision;
         // approving the measured size counts too: it must not change later
         if (d?.decidedAt && d.sqft != null) pickedByPerson.push({ roomId: saved.id, previous, sqft: d.sqft });
+      };
+      // Walls applied from the drawing, recorded once they are saved.
+      const appliedWalls: { roomId: string; value: string; reason: string }[] = [];
+      const noteWalls = (saved: RoomRow, extracted: RoomForApply | undefined) => {
+        const d = extracted?.wall_decision;
+        if (d?.takeoff) {
+          appliedWalls.push({ roomId: saved.id, value: describeTakeoff(d.takeoff), reason: d.decidedAt ? PICKED_IN_REVIEW : MEASURED_BY_APP });
+        }
       };
       let appliedEnvelope = false;
       setEnvelopeForm((prev) => {
@@ -1126,7 +1210,7 @@ export const ManualJWorkflow = forwardRef<
         // handleAddRoom.
         const defaultZoneId = zones.length > 0 ? zones[0].id : null;
         const payloads = extractedRooms.map((room) =>
-          buildRoomInsertPayload(room, projectId, defaultZoneId, extractedEnvelope.ceiling_height_ft),
+          buildRoomInsertPayload(room, projectId, defaultZoneId, extractedEnvelope.ceiling_height_ft, initialBuildingFrontFaces),
         );
 
         const { data, error } = await supabase
@@ -1141,7 +1225,9 @@ export const ManualJWorkflow = forwardRef<
           setRooms(data);
           for (const saved of data) {
             const sameName = extractedRooms.filter((r) => (r.name || "Untitled room") === saved.name);
-            notePicked(saved, sameName.find((r) => r.floor_area_sqft === saved.floor_area_sqft), null);
+            const match = sameName.find((r) => r.floor_area_sqft === saved.floor_area_sqft);
+            notePicked(saved, match, null);
+            noteWalls(saved, match);
           }
           roomsCreated = data.length;
           allCreatedRooms = data;
@@ -1170,13 +1256,15 @@ export const ManualJWorkflow = forwardRef<
           .select(FIELD_RESOLUTION_COLUMNS)
           .eq("project_id", projectId)
           .eq("table_name", "rooms")
-          .eq("field_name", ROOM_AREA_FIELD)
+          .in("field_name", [ROOM_AREA_FIELD, ROOM_WALLS_FIELD])
           .returns<FieldResolution[]>();
         if (areaError) {
           // Without this record a typed size could be replaced, so stop.
-          return { appliedEnvelope, roomsCreated, roomsUpdated, error: `Could not check hand-entered sizes: ${areaError.message}`, unmatchedRoomNotes };
+          return { appliedEnvelope, roomsCreated, roomsUpdated, error: `Could not check hand-entered sizes and walls: ${areaError.message}`, unmatchedRoomNotes };
         }
-        const setByPerson = personSetAreas(areaRows ?? []);
+        const setByPerson = roomRecords(areaRows ?? [], ROOM_AREA_FIELD);
+        const wallRecords = roomRecords(areaRows ?? [], ROOM_WALLS_FIELD);
+        setWallsSetBy(wallRecords);
         setAreaSetBy(setByPerson);
         const nameCounts = new Map<string, number>();
         for (const existing of rooms) {
@@ -1217,6 +1305,7 @@ export const ManualJWorkflow = forwardRef<
               projectId,
               defaultZoneId,
               extractedEnvelope.ceiling_height_ft,
+              initialBuildingFrontFaces,
             );
             const { data, error } = await supabase
               .from("rooms")
@@ -1228,6 +1317,7 @@ export const ManualJWorkflow = forwardRef<
             } else if (data) {
               createdRooms.push(data);
               notePicked(data, extractedRoom, null);
+              noteWalls(data, extractedRoom);
               roomsCreated += 1;
             }
             continue;
@@ -1242,20 +1332,24 @@ export const ManualJWorkflow = forwardRef<
           const ductLocation = normalizeDuctLocation(rawDuctLocation);
           const ductR = extractedRoom.duct_insulation_r_value?.value ?? null;
           const hasDuctData = rawDuctLocation != null || ductR != null;
+          // With a wall_check, the settled walls below are the only ones used;
+          // the AI's own reading is just shown for comparison.
           const hasWallData =
-            extractedRoom.wall_front_len_ft != null ||
-            extractedRoom.wall_rear_len_ft != null ||
-            extractedRoom.wall_left_len_ft != null ||
-            extractedRoom.wall_right_len_ft != null;
+            !extractedRoom.wall_check &&
+            (extractedRoom.wall_front_len_ft != null ||
+              extractedRoom.wall_rear_len_ft != null ||
+              extractedRoom.wall_left_len_ft != null ||
+              extractedRoom.wall_right_len_ft != null);
           const hasWindowData =
-            extractedRoom.window_north_area_sqft != null ||
+            !extractedRoom.wall_check &&
+            (extractedRoom.window_north_area_sqft != null ||
             extractedRoom.window_south_area_sqft != null ||
             extractedRoom.window_east_area_sqft != null ||
             extractedRoom.window_west_area_sqft != null ||
             extractedRoom.window_front_area_sqft != null ||
             extractedRoom.window_rear_area_sqft != null ||
             extractedRoom.window_left_area_sqft != null ||
-            extractedRoom.window_right_area_sqft != null;
+            extractedRoom.window_right_area_sqft != null);
           // Takeoff-pipeline v2, Stages 3-6 - a true polygon only exists
           // on a room this pass's geometry stage actually ran on
           // (confirmed-scale vector floor-plan sheet). Same
@@ -1280,7 +1374,7 @@ export const ManualJWorkflow = forwardRef<
           // vaulted or dropped ceiling is exactly the kind of per-room
           // exception a tech is likely to have hand-corrected.
           const hasCeilingHeightFill =
-            extractedEnvelope.ceiling_height_ft != null &&
+            (extractedRoom.ceiling_height_ft ?? extractedEnvelope.ceiling_height_ft) != null &&
             target != null &&
             target.ceiling_height_ft == null;
 
@@ -1290,7 +1384,48 @@ export const ManualJWorkflow = forwardRef<
             decision != null &&
             shouldReplaceFloorArea(target, decision, extractedRoom.floor_area_check, setByPerson.get(target.id)?.resolved_at ?? null);
 
-          if (!hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill && !hasGeometryData && !replaceFloorArea) continue;
+          const wallDecision = extractedRoom.wall_decision;
+          const wallRecord = target && wallRecords.get(target.id);
+          const replaceWalls =
+            target != null &&
+            wallDecision != null &&
+            shouldReplaceWalls(target, wallDecision, extractedRoom.wall_check, initialBuildingFrontFaces, wallRecord);
+          // On/off settings have no "empty", so without a record the app only
+          // turns "exposed" on, and leaves "heated" for a person to change.
+          const setByApp = wallRecord?.override_reason === MEASURED_BY_APP;
+          const pickedLater =
+            wallDecision?.decidedAt != null && (!wallRecord || new Date(wallDecision.decidedAt) > new Date(wallRecord.resolved_at));
+          const shell: Partial<Pick<RoomRow, "ceiling_exposed" | "floor_exposed" | "is_conditioned">> = {};
+          if (target && extractedRoom.above_below && (!wallRecord || setByApp)) {
+            for (const k of ["ceiling_exposed", "floor_exposed"] as const) {
+              const want = extractedRoom.above_below[k];
+              if (want !== target[k] && (want || setByApp)) shell[k] = want;
+            }
+          }
+          const unheated = wallDecision?.takeoff?.heated === false;
+          if (target && unheated && target.is_conditioned) {
+            if (setByApp || pickedLater) shell.is_conditioned = false;
+            else
+              unmatchedRoomNotes.push(
+                `"${target.name}" - the plan shows this space is not heated, but the room is saved as heated. Edit the room if that is wrong`,
+              );
+          }
+          const updateShell = Object.keys(shell).length > 0;
+          if (
+            target?.is_conditioned &&
+            !replaceWalls &&
+            wallDecision?.takeoff?.heated &&
+            !sameWalls(target, wallColumns(wallDecision.takeoff, initialBuildingFrontFaces))
+          ) {
+            unmatchedRoomNotes.push(
+              `"${target.name}" - kept the walls already on the room; the plan measures ${describeTakeoff(wallDecision.takeoff)}. Edit the room to change them`,
+            );
+          }
+
+          if (
+            !hasDuctData && !hasWallData && !hasWindowData && !hasCeilingHeightFill && !hasGeometryData && !replaceFloorArea && !replaceWalls && !updateShell
+          )
+            continue;
 
           if (!key || matchCount > 1) {
             if (extractedRoom.name) {
@@ -1363,8 +1498,10 @@ export const ManualJWorkflow = forwardRef<
             updatePayload.window_right_area_sqft = extractedRoom.window_right_area_sqft;
           }
           if (hasCeilingHeightFill && !floorAreaMismatch) {
-            updatePayload.ceiling_height_ft = extractedEnvelope.ceiling_height_ft;
+            updatePayload.ceiling_height_ft = extractedRoom.ceiling_height_ft ?? extractedEnvelope.ceiling_height_ft;
           }
+          if (replaceWalls) Object.assign(updatePayload, wallColumns(wallDecision!.takeoff!, initialBuildingFrontFaces));
+          Object.assign(updatePayload, shell);
           if (hasGeometryData && !floorAreaMismatch) {
             updatePayload.polygon = extractedRoom.polygon;
             updatePayload.net_area_sqft = extractedRoom.net_area_sqft ?? null;
@@ -1389,6 +1526,7 @@ export const ManualJWorkflow = forwardRef<
           } else if (data) {
             updatedRooms.push(data);
             if (replaceFloorArea) notePicked(data, extractedRoom, target.floor_area_sqft);
+            if (replaceWalls || shell.is_conditioned === false) noteWalls(data, extractedRoom);
             roomsUpdated += 1;
           }
         }
@@ -1410,6 +1548,10 @@ export const ManualJWorkflow = forwardRef<
           applyError ??= e.message;
         });
       }
+
+      await recordWalls(appliedWalls).catch((e: Error) => {
+        applyError ??= e.message;
+      });
 
       if (allCreatedRooms.length > 0) {
         await createDraftLocalExhaustSources(createClient(), projectId, allCreatedRooms);
@@ -1498,7 +1640,7 @@ export const ManualJWorkflow = forwardRef<
 
     const errors: string[] = [];
     for (const drawing of applicable) {
-      const built = buildEnvelopeAndRoomsForApply(drawing, resolutionRows ?? [], projectId);
+      const built = buildEnvelopeAndRoomsForApply(drawing, resolutionRows ?? [], projectId, floorsCheckFor(drawing.id, drawings ?? []));
       if (!built) {
         errors.push(`Could not read the extraction for drawing ${drawing.id}.`);
         continue;
@@ -1968,6 +2110,7 @@ export const ManualJWorkflow = forwardRef<
                     <p className="text-sm text-brand-grey-text">
                       {levelLabel(room.level)} · {room.floor_area_sqft ?? "—"} sqft
                       {room.floor_area_sqft != null && ` · ${floorAreaOrigin(room, areaSetBy.get(room.id))}`}
+                      {room.is_conditioned && ` · ${wallsOrigin(wallsSetBy.get(room.id))}`}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

@@ -95,6 +95,11 @@ export function namesFromPdfText(plan: PlanVectors, rooms: Pt[][]): string[][] {
   });
 }
 
+/** All of the PDF's own text inside each room, for ceiling notes. */
+export function textInRooms(plan: PlanVectors, rooms: Pt[][]): string[][] {
+  return rooms.map((r) => plan.texts.filter((t) => inside((t.x0 + t.x1) / 2, (t.y0 + t.y1) / 2, r)).map((t) => t.text));
+}
+
 export function dedupe(names: string[]): string[] {
   const seen = new Set<string>();
   return names.filter((n) => {

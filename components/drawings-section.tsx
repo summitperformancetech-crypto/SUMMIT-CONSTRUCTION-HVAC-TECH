@@ -15,6 +15,9 @@ import {
 import { resolveRoomForApply, type RoomForApply } from "@/lib/extractionApply";
 import { decideFloorArea, floorAreaReviewField, pendingFloorAreas } from "@/lib/roomArea";
 import { FloorAreaReview } from "@/components/floor-area-review";
+import { FloorsReview, WallReview } from "@/components/wall-review";
+import { saveDrawingAnswers } from "@/components/save-resolution";
+import { decideWalls, describeTakeoff, floorsCheckFor, floorsReviewField, pendingWalls, wallReviewField, type FloorsCheck } from "@/lib/roomWalls";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
 import type { Compass8 } from "@/lib/constants/compass";
 import type {
@@ -76,6 +79,13 @@ export function DrawingsSection({
         pendingFloorAreas(drawings, (id, field) => resolutionMap.has(resolutionKey("drawings", id, field))).map(
           (p) => `${p.drawingId}:${p.index}`,
         ),
+      ),
+    [drawings, resolutionMap],
+  );
+  const pendingWallRooms = useMemo(
+    () =>
+      new Set(
+        pendingWalls(drawings, (id, field) => resolutionMap.has(resolutionKey("drawings", id, field))).map((p) => `${p.drawingId}:${p.index}`),
       ),
     [drawings, resolutionMap],
   );
@@ -326,7 +336,8 @@ export function DrawingsSection({
     };
 
     const extracted = drawing.extracted_data.rooms;
-    const resolvedRooms = extracted.map((_, index) => resolveRoomForApply(extracted, index, drawing.id, resolutionMap));
+    const floors = floorsCheckFor(drawing.id, drawings);
+    const resolvedRooms = extracted.map((_, index) => resolveRoomForApply(extracted, index, drawing.id, resolutionMap, floors));
     const result = await onApply(envelope, resolvedRooms);
 
     // applied_to_field_data only drives the button's label below - it must
@@ -514,6 +525,8 @@ export function DrawingsSection({
           onApply={() => handleApply(reviewingDrawing)}
           resolutionMap={resolutionMap}
           pendingAreas={pendingAreas}
+          pendingWallRooms={pendingWallRooms}
+          floors={floorsCheckFor(reviewingDrawing.id, drawings)}
           onResolved={handleResolved}
           buildingFrontFaces={buildingFrontFaces}
         />
@@ -531,6 +544,8 @@ function ReviewPanel({
   onApply,
   resolutionMap,
   pendingAreas,
+  pendingWallRooms,
+  floors,
   onResolved,
   buildingFrontFaces,
 }: {
@@ -543,6 +558,9 @@ function ReviewPanel({
   resolutionMap: Map<string, FieldResolution>;
   /** "drawingId:index" of rooms still waiting for a floor area. */
   pendingAreas: ReadonlySet<string>;
+  /** the same for outside walls. */
+  pendingWallRooms: ReadonlySet<string>;
+  floors: FloorsCheck | null;
   onResolved: (resolution: FieldResolution) => void;
   buildingFrontFaces: Compass8 | null;
 }) {
@@ -551,6 +569,37 @@ function ReviewPanel({
 
   // Measuring notes about a whole sheet: unnamed spaces, unread plans.
   const planNotes = [...new Set((drawing.unresolved_items ?? []).filter((item) => /^page \d+: /.test(item)))];
+
+  // Rooms whose only doubt is the floor's total: one answer covers them all.
+  // A room with a doubt of its own is always decided by itself.
+  const [savingAll, setSavingAll] = useState(false);
+  const [allError, setAllError] = useState<string | null>(null);
+  const totalOnly = (reason: string | null) => reason != null && /^this floor's total [^;]*$/.test(reason);
+  const easy = data.rooms.flatMap((room, index) => {
+    const key = `${drawing.id}:${index}`;
+    const area = room.floor_area_check;
+    const walls = room.wall_check;
+    return [
+      ...(area?.measured_sqft != null && totalOnly(area.reason) && pendingAreas.has(key)
+        ? [{ fieldName: floorAreaReviewField(data.rooms, index), aiValue: area.ai_sqft?.toString() ?? null, finalValue: String(area.measured_sqft) }]
+        : []),
+      ...(walls?.measured && !walls.incomplete && totalOnly(walls.reason) && pendingWallRooms.has(key)
+        ? [{ fieldName: wallReviewField(data.rooms, index), aiValue: walls.ai ? describeTakeoff(walls.ai) : null, finalValue: describeTakeoff(walls.measured) }]
+        : []),
+    ];
+  });
+  async function acceptAllMeasured() {
+    setSavingAll(true);
+    setAllError(null);
+    try {
+      const reason = "Measured from the plan's walls. A person checked the floor's total and accepted all of its rooms together.";
+      (await saveDrawingAnswers(projectId, drawing.id, easy.map((a) => ({ ...a, reason })))).forEach(onResolved);
+    } catch (e) {
+      setAllError(e instanceof Error ? e.message : "Failed to save.");
+    } finally {
+      setSavingAll(false);
+    }
+  }
 
   return (
     <div className="mt-4 space-y-4 rounded-lg border border-brand-gold/50 bg-zinc-900 p-4">
@@ -638,6 +687,40 @@ function ReviewPanel({
         <h3 className="mb-2 text-sm font-semibold text-brand-gold">
           Rooms ({data.rooms.length})
         </h3>
+        {floors && data.rooms.length > 0 && (
+          <div className="mb-3">
+            <FloorsReview
+              key={drawing.id}
+              projectId={projectId}
+              drawingId={drawing.id}
+              rooms={data.rooms}
+              check={floors}
+              resolution={resolutionMap.get(resolutionKey("drawings", drawing.id, floorsReviewField(data.rooms)))}
+              onResolved={onResolved}
+            />
+          </div>
+        )}
+        {easy.length > 1 && (
+          <div className="mb-3 space-y-2 text-xs text-brand-grey-text">
+            <p>
+              {easy.length} answers below wait only because the floor&apos;s total could not be confirmed. Compare the total listed
+              above with the plan. If it is right, accept them together.
+            </p>
+            <button
+              type="button"
+              disabled={savingAll}
+              onClick={acceptAllMeasured}
+              className="rounded-md border border-brand-gold/60 px-3 py-1.5 text-xs text-brand-silver-highlight transition hover:border-brand-gold-hover disabled:opacity-40"
+            >
+              Use all {easy.length} measured answers
+            </button>
+            {allError && (
+              <p className="text-red-400" role="alert">
+                {allError}
+              </p>
+            )}
+          </div>
+        )}
         {data.rooms.length === 0 ? (
           <p className="text-sm text-brand-grey-text">No rooms detected.</p>
         ) : (
@@ -663,15 +746,17 @@ function ReviewPanel({
                     />
                   )}
                 </div>
-                <p className="mt-1 text-xs text-brand-grey-text">
-                  {!room.floor_area_check &&
-                    `${room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"} · `}
-                  {room.door_count != null ? `${room.door_count} door(s)` : "doors unknown"}
-                  {" · "}
-                  {room.window_count != null
-                    ? `${room.window_count} window(s) (count only, no area)`
-                    : "windows unknown"}
-                </p>
+                {!room.wall_check && (
+                  <p className="mt-1 text-xs text-brand-grey-text">
+                    {!room.floor_area_check &&
+                      `${room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"} · `}
+                    {room.door_count != null ? `${room.door_count} door(s)` : "doors unknown"}
+                    {" · "}
+                    {room.window_count != null
+                      ? `${room.window_count} window(s) (count only, no area)`
+                      : "windows unknown"}
+                  </p>
+                )}
                 {room.unresolved && room.reason && (
                   <p className="mt-1 text-xs text-brand-gold">{room.reason}</p>
                 )}
@@ -712,46 +797,65 @@ function ReviewPanel({
                     </>
                   )}
                 </div>
-                <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Walls:{" "}
-                    {[
-                      room.wall_north_len_ft,
-                      room.wall_south_len_ft,
-                      room.wall_east_len_ft,
-                      room.wall_west_len_ft,
-                      room.wall_front_len_ft,
-                      room.wall_rear_len_ft,
-                      room.wall_left_len_ft,
-                      room.wall_right_len_ft,
-                    ].some((v) => v != null)
-                      ? "recorded"
-                      : "—"}
-                  </span>
-                  {room.floor_area_sqft != null &&
-                    ![
-                      room.wall_north_len_ft,
-                      room.wall_south_len_ft,
-                      room.wall_east_len_ft,
-                      room.wall_west_len_ft,
-                      room.wall_front_len_ft,
-                      room.wall_rear_len_ft,
-                      room.wall_left_len_ft,
-                      room.wall_right_len_ft,
-                    ].some((v) => v != null) && (
-                      <FieldResolutionBadge
-                        projectId={projectId}
-                        tableName="drawings"
-                        recordId={drawing.id}
-                        fieldName={`room[${index}].walls`}
-                        aiExtractedValue={null}
-                        resolution={resolutionMap.get(
-                          resolutionKey("drawings", drawing.id, `room[${index}].walls`),
-                        )}
-                        onResolved={onResolved}
-                      />
-                    )}
-                </div>
+                {room.wall_check ? (
+                  <div className="mt-2 border-t border-brand-gold/50 pt-2">
+                    <WallReview
+                      projectId={projectId}
+                      drawingId={drawing.id}
+                      fieldName={wallReviewField(data.rooms, index)}
+                      roomName={room.name}
+                      check={room.wall_check}
+                      decision={decideWalls(
+                        data.rooms,
+                        index,
+                        resolutionMap.get(resolutionKey("drawings", drawing.id, wallReviewField(data.rooms, index))),
+                      )}
+                      needed={pendingWallRooms.has(`${drawing.id}:${index}`)}
+                      onResolved={onResolved}
+                    />
+                  </div>
+                ) : (
+                  <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
+                    <span className="text-xs text-brand-grey-text">
+                      Walls:{" "}
+                      {[
+                        room.wall_north_len_ft,
+                        room.wall_south_len_ft,
+                        room.wall_east_len_ft,
+                        room.wall_west_len_ft,
+                        room.wall_front_len_ft,
+                        room.wall_rear_len_ft,
+                        room.wall_left_len_ft,
+                        room.wall_right_len_ft,
+                      ].some((v) => v != null)
+                        ? "recorded"
+                        : "—"}
+                    </span>
+                    {room.floor_area_sqft != null &&
+                      ![
+                        room.wall_north_len_ft,
+                        room.wall_south_len_ft,
+                        room.wall_east_len_ft,
+                        room.wall_west_len_ft,
+                        room.wall_front_len_ft,
+                        room.wall_rear_len_ft,
+                        room.wall_left_len_ft,
+                        room.wall_right_len_ft,
+                      ].some((v) => v != null) && (
+                        <FieldResolutionBadge
+                          projectId={projectId}
+                          tableName="drawings"
+                          recordId={drawing.id}
+                          fieldName={`room[${index}].walls`}
+                          aiExtractedValue={null}
+                          resolution={resolutionMap.get(
+                            resolutionKey("drawings", drawing.id, `room[${index}].walls`),
+                          )}
+                          onResolved={onResolved}
+                        />
+                      )}
+                  </div>
+                )}
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
                   <span className="text-xs text-brand-grey-text">
                     Ducts: {room.duct_location?.value ?? "—"}
@@ -795,31 +899,34 @@ function ReviewPanel({
                     />
                   )}
                 </div>
-                <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Windows:{" "}
-                    {room.windows?.value === true
-                      ? "detected"
-                      : room.windows?.value === false
-                        ? "none (confirmed)"
-                        : "unresolved"}
-                  </span>
-                  {room.windows?.unresolved && (
-                    <FieldResolutionBadge
-                      projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].windows`}
-                      aiExtractedValue={
-                        room.windows.value != null ? String(room.windows.value) : null
-                      }
-                      resolution={resolutionMap.get(
-                        resolutionKey("drawings", drawing.id, `room[${index}].windows`),
-                      )}
-                      onResolved={onResolved}
-                    />
-                  )}
-                </div>
+                {/* with a wall_check, windows are part of the walls above */}
+                {!room.wall_check && (
+                  <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
+                    <span className="text-xs text-brand-grey-text">
+                      Windows:{" "}
+                      {room.windows?.value === true
+                        ? "detected"
+                        : room.windows?.value === false
+                          ? "none (confirmed)"
+                          : "unresolved"}
+                    </span>
+                    {room.windows?.unresolved && (
+                      <FieldResolutionBadge
+                        projectId={projectId}
+                        tableName="drawings"
+                        recordId={drawing.id}
+                        fieldName={`room[${index}].windows`}
+                        aiExtractedValue={
+                          room.windows.value != null ? String(room.windows.value) : null
+                        }
+                        resolution={resolutionMap.get(
+                          resolutionKey("drawings", drawing.id, `room[${index}].windows`),
+                        )}
+                        onResolved={onResolved}
+                      />
+                    )}
+                  </div>
+                )}
               </li>
             ))}
           </ul>

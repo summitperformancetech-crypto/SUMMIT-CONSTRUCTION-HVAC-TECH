@@ -3,6 +3,7 @@
 //
 //   outlines  lib/vectorRoomTracer.ts (exact wall shapes, no pixels)
 //   names     lib/roomLabels.ts (real PDF text first, OCR only if needed)
+//   walls     lib/exteriorWalls.ts (outside walls, windows and doors)
 //
 // Rules this file keeps:
 //   - a sheet whose walls cannot be read returns NO areas, with a reason
@@ -18,7 +19,8 @@
 // Pure except for the injected `ocr` callback.
 import type { PlanVectors, Pt } from "./planVectors";
 import { traceRooms } from "./vectorRoomTracer";
-import { chooseNames, labelCrops, namesFromPdfText, type NormBox } from "./roomLabels";
+import { chooseNames, labelCrops, namesFromPdfText, textInRooms, type NormBox } from "./roomLabels";
+import { ceilingFromText, fitOpenings, measureExteriorWalls, sizesOnPlan, tagsFromText, tagSymbols, type OpeningSchedule, type RoomWalls } from "./exteriorWalls";
 import { strokesToPngDataUri } from "./strokeImage";
 
 export type GeometryRoomResult = {
@@ -40,6 +42,14 @@ export type GeometryRoomResult = {
   confidence: number;
   /** why a person should confirm this area, null when nothing is in doubt. */
   reviewReason: string | null;
+  /** outside walls, windows and doors by side of the PAGE; null for a
+   *  space that is not heated. */
+  walls: RoomWalls | null;
+  unheated: boolean;
+  /** its name says garage or attic, so "unheated" needs no confirming. */
+  namedUnheated: boolean;
+  /** ceiling height printed in the room, null when vaulted or not given. */
+  ceilingFt: number | null;
 };
 
 export type WallSegmentResult = {
@@ -168,8 +178,10 @@ export async function runRoomGeometryStage(params: {
   ocr: (pngDataUri: string) => Promise<string>;
   /** the set's printed area table, when it has one. */
   printedAreas?: { label: string; sqft: number | null }[];
+  /** the set's window and door schedules. */
+  schedule?: OpeningSchedule;
 }): Promise<RoomGeometryStageResult> {
-  const { plan, agreedRatioFeetPerPoint: fpp, ocr, printedAreas = [] } = params;
+  const { plan, agreedRatioFeetPerPoint: fpp, ocr, printedAreas = [], schedule = [] } = params;
   const { widthPt: W, heightPt: H } = plan;
 
   const traced = traceRooms(plan, fpp);
@@ -184,16 +196,44 @@ export async function runRoomGeometryStage(params: {
   const unresolvedNotes: string[] = [];
   const polys = traced.rooms.map((r) => r.polygon);
   const names = namesFromPdfText(plan, polys);
+  const notesInRoom = textInRooms(plan, polys);
   // Lettering drawn as line strokes has to be read as a picture. One crop per
   // whole label, tried twice before asking a person.
   if (names.every((n) => n.length === 0)) {
     const { perRoom, strokes } = labelCrops(plan, polys);
-    const read = async (boxes: NormBox[]) => chooseNames(await Promise.all(boxes.map((b) => ocr(strokesToPngDataUri(plan, strokes, pad(b, W, H))))));
+    const read = async (i: number) => {
+      const texts = await Promise.all(perRoom[i].map((b) => ocr(strokesToPngDataUri(plan, strokes, pad(b, W, H)))));
+      notesInRoom[i].push(...texts);
+      return chooseNames(texts);
+    };
     for (let i = 0; i < perRoom.length; i++) {
       if (!perRoom[i].length) continue;
-      names[i] = await read(perRoom[i]);
-      if (!names[i].length && traced.rooms[i].areaSqft >= MIN_UNNAMED_SQFT) names[i] = await read(perRoom[i]);
+      names[i] = await read(i);
+      if (!names[i].length && traced.rooms[i].areaSqft >= MIN_UNNAMED_SQFT) names[i] = await read(i);
     }
+  }
+
+  const outside = measureExteriorWalls({ traced, names, feetPerPoint: fpp, lines: plan.lines });
+  const written = sizesOnPlan(plan);
+  const marks = new Set(schedule.map((s) => s.mark));
+  const typed = tagsFromText(plan, marks);
+  const tags = [...typed.tags, ...written.tags];
+  if (!tags.length && marks.size) {
+    const lettering = plan.lines.filter((l) => !/DIM/.test(l.layer));
+    await Promise.all(
+      tagSymbols(plan, traced.shell, fpp).map(async ([x0, y0, x1, y1]) => {
+        const box = pad({ x0: x0 / W, y0: y0 / H, x1: x1 / W, y1: y1 / H }, W, H, 2);
+        const text = (await ocr(strokesToPngDataUri(plan, lettering, box))).trim().toUpperCase();
+        if (marks.has(text)) tags.push({ text, x: (x0 + x1) / 2, y: (y0 + y1) / 2 });
+      }),
+    );
+  }
+  fitOpenings(outside.rooms, outside.openings, [...schedule, ...written.schedule], tags, fpp, traced);
+  unresolvedNotes.push(...outside.notes);
+  const high = typed.high.map((t) => t.text).filter((m) => schedule.find((s) => s.mark === m)?.kind === "window");
+  if (high.length) {
+    const list = [...new Set(high)].map((m) => `${m} (${high.filter((x) => x === m).length})`).join(", ");
+    unresolvedNotes.push(`high windows marked ABOVE are not counted: ${list} - add their glass to any heated room they light`);
   }
 
   const sheetCheck = checkPrintedArea(traced.shellSqft, names.flat(), printedAreas);
@@ -253,7 +293,14 @@ export async function runRoomGeometryStage(params: {
       sourceRegionLabelCount: names[i].length,
       confidence: names[i].length > 1 || maybeSplit.has(i) ? Math.min(0.6, CONFIDENCE[sheetCheck.status]) : CONFIDENCE[sheetCheck.status],
       reviewReason: doubts.length ? doubts.join("; ") : null,
+      walls: outside.rooms[i],
+      unheated: outside.unheated.has(i),
+      namedUnheated: names[i].some((n) => /GARAGE|CARPORT|ATTIC/i.test(n)),
+      ceilingFt: ceilingFromText(notesInRoom[i]),
     });
+    if (!outside.unheated.has(i) && notesInRoom[i].some((t) => /VAULT|SLOP|CATHEDRAL|BARREL|TWO.?STORY|2.?STORY/i.test(t))) {
+      unresolvedNotes.push(`${names[i].join(" / ")} has a vaulted, sloped or two-story ceiling - enter its average height on the room`);
+    }
     if (maybeSplit.has(i)) {
       const pieces = [...maybeSplit.get(i)!].map((k) => `${traced.rooms[k].areaSqft.toFixed(0)} sf`).join(" and ");
       unresolvedNotes.push(`${names[i].join(" / ")} measures ${area.toFixed(0)} sf and opens into an unnamed space of ${pieces} - check whether that is part of the same room`);

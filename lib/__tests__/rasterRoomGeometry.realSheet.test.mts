@@ -11,14 +11,36 @@
 // loosen the tolerances or edit a golden file to make it pass.
 //
 // This currently checks GEOMETRY ONLY (wall tracing, opening closure,
-// room areas/merges). Name/label verification (OCR matching against
-// the printed room names) is pending the labeling step (build-order
-// step 6) and is not covered here yet.
+// room areas/merges, and the traced-polygon area vs. raw pixel area).
+// Name/label verification (OCR matching against the printed room
+// names) is pending the labeling step (build-order step 6) and is not
+// covered here yet.
 import { describe, it, expect } from "vitest";
 import { existsSync, readFileSync } from "fs";
 import path from "node:path";
 import sharp from "sharp";
-import { findWallTone, extractWallMask, closeOpenings, traceRegions, graySelect, type Grayscale } from "../rasterRoomGeometry";
+import {
+  findWallTone,
+  extractWallMask,
+  closeOpenings,
+  traceRegions,
+  graySelect,
+  traceRegionPolygon,
+  simplifyPolygon,
+  snapRightAngles,
+  type Grayscale,
+  type PolyPoint,
+} from "../rasterRoomGeometry";
+
+function shoelace(points: PolyPoint[]): number {
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) / 2;
+}
 
 const FIXTURES = path.join(__dirname, "local-fixtures");
 
@@ -157,6 +179,27 @@ for (const fixture of SHEETS) {
         const printedEnvelope = fixture.printedEnvelopeSqft(golden);
         if (Math.abs(envelopeSqft / printedEnvelope - 1) > 0.01) {
           failures.push(`envelope ${envelopeSqft.toFixed(0)} sf vs printed ${printedEnvelope} sf (>1% off)`);
+        }
+
+        // every named room's traced polygon (simplified + right-angle
+        // snapped, as production would use it) must still report the
+        // same area as its raw pixel count - confirms step 5's polygon
+        // step doesn't quietly lose or add area on a real sheet.
+        const epsilonPx = 0.05 * S; // build-order step 5's <=0.05ft tolerance
+        for (const [label, rs] of hit) {
+          const region = regions.find((rg) => rg.label === label);
+          if (!region) continue;
+          const raw = traceRegionPolygon(labels, W, H, label);
+          if (!raw) {
+            failures.push(`${rs.map((r) => r.name).join(" + ")}: no polygon traced for a named region`);
+            continue;
+          }
+          const polygon = snapRightAngles(simplifyPolygon(raw, epsilonPx));
+          const polygonSqft = shoelace(polygon) / S / S;
+          const pixelSqft = region.pixelCount / S / S;
+          if (Math.abs(polygonSqft / pixelSqft - 1) > 0.01) {
+            failures.push(`${rs.map((r) => r.name).join(" + ")}: polygon area ${polygonSqft.toFixed(1)} sf vs pixel area ${pixelSqft.toFixed(1)} sf (>1% off)`);
+          }
         }
 
         expect(failures, failures.join("\n")).toEqual([]);

@@ -492,3 +492,166 @@ export function graySelect(gray: Grayscale, test: (v: number) => boolean): Uint8
   for (let i = 0; i < gray.data.length; i++) if (test(gray.data[i])) out[i] = 1;
   return out;
 }
+
+// --- 5. region -> polygon: trace, simplify, right-angle snap --------
+// (build-order step 5 of the 2026-12-27 FIX-ROOM-TAKEOFF workstream)
+
+export type PolyPoint = { x: number; y: number };
+
+function shoelaceArea(points: PolyPoint[]): number {
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum / 2;
+}
+
+// Traces one labeled region's boundary on the pixel GRID (corner
+// coordinates, not pixel centers - so a 1x1px region spans exactly 1
+// unit of area, matching pixelCount exactly). By construction, a
+// region traced by traceRegions can't have its own interior hole (a
+// barrier-enclosed chase, like a fireplace, is excluded from the
+// connected component during flood fill - it was never part of this
+// region's pixels), so this returns the outer boundary only: if the
+// boundary-edge graph produces more than one closed loop anyway (can
+// happen at a single-pixel diagonal "pinch" between two regions - rare
+// at this raster resolution), the largest by enclosed area is kept.
+export function traceRegionPolygon(labels: Int32Array, w: number, h: number, targetLabel: number): PolyPoint[] | null {
+  const isTarget = (x: number, y: number) => x >= 0 && x < w && y >= 0 && y < h && labels[y * w + x] === targetLabel;
+
+  // directed boundary edges, keyed by their start corner, oriented so
+  // the region is always on the left while walking start -> end - that
+  // makes each edge chainable into a loop by following where the
+  // previous edge's end starts the next one.
+  const key = (x: number, y: number) => x * (h + 1) + y;
+  const next = new Map<number, PolyPoint>();
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!isTarget(x, y)) continue;
+      if (!isTarget(x + 1, y)) next.set(key(x + 1, y), { x: x + 1, y: y + 1 });
+      if (!isTarget(x - 1, y)) next.set(key(x, y + 1), { x, y });
+      if (!isTarget(x, y + 1)) next.set(key(x + 1, y + 1), { x, y: y + 1 });
+      if (!isTarget(x, y - 1)) next.set(key(x, y), { x: x + 1, y });
+    }
+  }
+  if (next.size === 0) return null;
+
+  const visited = new Set<number>();
+  let best: PolyPoint[] | null = null;
+  let bestArea = -1;
+  for (const startKey of next.keys()) {
+    if (visited.has(startKey)) continue;
+    const loop: PolyPoint[] = [];
+    let curKey = startKey;
+    for (let guard = 0; guard <= next.size; guard++) {
+      if (visited.has(curKey)) break;
+      visited.add(curKey);
+      loop.push({ x: Math.floor(curKey / (h + 1)), y: curKey % (h + 1) });
+      const n = next.get(curKey);
+      if (!n) break;
+      const nKey = key(n.x, n.y);
+      if (nKey === startKey) break;
+      curKey = nKey;
+    }
+    if (loop.length < 4) continue;
+    const area = Math.abs(shoelaceArea(loop));
+    if (area > bestArea) {
+      bestArea = area;
+      best = loop;
+    }
+  }
+  return best;
+}
+
+function perpendicularDistance(p: PolyPoint, a: PolyPoint, b: PolyPoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+  const px = a.x + t * dx;
+  const py = a.y + t * dy;
+  return Math.hypot(p.x - px, p.y - py);
+}
+
+function douglasPeucker(points: PolyPoint[], epsilon: number): PolyPoint[] {
+  if (points.length < 3) return points;
+  let maxDist = -1;
+  let maxIdx = 0;
+  const a = points[0];
+  const b = points[points.length - 1];
+  for (let i = 1; i < points.length - 1; i++) {
+    const d = perpendicularDistance(points[i], a, b);
+    if (d > maxDist) {
+      maxDist = d;
+      maxIdx = i;
+    }
+  }
+  if (maxDist > epsilon) {
+    const left = douglasPeucker(points.slice(0, maxIdx + 1), epsilon);
+    const right = douglasPeucker(points.slice(maxIdx), epsilon);
+    return [...left.slice(0, -1), ...right];
+  }
+  return [a, b];
+}
+
+// Simplifies a CLOSED polygon loop to at most epsilonPx deviation (the
+// caller converts its own feet tolerance to px via pxPerFt - build-
+// order step 5 specifies <=0.05ft). Standard Douglas-Peucker is defined
+// on an open polyline; this adapts it to a closed loop by splitting at
+// the loop's two most distant points into two open chains, simplifying
+// each independently, then rejoining - avoids biasing the result
+// toward whichever point happens to be first in the traced array.
+export function simplifyPolygon(points: PolyPoint[], epsilonPx: number): PolyPoint[] {
+  if (points.length < 4) return points;
+  let iA = 0;
+  let iB = 0;
+  let maxDist = -1;
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      const d = Math.hypot(points[i].x - points[j].x, points[i].y - points[j].y);
+      if (d > maxDist) {
+        maxDist = d;
+        iA = i;
+        iB = j;
+      }
+    }
+  }
+  const chain1 = points.slice(iA, iB + 1);
+  const chain2 = [...points.slice(iB), ...points.slice(0, iA + 1)];
+  const s1 = douglasPeucker(chain1, epsilonPx);
+  const s2 = douglasPeucker(chain2, epsilonPx);
+  return [...s1.slice(0, -1), ...s2.slice(0, -1)];
+}
+
+// Snaps near-axis-aligned edges to exactly horizontal/vertical - real
+// architectural walls are axis-aligned, so a few degrees of slop left
+// after raster tracing/simplification is digitization noise, not real
+// geometry. Walks the loop snapping each edge in turn (each edge's end
+// point is adjusted to match its start's x or y, whichever axis it was
+// already closer to) - a simple, good-enough pass for polygons that
+// were already close to axis-aligned going in, which every polygon this
+// pipeline produces is.
+export function snapRightAngles(points: PolyPoint[], toleranceDeg = 10): PolyPoint[] {
+  const out = points.map((p) => ({ ...p }));
+  const n = out.length;
+  for (let i = 0; i < n; i++) {
+    const a = out[i];
+    const b = out[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (dx === 0 && dy === 0) continue;
+    const angleFromHoriz = Math.abs((Math.atan2(dy, dx) * 180) / Math.PI) % 90;
+    const deviation = Math.min(angleFromHoriz, 90 - angleFromHoriz);
+    if (deviation > toleranceDeg) continue;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      out[(i + 1) % n] = { x: b.x, y: a.y };
+    } else {
+      out[(i + 1) % n] = { x: a.x, y: b.y };
+    }
+  }
+  return out;
+}

@@ -76,14 +76,21 @@ function buildTwoRoomFixture(): { parsed: ParsedPage; textRuns: TextRun[] } {
 }
 
 function mockOcr(labels: Record<string, string>) {
+  // Nearest-key match (not first-within-radius): fixtures with several
+  // labels close together (a real room name plus nearby dimension-
+  // string/tag noise, all within the same 0.05 fuzzy radius of each
+  // other) need the CLOSEST key to win, not whichever key happens to be
+  // declared first in the object.
   return async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
     const cx = (crop.x0 + crop.x1) / 2;
     const cy = (crop.y0 + crop.y1) / 2;
+    let best: { text: string; dist: number } | null = null;
     for (const [key, text] of Object.entries(labels)) {
       const [kx, ky] = key.split(",").map(Number);
-      if (Math.abs(cx - kx) < 0.05 && Math.abs(cy - ky) < 0.05) return text;
+      const dist = Math.hypot(cx - kx, cy - ky);
+      if (dist < 0.05 && (!best || dist < best.dist)) best = { text, dist };
     }
-    return "";
+    return best?.text ?? "";
   };
 }
 
@@ -159,7 +166,7 @@ describe("runRoomGeometryStage - two-room fixture (real geometry, not mocked)", 
     const result = await runRoomGeometryStage({ parsed, textRuns, agreedRatioFeetPerPoint: AGREED_RATIO, ocr });
     expect(result.rooms).toHaveLength(1);
     expect(result.rooms[0].name).toBe("Bedroom #2");
-    expect(result.unresolvedNotes.some((n) => n.includes("OCR could not read it"))).toBe(true);
+    expect(result.unresolvedNotes.some((n) => n.includes("none OCR'd to a real room name"))).toBe(true);
   });
 
   it("measures a plausible wall thickness from the double-line pairing", async () => {
@@ -177,25 +184,33 @@ describe("runRoomGeometryStage - two-room fixture (real geometry, not mocked)", 
   });
 
   // Real-sheet regression (docs/extraction-benchmark-results.md,
-  // Schneider): a room with several nearby small dimension-string-sized
-  // text runs (its OWN real name is wide; the stray runs are narrow,
-  // mimicking "16'-0"", "2'-6"", a sheet-detail tag) must NOT get
-  // treated as a 4-label compound region and split 4 ways - the
-  // filterRegionLabelRuns step in runRoomGeometryStage must narrow
-  // these down to the one real name before the 1-vs-split decision.
-  it("does not split a room over nearby dimension-string-sized text (over-segmentation fix)", async () => {
+  // Schneider): a room with several nearby dimension-string/sheet-detail-
+  // tag text runs must NOT get treated as a 4-label compound region and
+  // split 4 ways. Every raw candidate gets OCR'd (an earlier, REMOVED
+  // fix tried to geometrically pre-filter these before OCR by size, but
+  // that silently discarded real-but-short room names sharing a region
+  // with a longer one - a worse bug, found on real data); the fix is
+  // looksLikeRealRoomName filtering the OCR'd TEXT afterward - a pure
+  // dimension string or a sheet-detail tag never has a real word in it.
+  it("does not split a room over nearby dimension-string/detail-tag noise (over-segmentation fix)", async () => {
     const { parsed, textRuns } = buildTwoRoomFixture();
     const clutteredTextRuns: TextRun[] = [
       ...textRuns,
-      // three small, narrow "dimension string" runs near room 1's real
-      // label (0.3, 0.3) - same segCount as the real labels (the mock
-      // run() helper always uses 20) but much narrower bbox, so
-      // width*segCount scores them far below the real wide label.
+      // three stray runs near room 1's real label (0.3, 0.3) - geometric
+      // size no longer matters, only what they OCR to (set via mockOcr
+      // below) - mimicking a dimension string, another dimension string,
+      // and a sheet-detail reference tag.
       run(0.3, 0.33, { x0: 0.295, y0: 0.325, x1: 0.305, y1: 0.335 }),
       run(0.32, 0.27, { x0: 0.315, y0: 0.265, x1: 0.325, y1: 0.275 }),
       run(0.28, 0.27, { x0: 0.275, y0: 0.265, x1: 0.285, y1: 0.275 }),
     ];
-    const ocr = mockOcr({ "0.3,0.3": "Bedroom #2", "0.7,0.3": "BATHROOM #2" });
+    const ocr = mockOcr({
+      "0.3,0.3": "Bedroom #2",
+      "0.7,0.3": "BATHROOM #2",
+      "0.3,0.33": "16'-0\"",
+      "0.32,0.27": "2'-6\"",
+      "0.28,0.27": "6A/A8.0",
+    });
     const result = await runRoomGeometryStage({
       parsed,
       textRuns: clutteredTextRuns,
@@ -208,5 +223,78 @@ describe("runRoomGeometryStage - two-room fixture (real geometry, not mocked)", 
     expect(names).toEqual(["BATHROOM #2", "Bedroom #2"]);
     const bedroom = result.rooms.find((r) => r.name === "Bedroom #2")!;
     expect(bedroom.sourceRegionLabelCount).toBe(1);
+  });
+
+  // The failure mode the removed geometric pre-filter actually caused on
+  // real data: a legitimately SHORT real room name sharing a region with
+  // a longer one must still survive and cause a real split, not get
+  // discarded for scoring lower than its neighbor.
+  it("keeps a short real room name alongside a longer one in the same open region (regression for the 478 sqft merged-room bug)", async () => {
+    const { parsed, textRuns } = buildTwoRoomFixture();
+    const clutteredTextRuns: TextRun[] = [
+      ...textRuns,
+      // a short, real second room name sharing room 1's region - must
+      // NOT be discarded just because "Bedroom #2" is a longer run.
+      run(0.33, 0.33, { x0: 0.325, y0: 0.325, x1: 0.335, y1: 0.335 }),
+    ];
+    const ocr = mockOcr({ "0.3,0.3": "Bedroom #2", "0.7,0.3": "BATHROOM #2", "0.33,0.33": "Den" });
+    const result = await runRoomGeometryStage({
+      parsed,
+      textRuns: clutteredTextRuns,
+      agreedRatioFeetPerPoint: AGREED_RATIO,
+      ocr,
+    });
+
+    const names = result.rooms.map((r) => r.name).sort();
+    expect(names).toContain("Den");
+    expect(names).toContain("Bedroom #2");
+  });
+
+  // Real-sheet regression: the text filter's first version accepted
+  // anything containing a single letter, so grid/compass references
+  // ("N", "A", "D", "E", "F") and bare drafting abbreviations ("CLG")
+  // OCR'd on their own were wrongly treated as additional real room
+  // names and the region got split around them - not what Stage 6's
+  // "possible merge" split is for.
+  it("rejects single-letter grid references and bare drafting abbreviations as room names", async () => {
+    const { parsed, textRuns } = buildTwoRoomFixture();
+    const clutteredTextRuns: TextRun[] = [
+      ...textRuns,
+      run(0.33, 0.33, { x0: 0.325, y0: 0.325, x1: 0.335, y1: 0.335 }),
+      run(0.34, 0.34, { x0: 0.335, y0: 0.335, x1: 0.345, y1: 0.345 }),
+    ];
+    const ocr = mockOcr({
+      "0.3,0.3": "Bedroom #2",
+      "0.7,0.3": "BATHROOM #2",
+      "0.33,0.33": "N", // a grid/compass reference, not a room
+      "0.34,0.34": "10'-0\" CLG.", // a ceiling callout with no room name attached
+    });
+    const result = await runRoomGeometryStage({ parsed, textRuns: clutteredTextRuns, agreedRatioFeetPerPoint: AGREED_RATIO, ocr });
+
+    expect(result.rooms).toHaveLength(2);
+    const names = result.rooms.map((r) => r.name).sort();
+    expect(names).toEqual(["BATHROOM #2", "Bedroom #2"]);
+  });
+
+  // Real-sheet regression: multiple raw candidates near the SAME printed
+  // text (their padded crops overlap enough to each read the whole
+  // label) all OCR to the identical string - without de-duplication,
+  // the one real room name printed once was counted as 2+ labels and
+  // the room got needlessly split into slivers of itself.
+  it("does not split a room when multiple nearby candidates OCR to the identical text", async () => {
+    const { parsed, textRuns } = buildTwoRoomFixture();
+    const clutteredTextRuns: TextRun[] = [
+      ...textRuns,
+      // a second raw candidate near room 1's label whose padded crop
+      // happens to re-read the same physical "Bedroom #2" text.
+      run(0.31, 0.31, { x0: 0.305, y0: 0.305, x1: 0.315, y1: 0.315 }),
+    ];
+    const ocr = mockOcr({ "0.3,0.3": "Bedroom #2", "0.7,0.3": "BATHROOM #2", "0.31,0.31": "Bedroom #2" });
+    const result = await runRoomGeometryStage({ parsed, textRuns: clutteredTextRuns, agreedRatioFeetPerPoint: AGREED_RATIO, ocr });
+
+    expect(result.rooms).toHaveLength(2);
+    const bedroom = result.rooms.find((r) => r.name === "Bedroom #2")!;
+    expect(bedroom.sourceRegionLabelCount).toBe(1);
+    expect(bedroom.confidence).toBe(0.9);
   });
 });

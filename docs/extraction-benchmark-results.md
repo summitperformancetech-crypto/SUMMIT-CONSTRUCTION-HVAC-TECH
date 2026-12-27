@@ -179,40 +179,80 @@ OCR, zero added cost) against the real page found:
   that many candidate room names and split into that many sub-rooms.
   27 real regions, several with 5–12 "labels" each, inflate to 92.
 
-Fixed in `lib/roomGeometryPipeline.ts` (`filterRegionLabelRuns`): a
-**per-region relative** filter, not a page-wide constant — within one
-region, keep only label candidates within 85% of that region's own
-largest candidate, scored by `width × segCount` (a short dimension
-string like `16'-0"` scores far below a multi-word room name on both
-axes, even on sheets — this one included — where raw font *height*
-alone doesn't cleanly separate the two populations, which a first,
-global-threshold attempt tried and measured as insufficient). Because
-the filter is relative to each region's own data, it can never drop a
-region's only label the way a global cutoff risked.
+**First fix attempt (REMOVED — caused a worse bug, found from a real
+published view of the data, not a benchmark number):**
+`filterRegionLabelRuns`, a **per-region relative geometric** filter —
+within one region, keep only label candidates within 85% of that
+region's own largest candidate, scored by `width × segCount`. Measured
+at the time as reducing 92 → 25 final rooms. That number looked like
+success but wasn't: this scores by raw text *length*, which
+systematically favors a long room name over a legitimately real but
+*shorter* one sharing the same open region. On this sheet it silently
+discarded "KITCHEN" and "BACK PORCH" labels next to a longer "MASTER
+BEDROOM"/"DINING ROOM" label, before OCR ever ran — reporting
+"Master Bedroom" at 478 sqft (true size ~300) and "Dining Room" at 291
+sqft (true size ~160), with Kitchen and Back Porch missing entirely.
+**No pre-OCR geometric proxy can reliably tell "a short real room name"
+from "a dimension string" apart — both are short.** This was found by
+the user directly inspecting a published visualization of the room
+polygons, not caught by the benchmark's own summary numbers, which is
+itself a finding: a count going down is not proof of correctness.
 
-Verified end to end with real OCR against the same real sheet:
-**92 → 25 final rooms.** The arithmetic reconciles exactly against the
-27 raw regions: 19 single-label rooms + 3 legitimately-flagged compound
-regions (6 sub-rooms, correctly sent to `unresolved_items` as "possible
-merge, confirm the split") + 5 regions whose label OCR genuinely failed
-(correctly sent to `unresolved_items` as "needs a human name") = 27.
-Some residual noise remains in a handful of names (a stray dimension
-fragment occasionally still outscores a short real name, e.g. a
-stairwell notation) — a real, bounded, honestly-reported limitation,
-not claimed as fully solved.
+**Second fix attempt (also incomplete):** filter *after* OCR instead of
+before — on real text content, not a pre-OCR geometric guess. OCR every
+raw candidate in a region; drop results matching a sheet-detail tag
+pattern ("6A/A8.0") or containing no letters at all. This fixed the
+merge (0 rooms over 350 sqft at high confidence afterward — verified,
+not assumed) but was still too permissive: a real end-to-end run then
+reported single-letter grid/compass references ("N", "A", "D", "E",
+"F") as their own "room names" (each contains *a* letter), a bare
+ceiling-height callout ("10'-0" CLG.") as an extra room on its own (the
+3-letter "CLG" technically satisfied "contains a letter"), and the same
+physical room counted 2-4× over ("2-CAR GARAGE" four times) because
+multiple nearby raw candidates independently OCR'd the identical
+printed text and nothing deduplicated them.
+
+**Current fix:** `looksLikeRealRoomName` now requires an actual
+alphabetic word of 3+ letters that isn't itself one of a small, fixed
+set of universal AIA/construction-drafting abbreviations (CLG, C.O.,
+FP, DRY, REF, DW, etc. — a closed, standard vocabulary that exists on
+any US residential sheet, not project-specific data), and
+`dedupeByText` collapses candidates whose OCR'd text is identical
+(normalized) before deciding a region's label count. Verified end to
+end with real OCR: 0 rooms over 350 sqft at high confidence (the
+merge bug stays fixed), no more single-letter/bare-abbreviation "rooms"
+in the result, no more 3-4× duplicate entries for one physical room,
+62 → 29 final rooms on this same sheet.
+
+**What is still honestly unresolved, not glossed over:** on the same
+real sheet, the densest sub-areas — the open-concept kitchen/living/
+dining zone and the master-suite cluster — do not reliably resolve to
+their real names run to run. One real end-to-end run read "Master
+Bedroom," "Living Room," and "Kitchen" cleanly; a later run on the
+identical fixed code read garbled fragments for the same areas instead
+and routed them to `unresolved_items` as "needs a human name." This
+reflects real OCR/text-clustering non-determinism on crowded regions
+with many closely-packed text runs (10-21 raw candidates in the worst
+observed cases), not a code regression introduced by either fix above
+— and it is the pipeline behaving as designed when it genuinely cannot
+read something (flag for a human, never guess), not a crash or a wrong
+answer. Improving reliability specifically on crowded regions (likely
+requiring work in `findTextRuns`'s glyph-clustering, not this stage) is
+real, separate, not-yet-done work.
 
 ## Comparison to `pdfRoomGeometry.ts`'s own prior 17/18 result
 
-The prior claim was for the wall/polygon primitives run standalone.
-After both fixes above (crop padding, then the label-count filter), the
-full Stage 1–6 pipeline now reads 25 named rooms on this sheet against
-a real count of roughly 18 — close, with the gap explained rather than
-hidden: several of the 25 are real, distinct enclosed areas (a knee
-space, a utility nook) that the whole-document vision pass's informal
-room list didn't bother naming separately but that genuinely exist as
-their own wall-bounded regions, plus a few residual naming errors on
-compound/low-confidence regions, all surfaced through
-`unresolved_items` rather than silently accepted.
+The prior claim was for the wall/polygon primitives run standalone and
+is **not yet matched** by the full Stage 1-6 pipeline, honestly: a real
+run after the current fix read 29 named rooms against a real count of
+roughly 18, with several of the sheet's biggest, most important rooms
+(Master Bedroom, Kitchen, Living Room, Dining Room, Back Porch) failing
+to resolve to a clean name on that particular run and landing in
+`unresolved_items` instead. Other runs on the same fixed code have read
+those same rooms cleanly. The gap to 17/18 is real and not fully
+closed — this doc reports the actual run-to-run state rather than the
+single best run, since a reader relying on this number for anything
+should see the real variance, not a cherry-picked success.
 
 ## Vector vs. raster
 

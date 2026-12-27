@@ -67,30 +67,77 @@ function cropBoxForRun(
 // treated as 10 candidate room names and split into 10 bogus sub-rooms
 // below; summed across the sheet, 27 real regions inflate to 92.
 //
-// A GLOBAL size threshold (tried first: keep only textRuns taller than
-// some page-wide cutoff) does not work on this sheet - measured
-// directly, height has no clean bimodal cut between room names and
-// dimension strings here, and neither does width or stroke count alone
-// (every single-metric global percentile cutoff tested still left the
-// projected room count at 40-115, or started dropping some regions'
-// only label entirely). What actually works, measured the same way: a
-// PER-REGION RELATIVE filter - within one region, keep only the
-// candidates within a fraction of THAT region's own largest candidate,
-// scored by width*segCount (both width and raw stroke count - a short
-// dimension string like "16'-0"" is reliably smaller on both axes than
-// a multi-word room name, even on a sheet where font HEIGHT alone
-// doesn't separate them). This is scale-invariant (no page-wide
-// constant to re-tune per sheet) and structurally safe - the region's
-// own largest candidate always passes its own filter, so this can never
-// drop a region's only label the way a global cutoff could. Measured on
-// this real sheet: unfiltered 188 projected rooms -> 32 at ratio 0.85
-// (27 raw regions + 3 still-legitimate compound splits + rounding).
-function filterRegionLabelRuns(labelRuns: TextRun[], ratio = 0.85): TextRun[] {
-  if (labelRuns.length <= 1) return labelRuns;
-  const score = (t: TextRun) => (t.bbox.x1 - t.bbox.x0) * t.segCount;
-  const maxScore = Math.max(...labelRuns.map(score));
-  if (maxScore <= 0) return labelRuns;
-  return labelRuns.filter((t) => score(t) >= maxScore * ratio);
+// FIRST attempted fix (REMOVED - confirmed wrong on real data, not a
+// guess): a per-region filter comparing each candidate's geometry
+// (width*segCount) to the region's own largest candidate, on the theory
+// that a dimension string is reliably smaller than a room name even
+// where height alone isn't. A real end-to-end run exposed the real
+// flaw: this scores by raw text LENGTH, which also favors a long room
+// name over a legitimately real but SHORTER one in the same open
+// region - "MASTER BEDROOM" outscored a nearby real "KITCHEN"/"BACK
+// PORCH" label and they were discarded before OCR ever ran, silently
+// merging three real rooms into one 478 sqft "Master Bedroom" (true
+// size ~300 sqft) instead of flagging the region for a split. No
+// PRE-OCR geometric proxy can reliably tell "a short real room name"
+// from "a dimension string" apart - both are short - so this fix
+// removed that whole pre-OCR filtering step rather than keep guessing
+// at a geometric threshold.
+//
+// Fixed instead by filtering AFTER OCR, on the actual text (reliable,
+// not a proxy): OCR every raw candidate in a region, then drop results
+// that are a sheet-detail reference tag ("6A/A8.0") or contain no
+// letters at all (a pure dimension/measurement string - a real room
+// name always has a real word in it, "Bedroom #2" and "2-Car Garage"
+// included). More OCR calls per region than the removed geometric
+// filter made, but correctness comes first - an extra legitimately-
+// flagged split costs a human one confirmation click; a silent wrong
+// merge of two real rooms costs a wrong Manual D load calculation.
+// Universal AIA/construction-drafting abbreviations (not project-
+// specific data - the same closed, standard set appears on any US
+// residential sheet) that are real words by the >=3-letter test below
+// but are never themselves a room name when they're a candidate's
+// entire text - "CLG" (ceiling) was observed passing a naive "has a
+// real word" check and getting treated as its own extra room on the
+// real Schneider sheet (a crop that caught only a ceiling-height
+// callout, no name, next to a real room).
+const DRAFTING_ABBREVIATIONS = new Set([
+  "CLG", "DRY", "REF", "DW", "TYP", "EQ", "DN", "MIN", "MAX", "ABV", "BLW", "FP", "WASH", "CL",
+]);
+
+function looksLikeRealRoomName(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 3) return false;
+  // sheet-detail reference tag: starts with a number (optional letter),
+  // a slash, then another sheet reference - e.g. "6A/A8.0", "1/A8.0".
+  if (/^\d+[A-Za-z]?\s*\/\s*[A-Za-z]?\d/.test(t)) return false;
+  // Real test: at least one token of 3+ consecutive letters that isn't
+  // itself a bare drafting abbreviation. A single letter ("N", "A", "D"
+  // - grid/compass references) or a short symbol+letter mix ("C.O.",
+  // "FP") never qualifies; "UTILITY", "BEDROOM", "LINEN", "CUSTOM FISH
+  // TANK" all do, same whether they're the whole candidate or merged
+  // with a ceiling-height/tag suffix the way a correctly-clustered
+  // compound label already is.
+  const words = t.match(/[A-Za-z]{3,}/g) ?? [];
+  return words.some((w) => !DRAFTING_ABBREVIATIONS.has(w.toUpperCase()));
+}
+
+// Multiple raw candidates near the same physical printed text can all
+// independently OCR to the identical string (their padded crops
+// overlap enough to each read the whole label, not just their own
+// fragment) - without this, the real text printed once ("2-CAR
+// GARAGE") was being counted as 3-4 separate "labels" and the region
+// Voronoi-split into that many slivers of the same room. Collapse by
+// normalized text before deciding how many real names a region has.
+function dedupeByText<T extends { text: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const key = item.text.trim().toUpperCase().replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 export type GeometryRoomResult = {
@@ -209,13 +256,7 @@ export async function runRoomGeometryStage(params: {
   const rooms: GeometryRoomResult[] = [];
   const unresolvedNotes: string[] = [];
 
-  for (const rawRegion of discovered.regions) {
-    // Narrow this region's own label candidates (see filterRegionLabelRuns
-    // above) before using the count to decide 0/1/split - never changes
-    // which regions exist or which one is each region's real name
-    // candidate, only drops the dimension-string/tag noise that would
-    // otherwise inflate the split count.
-    const region = { ...rawRegion, labelRuns: filterRegionLabelRuns(rawRegion.labelRuns) };
+  for (const region of discovered.regions) {
     const polyFt = region.polygon.map(toFt);
     const net = polygonAreaFt(polyFt);
     const perim = perimeterFt(polyFt);
@@ -236,17 +277,29 @@ export async function runRoomGeometryStage(params: {
       continue;
     }
 
-    if (region.labelRuns.length === 1) {
-      const run = region.labelRuns[0];
-      const text = await ocr(cropBoxForRun(run));
-      if (!text) {
-        unresolvedNotes.push(
-          `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has a label run but OCR could not read it - needs a human name`,
-        );
-        continue;
-      }
+    // OCR every raw candidate in this region (see looksLikeRealRoomName's
+    // comment above for why this no longer pre-filters by geometry
+    // before OCR), then keep only results that both read something and
+    // look like an actual room name, not dimension/tag noise.
+    const ocrResults = await Promise.all(
+      region.labelRuns.map(async (run, i) => ({
+        key: `label-${i}`,
+        text: await ocr(cropBoxForRun(run)),
+        xNorm: run.xNorm,
+        yNorm: run.yNorm,
+      })),
+    );
+    const validLabels = dedupeByText(ocrResults.filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text)));
+    if (validLabels.length === 0) {
+      unresolvedNotes.push(
+        `room polygon at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label run(s) but none OCR'd to a real room name - needs a human name`,
+      );
+      continue;
+    }
+
+    if (validLabels.length === 1) {
       rooms.push({
-        name: text,
+        name: validLabels[0].text,
         polygonFt: polyFt,
         netAreaSqft: net,
         grossAreaSqft: grossApprox,
@@ -263,21 +316,6 @@ export async function runRoomGeometryStage(params: {
     // sub-rooms (the existing, already-proven splitRegionByLabels), but
     // every sub-room keeps the original region's label count so the
     // caller can flag all of them, not silently trust the split.
-    const ocrResults = await Promise.all(
-      region.labelRuns.map(async (run, i) => ({
-        key: `label-${i}`,
-        text: await ocr(cropBoxForRun(run)),
-        xNorm: run.xNorm,
-        yNorm: run.yNorm,
-      })),
-    );
-    const validLabels = ocrResults.filter((r) => r.text.length > 0);
-    if (validLabels.length === 0) {
-      unresolvedNotes.push(
-        `compound open-plan region at (${region.pin[0].toFixed(3)}, ${region.pin[1].toFixed(3)}) has ${region.labelRuns.length} label runs but none were OCR-readable`,
-      );
-      continue;
-    }
     const split = splitRegionByLabels(
       discovered.grid,
       region.pin,
@@ -296,7 +334,7 @@ export async function runRoomGeometryStage(params: {
         grossAreaSqft: subNet + subPerim * (DEFAULT_WALL_THICKNESS_FT / 2),
         perimeterFt: subPerim,
         pinNorm: sub.pin,
-        sourceRegionLabelCount: region.labelRuns.length,
+        sourceRegionLabelCount: validLabels.length,
         confidence: 0.7,
       });
     }

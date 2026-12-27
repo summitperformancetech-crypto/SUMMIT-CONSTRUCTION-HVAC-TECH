@@ -133,25 +133,52 @@ export async function openPdfPageCropRenderer(
   await new Promise((resolve) => setTimeout(resolve, 1200));
 
   let closed = false;
+  // Stage 3-6 OCRs several label candidates in one region via
+  // Promise.all - concurrent calls into renderCrop below, all sharing
+  // this ONE page. Diagnosed 2026-12-27 against a real sheet: without
+  // this queue, concurrent page.screenshot() calls on the same
+  // Puppeteer Page raced (CDP's Page.captureScreenshot is not safe to
+  // call many-at-once on one session) and silently returned wrong/
+  // corrupted crops for MANY regions at once, including ones that had
+  // always read correctly before (area reconciliation against this
+  // sheet's own printed totals dropped from Garage 99%/A-C 46% to
+  // Garage 0%/A-C 29% with this bug present - worse than having no fix
+  // at all, not just "didn't help"). The one-browser-per-crop version
+  // never had this hazard because each concurrent call got its own
+  // isolated page; reusing one page for real reintroduced it. Queue
+  // every renderCrop call onto a single chain so only one
+  // page.screenshot() is ever in flight at a time - still far cheaper
+  // than relaunching a browser, since navigation/the 1200ms wait still
+  // happen only once per sheet, not once per crop.
+  let queue: Promise<unknown> = Promise.resolve();
+  function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const result = queue.then(fn, fn);
+    queue = result.catch(() => {});
+    return result;
+  }
+
   return {
-    async renderCrop(bboxNorm, cropOpts = {}) {
-      if (closed) throw new Error("renderCrop called after close() on this PdfPageCropRenderer");
-      const pad = cropOpts.padNorm ?? 0.02;
-      const clipX0 = Math.max(0, (bboxNorm.x0 - pad) * viewportWidth);
-      const clipY0 = Math.max(0, (bboxNorm.y0 - pad) * viewportHeight);
-      const clipX1 = Math.min(viewportWidth, (bboxNorm.x1 + pad) * viewportWidth);
-      const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
-      const clipWidth = Math.max(1, clipX1 - clipX0);
-      const clipHeight = Math.max(1, clipY1 - clipY0);
-      const screenshotBase64 = await page.screenshot({
-        encoding: "base64",
-        clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+    renderCrop(bboxNorm, cropOpts = {}) {
+      return enqueue(async () => {
+        if (closed) throw new Error("renderCrop called after close() on this PdfPageCropRenderer");
+        const pad = cropOpts.padNorm ?? 0.02;
+        const clipX0 = Math.max(0, (bboxNorm.x0 - pad) * viewportWidth);
+        const clipY0 = Math.max(0, (bboxNorm.y0 - pad) * viewportHeight);
+        const clipX1 = Math.min(viewportWidth, (bboxNorm.x1 + pad) * viewportWidth);
+        const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
+        const clipWidth = Math.max(1, clipX1 - clipX0);
+        const clipHeight = Math.max(1, clipY1 - clipY0);
+        const screenshotBase64 = await page.screenshot({
+          encoding: "base64",
+          clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+        });
+        return `data:image/png;base64,${screenshotBase64}`;
       });
-      return `data:image/png;base64,${screenshotBase64}`;
     },
     async close() {
       if (closed) return;
       closed = true;
+      await queue.catch(() => {});
       await browser.close().catch(() => {});
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     },

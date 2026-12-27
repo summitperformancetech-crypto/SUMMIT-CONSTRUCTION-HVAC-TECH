@@ -38,6 +38,7 @@ import {
   type PolyPoint,
 } from "./rasterRoomGeometry";
 import { labelRasterRegions, type RasterLabelingResult } from "./rasterRoomLabeling";
+import { findPrintedAreaTotals, checkConditionedAreaAgainstSheetTotal, applySheetTotalConfidence } from "./sheetTotalCheck";
 
 export async function tryRasterRoomGeometry(params: {
   fileBuffer: Buffer;
@@ -87,7 +88,7 @@ export async function tryRasterRoomGeometry(params: {
     );
   }
 
-  return labelRasterRegions({
+  const labeled = await labelRasterRegions({
     regions,
     outsideLabel,
     polygonsFt,
@@ -98,4 +99,15 @@ export async function tryRasterRoomGeometry(params: {
     ocr,
     wholeDocumentRoomNames,
   });
+
+  // Build-order step 7: "confirmed" only when the sheet's own printed
+  // area total agrees too, not a flat confidence constant - see
+  // lib/sheetTotalCheck.ts's own header comment for the full gating
+  // logic and why it only ever touches `confidence`/notes, never the
+  // measured geometry itself.
+  const printedTotals = await findPrintedAreaTotals(textRuns, ocr);
+  const sheetCheck = checkConditionedAreaAgainstSheetTotal(labeled.rooms, printedTotals);
+  const { rooms, notes } = applySheetTotalConfidence(labeled.rooms, sheetCheck);
+
+  return { rooms, unresolvedNotes: [...labeled.unresolvedNotes, ...notes] };
 }

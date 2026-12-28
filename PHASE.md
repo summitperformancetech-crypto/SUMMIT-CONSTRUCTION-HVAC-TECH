@@ -7,6 +7,13 @@ Summit Construction Technology & Restoration Group — Summit HVAC platform
 Phase number: 8 — Strict in-order pipeline + full auto-propose/review (residential). Started 2026-09-01.
 Phase name: Fix the order of operations. One guided stepper, every stage gated on the previous stage's exit gate, one human orientation confirmation, everything else an AI proposal the technician Accepts or Overrides, an explicit Finalize as the only snapshot-freeze path.
 
+## Next Work: Takeoff and Estimating
+Run in order from `docs/takeoff-standard/prompts/`, one fresh session each. Finish, test and commit each before starting the next.
+1. `01-floor-plan-extraction.md`: built on `fix-room-takeoff`, not merged to `main`. Vector wall tracing (`lib/vectorWallGeometry.ts`) in progress as of 2026-12-27.
+2. `02-takeoff-conditions.md`: not started.
+3. `03-takeoff-packet.md`: not started.
+4. `04-estimating-system.md`: not started.
+
 ## Phase Objective
 User halted all feature work for a forensic audit of Summit's *actual* order of operations (`PIPELINE-SEQUENCE-AUDIT.md`), which found: orientation confirmation built twice (S3 gate + S7b section), the first report of *any* type silently freezing a snapshot while only `summit_standard` was gated, `/api/reports/revise` freezing a new version with no gate, a one-shot readiness checklist that goes stale in-session, sections that don't communicate, and steps that unlock on a prerequisite being *started* rather than *complete*. User then asked for a full fix ("fix it all... DONT GIVE ME A PRODUCT WITH IT INCOMPLETE") with four decisions locked: **guided stepper**, **full auto-propose + review**, **explicit Finalize action**, **residential only**. Implementation prompt: `FIX-PIPELINE-PROMPT.md`. Canonical spec: `SUMMIT-BUILD-SEQUENCE.md`.
 

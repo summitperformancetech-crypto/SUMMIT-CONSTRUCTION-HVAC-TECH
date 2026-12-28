@@ -39,6 +39,10 @@ Active production build, not a prototype. The calculation engines are genuinely 
 
 See `SESSION-PROGRESS.md` for the detailed session-by-session build log, `REFERENCE-DOCS/SUMMIT-REPORT-STANDARD.md` for the report-format specification, and `SUMMIT-BUILD-SEQUENCE.md` for the canonical residential pipeline spec (the strict in-order 13-stage guided flow — `lib/pipeline.ts` is its executable form; the two must not drift).
 
+## Takeoff and Estimating Standard
+
+`docs/takeoff-standard/` is the minimum standard for every takeoff, packet and estimate Summit produces. Read `docs/takeoff-standard/START-HERE.md` before changing any extraction, takeoff, packet or estimating code. `SUMMIT-TAKEOFF-OUTPUT-STANDARD.md` holds the rules, and `estimating/ESTIMATING-REQUIREMENTS.md` says which estimating features belong here and which belong in Summit Precon.
+
 ## Development Protocol
 
 The repository is permanent project memory; a Claude conversation is temporary working context. `PHASE.md` (repo root) is the live tracker for the current phase — read it first in any new session. `SESSION-PROGRESS.md` is the detailed chronological history; this file is the stable overview. Don't create parallel memory files (PROJECT_STATUS.md, DECISIONS.md, etc.) — extend these three instead.

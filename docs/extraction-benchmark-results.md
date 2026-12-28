@@ -532,6 +532,77 @@ Flagged for a person, not guessed: hall closet 14.7 sf (its only label is "LINEN
 
 **Known limitation, not fixed:** the sheet-total check compares the summed room interiors with the sheet's printed "A/C" figure, which is measured to the outside of framing. Even the golden rooms sum to 2,142.8 sf against the printed 2,350 sf (8.8% under), so the check can never pass on this sheet and every room stays "needs confirmation". Comparing like with like needs the outer building outline, which is not built yet.
 
+## 2026-12-28 — True-vector room geometry (`lib/vectorWallGeometry.ts`), not yet wired in
+
+Per the Summit Takeoff Output Standard's Rule 1 ("Trace, never paint"), a
+room-geometry path that reads the PDF's own content stream and never
+rasterizes. Walls are the gray (`#a4a4a4`) **fill rings exactly as drawn**;
+every black line is only **evidence** for closing an opening (door leaf at
+a jamb, dashed header, glass/door lines spanning the gap) - a port of the
+raster module's `closeOpenings` rules, plus two vector-only rules: a
+**stair edge** (≥3 evenly spaced treads, 0.7–1.1ft apart, spanning the gap)
+and **square columns run both ways** (porch beams). Junction gaps (measured:
+nearly all 0 or under 0.1ft) are sealed with a 0.1ft morphological close in
+vector space. Unions use `clipper-lib`; `polygon-clipping` crashed on this
+geometry through six mitigations (see the module header for the full
+record of dead ends, including the wrong "black double lines are walls"
+theory, which put Master Bath at 81% of golden).
+
+Scored against the same golden files and the same bar as the raster
+real-sheet test (`lib/__tests__/vectorWallGeometry.realSheet.test.mts`):
+every graded room within 5%/1sf, no undocumented merge, nothing merged with
+outside, and the house+garage envelope within 1% of the printed total.
+
+**A3.0** (scale 1/18 ft/pt = printed 1/4" = 1'-0"):
+
+| Room | Golden (sf) | Raster (sf) | Vector (sf) | Vector diff |
+|---|---|---|---|---|
+| 2-Car Garage | 530.7 | 531.2 | 530.9 | +0.0% |
+| Living Room | 369.8 | 379.7 | 379.2 | +2.5% |
+| Kitchen + Dining Room (open plan) | 348.8 | 349.2 | 349.0 | +0.1% |
+| Master Bedroom | 225.5 | 226.0 | 225.9 | +0.2% |
+| Hallway | 192.9 | 194.1 | 193.3 | +0.2% |
+| Master Bathroom | 153.2 | 153.8 | 153.0 | -0.1% |
+| Master Closet | 134.9 | 135.4 | 135.2 | +0.2% |
+| Bedroom #2 | 131.5 | 131.5 | 131.3 | -0.2% |
+| Study | 102.4 | 102.9 | 102.8 | +0.3% |
+| Foyer | 99.5 | 99.6 | 99.4 | -0.1% |
+| Stairs | 91.9 | 92.6 | 92.5 | +0.7% |
+| Utility Room | 82.9 | 83.7 | 83.3 | +0.5% |
+| Bathroom #2 | 65.3 | 65.9 | 65.8 | +0.7% |
+| Pantry | 57.9 | 58.4 | 58.1 | +0.4% |
+| Mud Room | 43.8 | 44.1 | 43.9 | +0.2% |
+| Master Toilet Room | 17.2 | 17.4 | 17.1 | -0.4% |
+| Hall Closet | 14.0 | 14.7 | 14.3 | +2.0% |
+| Bedroom #2 Closet | 11.3 | 11.4 | 11.3 | +0.1% |
+
+House + garage envelope: **2,902.1 sf** vs printed 2,903 sf (-0.03%).
+Living Room is +2.5% in both pipelines: golden excludes the fireplace
+chase, which neither traces as wall.
+
+**A3.1** - all 13 golden rooms within 5% (12 of 13 within 1.7%):
+Bedroom #5 105.0/105, Bedroom #4 123.5/123.5, Bedroom #3 120.0/120, their
+closets 11.3/11.2, 11.3/11.2, 12.2/12.2, Bathroom #3 45.0/45, both vanities
+20.0/20, Bathroom #4 45.0/45, Upstairs Hall 104.2/108 (-3.5%), Stairs
+(upper) 82.9/81.5 (+1.7%), Unfinished Attic 240.4/240.4. Envelope
+**1,027.0 sf** vs printed outside-of-framing 1,027 sf.
+
+**Porches now enclose but are not graded** (same exclusion as the raster
+test): beam lines close as headers, so the region is measured to the beam,
+while golden measures to the solid slab-edge line ~0.46ft outside it.
+Back 317.5/342.9 (-7.4%), Front 138.1/159 (-13.1%), Side 29.7/35 (-15.1%).
+Moving a porch's boundary out to its slab line is open work.
+
+**Not done yet:** wiring into `app/api/drawings/extract/route.ts` (raster
+remains the production path), room naming, and the sheet-total check. The
+traced outline already yields the envelope the sheet-total check needs.
+
+Verification (2026-12-28): `tsc --noEmit` 0 errors; eslint 0 problems on
+the new files; `vitest run` 47 files / 690 tests passed (one unrelated
+in-progress paid-API diagnostic from a parallel session excluded).
+`next build` not run - nothing imports this module yet, and a parallel
+session was using `.next/` at the time.
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

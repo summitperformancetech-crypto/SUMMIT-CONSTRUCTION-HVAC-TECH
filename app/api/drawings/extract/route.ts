@@ -29,7 +29,7 @@ import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
 import { PDFDocument } from "pdf-lib";
 import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
-import { renderPdfPageCropToPngDataUri } from "@/lib/floorPlanRender";
+import { openPdfPageCropRenderer, rotatePngDataUri } from "@/lib/floorPlanRender";
 import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
@@ -103,7 +103,10 @@ const VECTOR_CONTENT_SEGMENT_THRESHOLD = 50;
 // read per floor-plan sheet; comfortably above MIN_DIMENSION_LINE_CANDIDATES
 // (8) so a handful of unreadable/junk reads can't by themselves prevent
 // reaching the required >=3-agreeing-with->=1-per-axis consensus.
-const DIMENSION_CHECK_OCR_READ_CAP = 12;
+// Raised from 12 to 20 (2026-12-28) with the tick-to-tick rewrite: a real
+// sheet has plenty of candidates, some still go to labels that are not
+// dimensions, and the reads are small crops off one rendered page.
+const DIMENSION_CHECK_OCR_READ_CAP = 20;
 
 // Takeoff-pipeline v2, Stages 1-2: classify every page into
 // drawing_sheets, and run the scale gate for every floor-plan sheet.
@@ -238,58 +241,69 @@ async function runSheetIndexAndScaleGate(params: {
     // a silent pass.
     if (parsed) {
       const textRuns = findTextRuns(parsed.segments);
-
       const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
-      if (scaleBarCandidate) {
-        try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, scaleBarCandidate.endLabelCropNorm);
-          const ocrText = await ocrCropText(anthropic, crop);
-          if (ocrText) {
-            scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
-          }
-        } catch (err) {
-          console.error("scale-bar crop/OCR failed", drawingId, pageIndex, err);
-        }
-      }
-
-      // Method 3: many tick-validated dimension lines cross-checked
-      // against each other (lib/scaleGate.ts's computeMultiDimensionRatio
-      // doc comment has the full reasoning). detectDimensionLineCandidates
-      // itself is free (pure geometry) and often finds dozens of
-      // candidates on a real sheet; OCR-ing all of them would be wasteful,
-      // so only the longest DIMENSION_CHECK_OCR_READ_CAP are actually
-      // read - plenty of headroom above MIN_DIMENSION_LINE_CANDIDATES (8)
-      // for some reads to fail/be junk and still reach the required >=3
-      // agreeing with >=1 per axis.
       const dimensionCandidates = detectDimensionLineCandidates(parsed.segments, textRuns);
-      if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES) {
-        const toRead = dimensionCandidates.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
-        const reads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
-        for (const candidate of toRead) {
+      const needsCrops = scaleBarCandidate != null || dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES;
+
+      // One rendered page for every crop on this sheet (the renderer's own
+      // comment has why a browser per crop does not scale).
+      let renderer: Awaited<ReturnType<typeof openPdfPageCropRenderer>> | null = null;
+      try {
+        if (needsCrops) renderer = await openPdfPageCropRenderer(fileBuffer, pageIndex);
+      } catch (err) {
+        console.error("scale-gate crop renderer failed", drawingId, pageIndex, err);
+      }
+      try {
+        if (scaleBarCandidate && renderer) {
           try {
-            const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, candidate.labelCropNorm);
+            const crop = await renderer.renderCrop(scaleBarCandidate.endLabelCropNorm);
             const ocrText = await ocrCropText(anthropic, crop);
-            if (ocrText) reads.push({ candidate, ocrText });
+            if (ocrText) {
+              scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+            }
           } catch (err) {
-            console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
+            console.error("scale-bar crop/OCR failed", drawingId, pageIndex, err);
           }
         }
-        const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
-        dimensionCheckRatio = multi.ratio;
-        secondaryDimensionRatios = multi.secondaryRatios;
-        dimensionCheckDetail = {
-          totalCandidates: dimensionCandidates.length,
-          readCandidates: reads.length,
-          agreeingCandidates: multi.agreeingCount,
-          blockers: multi.blockers,
-        };
-      } else {
-        dimensionCheckDetail = {
-          totalCandidates: dimensionCandidates.length,
-          readCandidates: 0,
-          agreeingCandidates: 0,
-          blockers: [`Only ${dimensionCandidates.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES}.`],
-        };
+
+        // Method 3: many tick-to-tick dimension spans cross-checked against
+        // each other (lib/scaleGate.ts's computeMultiDimensionRatio and
+        // detectDimensionLineCandidates have the full reasoning). Each label
+        // crop carries its own margin, so the renderer adds almost none,
+        // vertical labels are turned upright before reading, and only the
+        // label at the center of the crop is read.
+        if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES && renderer) {
+          const toRead = dimensionCandidates.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
+          const reads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
+          for (const candidate of toRead) {
+            try {
+              const raw = await renderer.renderCrop(candidate.labelCropNorm, { padNorm: 0.002 });
+              const crop = candidate.axis === "v" ? await rotatePngDataUri(raw, 90) : raw;
+              const ocrText = await ocrCropText(anthropic, crop, "center_label");
+              if (ocrText) reads.push({ candidate, ocrText });
+            } catch (err) {
+              console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
+            }
+          }
+          const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
+          dimensionCheckRatio = multi.ratio;
+          secondaryDimensionRatios = multi.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: dimensionCandidates.length,
+            readCandidates: reads.length,
+            agreeingCandidates: multi.agreeingCount,
+            blockers: multi.blockers,
+          };
+        } else {
+          dimensionCheckDetail = {
+            totalCandidates: dimensionCandidates.length,
+            readCandidates: 0,
+            agreeingCandidates: 0,
+            blockers: [`Only ${dimensionCandidates.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES}.`],
+          };
+        }
+      } finally {
+        await renderer?.close();
       }
     }
 

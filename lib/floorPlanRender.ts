@@ -194,6 +194,18 @@ export async function openPdfPageCropRenderer(
   };
 }
 
+// Vertical dimension strings are printed turned on their side, and OCR
+// reads sideways text as junk ("R / ' / - / Ø" on Schneider A3.0,
+// 2026-12-28). Turning the crop upright first lets it read. Architectural
+// convention reads vertical dimensions from the right, so the text runs
+// bottom to top and a quarter turn clockwise makes it level.
+export async function rotatePngDataUri(pngDataUri: string, degrees: 90 | 180 | 270): Promise<string> {
+  const { default: sharp } = await import("sharp");
+  const input = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
+  const out = await sharp(input).rotate(degrees).png().toBuffer();
+  return `data:image/png;base64,${out.toString("base64")}`;
+}
+
 export async function renderPdfPageCropToPngDataUri(
   pdfBytes: Buffer,
   pageNumber: number,

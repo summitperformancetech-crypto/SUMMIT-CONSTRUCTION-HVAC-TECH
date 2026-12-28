@@ -40,15 +40,21 @@ import type { NormSegment, TextRun } from "./pdfRoomGeometry";
 // Stage 2 wants, and accepting one risks matching unrelated short
 // numeric text (a room number, a detail tag) - returns null rather than
 // guess when the text doesn't fit the pattern.
+const VULGAR_FRACTIONS: Record<string, string> = { "½": "1/2", "¼": "1/4", "¾": "3/4", "⅛": "1/8", "⅜": "3/8", "⅝": "5/8", "⅞": "7/8" };
+
 export function parseDimensionLabelToFeet(text: string): number | null {
   // Ø/ø ("slashed zero") is a common architectural-font rendering of a
   // plain 0 (seen literally on real sheets, e.g. "2'-Ø 1/2""/"3Ø8Ø" door
   // tags) - an OCR read of it as the symbol, not a digit, would
   // otherwise silently fail to parse as a dimension at all.
+  // Fonts print fractions as single glyphs ("4'-5½\"") - found 2026-12-28
+  // on real Schneider dimensions that failed to parse at all. Spell each
+  // one out as " n/d" so the pattern below reads it.
   const normalized = text
     .replace(/[Øø]/g, "0")
     .replace(/[′’]/g, "'")
     .replace(/[″”]/g, '"')
+    .replace(/[½¼¾⅛⅜⅝⅞]/g, (g) => ` ${VULGAR_FRACTIONS[g]}`)
     .trim();
   const match = normalized.match(/^(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)(?:\s+(\d+)\/(\d+))?\s*"?)?$/);
   if (!match) return null;
@@ -218,47 +224,89 @@ export type DimensionLineCandidate = {
 };
 
 // A real dimension line on these sheets has a small diagonal tick mark
-// (two short strokes crossing it, forming a shallow "X") at EACH end,
-// distinct from a plain wall or leader line, which has none - confirmed
-// by inspecting the real geometry around a known dimension line on a
-// real sheet before writing this (the tick strokes measured ~0.0005 to
-// ~0.005 of the page diagonal, at roughly 45-60 degrees off the line's
-// own axis - never within ~20 degrees of parallel or perpendicular to
-// it, which is what a crossing wall or the line's own continuation
-// would look like instead). Requiring marks at BOTH ends - not just a
-// nearby label - is what lets this method consider every dimension
-// line on the sheet instead of only the single longest one.
-function hasTickMarkNear(segments: NormSegment[], axis: "h" | "v", alongPos: number, crossPos: number, radius: number): boolean {
-  for (const s of segments) {
-    const midx = (s.x1 + s.x2) / 2;
-    const midy = (s.y1 + s.y2) / 2;
-    const along = axis === "h" ? midx : midy;
-    const cross = axis === "h" ? midy : midx;
-    if (Math.abs(along - alongPos) > radius || Math.abs(cross - crossPos) > radius) continue;
-    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
-    if (len <= 0 || len > 0.01) continue;
-    const angleDeg = (Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI;
-    const a = ((angleDeg % 180) + 180) % 180; // 0-180, direction doesn't matter
-    if (a < 20 || a > 160 || Math.abs(a - 90) < 20) continue;
-    return true;
+// (two short strokes crossing it, forming a shallow "X") where each
+// measured span starts and ends - distinct from a plain wall or leader
+// line, which has none. Measured on a real sheet: the tick strokes run
+// ~0.0005 to ~0.005 of the page diagonal, at roughly 45-60 degrees off
+// the line's own axis - never within ~20 degrees of parallel or
+// perpendicular to it (that is a crossing wall or the line's own
+// continuation instead).
+//
+// Rewritten 2026-12-28 after the live test showed the method almost never
+// agreed on real sheets (1 of 12 readings on Schneider A3.0, 0 on A3.1):
+// - A continuous dimension line often carries a CHAIN of dimensions, one
+//   tick per break. Treating the whole stroke as one dimension paired a
+//   59.6 ft line with a 6'-1 1/2" label from the middle of the chain. Each
+//   tick-to-tick span is now its own candidate.
+// - Drafters run the line a little past the outer ticks, so measuring the
+//   stroke end to end overstated it (23.4 ft drawn vs 22'-8" printed).
+//   Spans are measured tick to tick.
+// - A tick's midpoint must sit ON the line (crossing it), not just within
+//   0.015 of an end: diagonal letter strokes in title-block tables
+//   ("REVISIONS", the drafter's address) passed the old test.
+// - The label must sit tight against its own span, within a few text
+//   heights, so a label from the next row of dimensions is never taken.
+const TICK_ON_LINE_TOL = 0.003;
+// strokes of one tick touch end to end; allow for rounding in the PDF
+const TICK_TOUCH_EPS = 0.0003;
+const MIN_SPAN_NORM = 0.008;
+
+function isTickStroke(s: NormSegment): boolean {
+  const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+  if (len <= 0 || len > 0.01) return false;
+  const angleDeg = (Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI;
+  const a = ((angleDeg % 180) + 180) % 180; // 0-180, direction doesn't matter
+  return !(a < 20 || a > 160 || Math.abs(a - 90) < 20);
+}
+
+// Along-axis centers of every tick mark crossing this line. One tick is
+// often several strokes: an "X" is two, and a filled slash is the outline
+// of a small parallelogram (Schneider A3.0's vertical dimensions, about
+// 7.5 pt long). Strokes whose along-axis extents overlap are one tick, and
+// its center is the middle of their combined extent. Grouping by midpoint
+// with a fixed tolerance instead split a filled slash into three "ticks"
+// and measured every vertical span from the far edge of one to the near
+// edge of the next - exactly 0.375 ft short at 1/4" on every vertical
+// dimension (found 2026-12-28).
+function ticksOnRun(tickStrokes: NormSegment[], axis: "h" | "v", pos: number, lo: number, hi: number): number[] {
+  const extents: [number, number][] = [];
+  for (const s of tickStrokes) {
+    const midAlong = axis === "h" ? (s.x1 + s.x2) / 2 : (s.y1 + s.y2) / 2;
+    const midCross = axis === "h" ? (s.y1 + s.y2) / 2 : (s.x1 + s.x2) / 2;
+    if (Math.abs(midCross - pos) > TICK_ON_LINE_TOL) continue;
+    if (midAlong < lo - TICK_ON_LINE_TOL || midAlong > hi + TICK_ON_LINE_TOL) continue;
+    const a1 = axis === "h" ? s.x1 : s.y1;
+    const a2 = axis === "h" ? s.x2 : s.y2;
+    extents.push([Math.min(a1, a2), Math.max(a1, a2)]);
   }
-  return false;
+  extents.sort((p, q) => p[0] - q[0]);
+  const centers: number[] = [];
+  let cur: [number, number] | null = null;
+  for (const e of extents) {
+    if (cur && e[0] <= cur[1] + TICK_TOUCH_EPS) {
+      cur[1] = Math.max(cur[1], e[1]);
+    } else {
+      if (cur) centers.push((cur[0] + cur[1]) / 2);
+      cur = [e[0], e[1]];
+    }
+  }
+  if (cur) centers.push((cur[0] + cur[1]) / 2);
+  return centers;
 }
 
 export const MIN_DIMENSION_LINE_CANDIDATES = 8;
 export const MIN_AGREEING_DIMENSION_CANDIDATES = 3;
 
-// Finds every axis-aligned run that (a) is long enough to be a real
-// dimension line and not noise, (b) is short enough to not be the
-// sheet's own drawing border/frame (confirmed on a real sheet: its
-// frame runs edge-to-edge at ~0.86-0.97 of the page; even the longest
-// genuine overall-building dimension measured well under that), (c) has
-// a tick mark at both ends, and (d) has a text label sitting on/near
-// its midpoint. Returns them longest-first - cheaper to reach agreement
-// on fewer, more legible, more measurement-sensitive candidates before
-// spending OCR calls on short ones.
+// Every tick-to-tick span on an axis-aligned line that (a) is long enough
+// to be a real dimension, (b) sits on a line short enough not to be the
+// sheet's own border/frame (a real frame runs ~0.86-0.97 of the page;
+// even the longest overall-building dimension measured well under that),
+// and (c) has its own text label tight against it, inside the span.
+// Returned longest first: the most measurement-sensitive spans get read
+// before short ones.
 export function detectDimensionLineCandidates(segments: NormSegment[], textRuns: TextRun[]): DimensionLineCandidate[] {
   const dark = segments.filter((s) => s.gray <= 0.4);
+  const tickStrokes = segments.filter(isTickStroke);
   type Run = { axis: "h" | "v"; pos: number; lo: number; hi: number };
   const axisTol = 0.0016;
   const toRun = (s: NormSegment): Run | null => {
@@ -270,40 +318,72 @@ export function detectDimensionLineCandidates(segments: NormSegment[], textRuns:
   };
   const runs = dark.map(toRun).filter((r): r is Run => r != null && r.hi - r.lo >= 0.015 && r.hi - r.lo <= 0.7);
 
-  const tickRadius = 0.015;
-  const seen: Run[] = [];
+  const seen = new Set<string>();
   const candidates: DimensionLineCandidate[] = [];
   for (const run of runs) {
-    // dedupe near-identical runs - the same physical line is often
-    // re-traced by several overlapping path segments.
-    if (seen.some((d) => d.axis === run.axis && Math.abs(d.pos - run.pos) < 0.002 && Math.abs(d.lo - run.lo) < 0.004 && Math.abs(d.hi - run.hi) < 0.004)) continue;
+    const ticks = ticksOnRun(tickStrokes, run.axis, run.pos, run.lo, run.hi);
+    for (let i = 1; i < ticks.length; i++) {
+      const a = ticks[i - 1];
+      const b = ticks[i];
+      const span = b - a;
+      if (span < MIN_SPAN_NORM) continue;
+      // the same physical span is often re-traced by overlapping strokes
+      const key = `${run.axis}:${run.pos.toFixed(3)}:${a.toFixed(3)}:${b.toFixed(3)}`;
+      if (seen.has(key)) continue;
 
-    if (!hasTickMarkNear(segments, run.axis, run.lo, run.pos, tickRadius)) continue;
-    if (!hasTickMarkNear(segments, run.axis, run.hi, run.pos, tickRadius)) continue;
+      let best: { label: TextRun; cross: number } | null = null;
+      for (const t of textRuns) {
+        const alongAxis = run.axis === "h" ? t.xNorm : t.yNorm;
+        const crossAxis = run.axis === "h" ? t.yNorm : t.xNorm;
+        if (alongAxis < a + span * 0.1 || alongAxis > b - span * 0.1) continue;
+        const textHeight = run.axis === "h" ? t.bbox.y1 - t.bbox.y0 : t.bbox.x1 - t.bbox.x0;
+        const cross = Math.abs(crossAxis - run.pos);
+        if (cross > Math.max(2.5 * textHeight, 0.004)) continue;
+        if (!best || cross < best.cross) best = { label: t, cross };
+      }
+      if (!best) continue;
 
-    const mid = (run.lo + run.hi) / 2;
-    const label = textRuns.find((t) => {
-      const alongAxis = run.axis === "h" ? t.xNorm : t.yNorm;
-      const crossAxis = run.axis === "h" ? t.yNorm : t.xNorm;
-      return Math.abs(alongAxis - mid) <= (run.hi - run.lo) * 0.2 + 0.01 && Math.abs(crossAxis - run.pos) <= 0.02;
-    });
-    if (!label) continue;
-
-    seen.push(run);
-    const pad = 0.008;
-    candidates.push({
-      axis: run.axis,
-      drawnLengthNorm: run.hi - run.lo,
-      labelCropNorm: {
-        x0: label.bbox.x0 - pad,
-        y0: label.bbox.y0 - pad,
-        x1: label.bbox.x1 + pad,
-        y1: label.bbox.y1 + pad,
-      },
-    });
+      seen.add(key);
+      // Pad by text height, more along the text than across it: a glyph
+      // cluster does not always cover the first or last characters, and a
+      // clipped "16'-7 1/2" reads as "-7 1/2" (seen on vertical dimensions).
+      const { bbox } = best.label;
+      const h = run.axis === "h" ? bbox.y1 - bbox.y0 : bbox.x1 - bbox.x0;
+      const along = Math.max(0.003, 2 * h);
+      const across = Math.max(0.002, 0.5 * h);
+      const padX = run.axis === "h" ? along : across;
+      const padY = run.axis === "h" ? across : along;
+      candidates.push({
+        axis: run.axis,
+        drawnLengthNorm: span,
+        labelCropNorm: { x0: bbox.x0 - padX, y0: bbox.y0 - padY, x1: bbox.x1 + padX, y1: bbox.y1 + padY },
+      });
+    }
   }
-  candidates.sort((a, b) => b.drawnLengthNorm - a.drawnLengthNorm);
+  // A table grid (title block, revision block, schedules) is many spans of
+  // exactly the same length on parallel lines; real dimensions rarely
+  // repeat that often. Read those last so they don't use up the OCR
+  // budget - deprioritized, never dropped. Measured 2026-12-28: 8 of 20
+  // reads on Schneider A3.1 went to identical 11.50 ft "No."/"Description"
+  // cells.
+  const sameLength = (x: DimensionLineCandidate) =>
+    candidates.filter((y) => y.axis === x.axis && Math.abs(y.drawnLengthNorm - x.drawnLengthNorm) < 0.0005).length;
+  const repeated = (x: DimensionLineCandidate) => sameLength(x) >= 4;
+  candidates.sort((x, y) => Number(repeated(x)) - Number(repeated(y)) || y.drawnLengthNorm - x.drawnLengthNorm);
   return candidates;
+}
+
+// One dimension per OCR read. A crop can still catch a neighbouring
+// dimension on its own line ("16'-4\"\n10'-0 1/2\""); a read counts only when
+// exactly one of its lines parses, so it is never guessed which one.
+export function parseSingleDimension(text: string): number | null {
+  const parsed = normalizeDimensionOcrText(text)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !isJunkDimensionOcrText(l))
+    .map((l) => parseDimensionLabelToFeet(l))
+    .filter((f): f is number => f != null);
+  return parsed.length === 1 ? parsed[0] : null;
 }
 
 // Ø/ø ("slashed zero") is a common architectural-font rendering of a
@@ -370,8 +450,7 @@ export function computeMultiDimensionRatio(
 
   const parsed: { ratio: number; axis: "h" | "v" }[] = [];
   for (const { candidate, ocrText } of reads) {
-    if (isJunkDimensionOcrText(ocrText)) continue;
-    const feet = parseDimensionLabelToFeet(normalizeDimensionOcrText(ocrText));
+    const feet = parseSingleDimension(ocrText);
     if (feet == null) continue;
     const pagePoints = candidate.drawnLengthNorm * (candidate.axis === "h" ? pageWidthPt : pageHeightPt);
     if (pagePoints <= 0) continue;

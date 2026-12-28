@@ -19,6 +19,7 @@ import {
   SCALE_AGREEMENT_TOLERANCE_PCT,
   summarizeSheetScales,
   mixedScaleBlockers,
+  parseSingleDimension,
 } from "../scaleGate";
 import type { NormSegment, TextRun } from "../pdfRoomGeometry";
 
@@ -422,5 +423,77 @@ describe("computeScaleGate: mixed scales", () => {
   });
   it("an empty blocker list leaves the ordinary decision unchanged", () => {
     expect(computeScaleGate({ stated: 0.01, scaleBar: null, dimensionCheck: 0.0101, mixedScaleBlockers: [] }).status).toBe("confirmed");
+  });
+});
+
+// 2026-12-28 rewrite of the dimension check, after it agreed on 1 of 12
+// readings on real Schneider A3.0 and 0 on A3.1.
+describe("dimension check on real-sheet drawing conventions", () => {
+  const label = (x: number, y: number) => run("l", x, y, { x0: x - 0.01, y0: y - 0.003, x1: x + 0.01, y1: y + 0.003 });
+
+  it("splits a chained dimension line into one span per pair of ticks, each with its own label", () => {
+    const segments: NormSegment[] = [seg(0.1, 0.2, 0.5, 0.2), tick(0.1, 0.2), tick(0.25, 0.2), tick(0.5, 0.2)];
+    const c = detectDimensionLineCandidates(segments, [label(0.175, 0.2), label(0.375, 0.2)]);
+    expect(c.map((x) => x.drawnLengthNorm).sort()).toEqual([expect.closeTo(0.15, 6), expect.closeTo(0.25, 6)]);
+  });
+
+  it("measures tick to tick, not the line's overshoot past the outer ticks", () => {
+    const segments: NormSegment[] = [seg(0.09, 0.2, 0.51, 0.2), tick(0.1, 0.2), tick(0.5, 0.2)];
+    const c = detectDimensionLineCandidates(segments, [label(0.3, 0.2)]);
+    expect(c).toHaveLength(1);
+    expect(c[0].drawnLengthNorm).toBeCloseTo(0.4, 6);
+  });
+
+  it("counts a filled slash tick (several outline strokes) as ONE tick at its center", () => {
+    // vertical line at x=0.5; each tick is a thin parallelogram outlined by 4 strokes
+    const slash = (y: number): NormSegment[] => [
+      seg(0.4985, y - 0.0022, 0.5015, y + 0.0018),
+      seg(0.5015, y + 0.0018, 0.5012, y + 0.0022),
+      seg(0.5012, y + 0.0022, 0.4982, y - 0.0018),
+      seg(0.4982, y - 0.0018, 0.4985, y - 0.0022),
+    ];
+    const segments: NormSegment[] = [seg(0.5, 0.2, 0.5, 0.6), ...slash(0.2), ...slash(0.6)];
+    const c = detectDimensionLineCandidates(segments, [run("l", 0.5, 0.4, { x0: 0.497, y0: 0.39, x1: 0.503, y1: 0.41 })]);
+    expect(c).toHaveLength(1);
+    expect(c[0].drawnLengthNorm).toBeCloseTo(0.4, 4);
+  });
+
+  it("ignores a label that sits on the next row of dimensions, not against this span", () => {
+    const segments: NormSegment[] = [seg(0.1, 0.2, 0.5, 0.2), tick(0.1, 0.2), tick(0.5, 0.2)];
+    expect(detectDimensionLineCandidates(segments, [label(0.3, 0.225)])).toHaveLength(0);
+  });
+
+  it("does not take a diagonal letter stroke near a table rule as a tick (it is not on the line)", () => {
+    const segments: NormSegment[] = [seg(0.1, 0.2, 0.5, 0.2), seg(0.097, 0.206, 0.103, 0.212), tick(0.5, 0.2)];
+    expect(detectDimensionLineCandidates(segments, [label(0.3, 0.2)])).toHaveLength(0);
+  });
+
+  it("reads table-grid spans (many identical lengths) after real dimensions", () => {
+    const segments: NormSegment[] = [];
+    const labels: TextRun[] = [];
+    for (let i = 0; i < 5; i++) {
+      const y = 0.7 + i * 0.03; // a 5-row table, every cell 0.3 wide
+      segments.push(seg(0.1, y, 0.4, y), tick(0.1, y), tick(0.4, y));
+      labels.push(label(0.25, y));
+    }
+    segments.push(seg(0.1, 0.2, 0.3, 0.2), tick(0.1, 0.2), tick(0.3, 0.2)); // one real, shorter dimension
+    labels.push(label(0.2, 0.2));
+    const c = detectDimensionLineCandidates(segments, labels);
+    expect(c[0].drawnLengthNorm).toBeCloseTo(0.2, 6);
+  });
+});
+
+describe("dimension text the OCR returns on real sheets", () => {
+  it("reads fraction glyphs", () => {
+    expect(parseDimensionLabelToFeet(`4'-5½"`)).toBeCloseTo(4 + 5.5 / 12, 6);
+    expect(parseDimensionLabelToFeet(`12' - 3½"`)).toBeCloseTo(12 + 3.5 / 12, 6);
+    expect(parseDimensionLabelToFeet(`10'-Ø½"`)).toBeCloseTo(10 + 0.5 / 12, 6);
+    expect(parseDimensionLabelToFeet(`9'-3¾"`)).toBeCloseTo(9 + 3.75 / 12, 6);
+  });
+  it("uses a read only when exactly one line is a dimension", () => {
+    expect(parseSingleDimension(`85'-0"`)).toBe(85);
+    expect(parseSingleDimension(`BATHROOM #3\n9'-0" CLG.`)).toBeNull(); // the CLG line is junk, nothing else parses
+    expect(parseSingleDimension(`16'-4"\n10'-0½"`)).toBeNull(); // two dimensions: never guess which
+    expect(parseSingleDimension(`MASTER CLOSET\n4'-3½"`)).toBeCloseTo(4 + 3.5 / 12, 6);
   });
 });

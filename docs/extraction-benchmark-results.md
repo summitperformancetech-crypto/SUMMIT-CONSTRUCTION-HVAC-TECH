@@ -626,6 +626,17 @@ A3.1 rooms vs `golden-A3.1.json`:
 
 Flagged for a name, not guessed: three bedroom closets (11.3, 11.3, 12.2 sf), two vanity alcoves (20.1 sf each). Sheet-total check: A3.0 passes (outline 2,902 vs A/C 2,350 + garage 553); A3.1 unresolved (1,020 vs A/C 688 + attic 255 = 943; the stair opening is inside the outline but not in A/C).
 
+## 2026-12-28 — Hall/stair split, open-sided porches, per-viewport scale
+
+Closed the remaining takeoff gaps from the live re-extraction above. Production measurement now prefers true-vector wall-fill geometry (`lib/vectorRoomGeometryStage.ts`), with raster fill-tone as fallback.
+
+- **Hall/stair split.** A stair flight's evenly spaced treads close the gap at the head of the flight (`stair edge` in both `lib/vectorWallGeometry.ts` and `lib/rasterRoomGeometry.ts`). The hall and stair become two regions. Without tread evidence the opening stays open — no invented wall. The earlier live A3.1 result (one 189.3 sf region named STAIRS) was the raster path, which did not yet use this rule.
+- **Open-sided porches.** Slab-edge strokes that touch the building (and are not ticked dimension lines) become the porch boundary. A porch already closed at its beam is re-traced with the beam dropped and the slab kept, so the outline follows the slab. Porches are kind `porch`, never counted as conditioned area, and stay UNRESOLVED. The house+garage sheet-total outline excludes them.
+- **Per-viewport mixed scale.** Dimension reads are clustered by page position (`lib/viewportScale.ts`). Each cluster is calibrated on its own strings (3 agreeing, both axes, 1% — same tolerance as the sheet gate). When every cluster confirms a different scale, each viewport is measured at its own ratio and a room is kept only in the viewport that owns its pin. If a cluster cannot be confirmed, the sheet stays blocked rather than leaking one drawing's scale into another. NTS and unreadable notations still block the whole sheet.
+- **CI.** `.github/workflows/ci.yml` now runs `npx next typegen` before `npx tsc --noEmit`, matching `main`.
+
+Verified with deterministic synthetic tests in `lib/__tests__/roomTakeoffGaps.synthetic.test.mts` (hall/stair split, porch slab tracing, mixed-scale viewports, rotation/mirror). Real-sheet fixtures were not present in this environment, so the git-ignored real-sheet tests skipped. No tolerance was loosened.
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

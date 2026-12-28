@@ -40,7 +40,9 @@ import {
   computeScaleGate,
   isNtsScaleText,
   mixedScaleBlockers,
+  type DimensionLineCandidate,
 } from "@/lib/scaleGate";
+import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewportScale";
 import { ocrCropText, measureFloorPlanSheet } from "@/lib/sheetMeasurement";
 import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
@@ -134,14 +136,14 @@ async function runSheetIndexAndScaleGate(params: {
    *  caller (Stage 3-6) filters to vector + confirmed itself; pageCount
    *  is included so a raster sheet with no `parsed` can still be
    *  identified as "not eligible" rather than silently absent. */
-  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[];
+  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[] }[];
 }> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
   const sheetIds: string[] = [];
   let floorPlanCount = 0;
   let confirmedScaleCount = 0;
   let unresolvedScaleCount = 0;
-  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[] = [];
+  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[] }[] = [];
 
   const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
 
@@ -230,6 +232,7 @@ async function runSheetIndexAndScaleGate(params: {
     let dimensionCheckRatio: number | null = null;
     let secondaryDimensionRatios: number[] = [];
     let dimensionCheckDetail: { totalCandidates: number; readCandidates: number; agreeingCandidates: number; blockers: string[] } | null = null;
+    let dimensionReads: { candidate: DimensionLineCandidate; ocrText: string }[] = [];
 
     // Methods 2/3 both need real vector line geometry to locate a
     // candidate - not attempted on a raster-only sheet (no geometric
@@ -285,6 +288,7 @@ async function runSheetIndexAndScaleGate(params: {
               console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
             }
           }
+          dimensionReads = reads;
           const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
           dimensionCheckRatio = multi.ratio;
           secondaryDimensionRatios = multi.secondaryRatios;
@@ -312,7 +316,18 @@ async function runSheetIndexAndScaleGate(params: {
     // in its own dimension strings - is blocked rather than measured at
     // its main scale (lib/scaleGate.ts's mixedScaleBlockers).
     const allScaleNotations = sheet.all_printed_scale_texts ?? null;
-    const viewportBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios });
+    const viewportPlan = parsed ? planViewportMeasurement(dimensionReads, parsed.widthPt, parsed.heightPt) : null;
+    const mixedBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios });
+    // NTS / unreadable notations still block the whole sheet. A mixed
+    // scale that spatially separated into independently confirmed
+    // viewports is measured per viewport instead of blocked.
+    const ntsOrUnreadable = mixedBlockers.filter((b) => /NTS|could not be read/i.test(b));
+    const viewportBlockers =
+      ntsOrUnreadable.length > 0
+        ? mixedBlockers
+        : viewportPlan?.canMeasurePerViewport
+          ? []
+          : mixedBlockers;
     const gate = computeScaleGate({
       stated: statedRatio,
       scaleBar: scaleBarRatio,
@@ -345,6 +360,7 @@ async function runSheetIndexAndScaleGate(params: {
           notationsRead: allScaleNotations != null,
           secondaryDimensionRatios,
           blockers: viewportBlockers,
+          plan: viewportPlan,
         },
         gateBlockers: gate.blockers,
         decidedBy: gate.decidedBy,
@@ -363,7 +379,13 @@ async function runSheetIndexAndScaleGate(params: {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
 
-    floorPlanSheets.push({ sheetId: sheetRow.id, pageIndex, parsed, agreedRatio: gate.agreedRatio });
+    floorPlanSheets.push({
+      sheetId: sheetRow.id,
+      pageIndex,
+      parsed,
+      agreedRatio: gate.agreedRatio,
+      viewports: viewportPlan?.canMeasurePerViewport ? viewportPlan.viewports : undefined,
+    });
   }
 
   return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount, floorPlanSheets };
@@ -818,7 +840,7 @@ export async function POST(request: Request) {
         drawingId,
         projectId: drawing.project_id,
         fileBuffer,
-        sheet: { sheetId: fp.sheetId, pageIndex: fp.pageIndex, parsed: fp.parsed, agreedRatio: fp.agreedRatio },
+        sheet: { sheetId: fp.sheetId, pageIndex: fp.pageIndex, parsed: fp.parsed, agreedRatio: fp.agreedRatio, viewports: fp.viewports },
         extraction,
         extractionRunId,
         extractedAt: extractionCompletedAt,

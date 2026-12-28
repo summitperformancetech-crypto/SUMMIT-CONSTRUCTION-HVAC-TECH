@@ -16,6 +16,10 @@ import { findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
 import { openPdfPageCropRenderer } from "@/lib/floorPlanRender";
 import { runRoomGeometryStage, type GeometryRoomResult, type WallSegmentResult } from "@/lib/roomGeometryPipeline";
 import { tryRasterRoomGeometry } from "@/lib/rasterRoomGeometryStage";
+import { tryVectorRoomGeometry } from "@/lib/vectorRoomGeometryStage";
+import type { RasterRoomResult } from "@/lib/rasterRoomLabeling";
+import type { ViewportCalibration } from "@/lib/viewportScale";
+import { assignPointToViewport } from "@/lib/viewportScale";
 import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
 
 // A tiny, isolated OCR read of one cropped page region (far more
@@ -121,7 +125,16 @@ export function buildMinimalRoomFromGeometry(
   };
 }
 
-export type MeasurableSheet = { sheetId: string; pageIndex: number; parsed: ParsedPage; agreedRatio: number };
+export type MeasurableSheet = {
+  sheetId: string;
+  pageIndex: number;
+  parsed: ParsedPage;
+  agreedRatio: number;
+  /** when the sheet mixes scales and each viewport confirmed its own
+   *  ratio, measure each drawing at its own scale. Absent = one ratio
+   *  for the whole page. */
+  viewports?: ViewportCalibration[];
+};
 
 // Mutates extraction.rooms in place (matched by normalized name; a new
 // room is appended, so existing room[index] decisions keep their index).
@@ -163,26 +176,77 @@ export async function measureFloorPlanSheet(params: {
         return ocrCropText(anthropic, dataUri, "center_label");
       };
 
-      // Primary: raster fill-tone geometry (see tryRasterRoomGeometry's
-      // own comment). Falls back to the vector line-pair method ONLY
-      // when the sheet has no solid wall-fill tone at all.
-      const pxPerFt = 96 / 72 / sheet.agreedRatio;
-      let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
-      try {
-        raster = await tryRasterRoomGeometry({
+      // Primary: true-vector wall-fill geometry (trace, never paint).
+      // Falls back to raster fill-tone, then to the older line-pair
+      // method, each fallback marking rooms for human confirmation.
+      const confirmedViewports = (sheet.viewports ?? []).filter((v) => v.status === "confirmed" && v.ratio != null);
+      const mixedViewports = confirmedViewports.length >= 2 && new Set(confirmedViewports.map((v) => v.ratio!.toPrecision(6))).size >= 2;
+
+      const runVector = async (feetPerPoint: number, viewportBboxNorm?: { x0: number; y0: number; x1: number; y1: number }) =>
+        tryVectorRoomGeometry({
           fileBuffer,
-          pageIndex: sheet.pageIndex,
-          pxPerFt,
+          pageNumber: sheet.pageIndex,
+          feetPerPoint,
           textRuns,
           ocr,
           ocrLabel,
           wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+          viewportBboxNorm,
         });
+
+      let vector: Awaited<ReturnType<typeof tryVectorRoomGeometry>> = null;
+      try {
+        if (mixedViewports) {
+          const mergedRooms: RasterRoomResult[] = [];
+          const mergedNotes: string[] = [];
+          for (const vp of confirmedViewports) {
+            const part = await runVector(vp.ratio!, vp.bbox);
+            if (!part) continue;
+            for (const room of part.rooms) {
+              const assigned = assignPointToViewport(room.pinNorm[0], room.pinNorm[1], confirmedViewports);
+              if (assigned && assigned.id !== vp.id) continue; // would leak another viewport's scale
+              mergedRooms.push(room);
+            }
+            mergedNotes.push(...part.unresolvedNotes.map((n) => `viewport ${vp.id}: ${n}`));
+          }
+          if (mergedRooms.length > 0) vector = { rooms: mergedRooms, unresolvedNotes: mergedNotes, porchCount: 0, outlineSqft: 0 };
+        } else {
+          vector = await runVector(sheet.agreedRatio);
+        }
       } catch (err) {
-        console.error("tryRasterRoomGeometry failed", drawingId, sheet.pageIndex, err);
+        console.error("tryVectorRoomGeometry failed", drawingId, sheet.pageIndex, err);
       }
 
-      if (raster) {
+      const pxPerFt = 96 / 72 / sheet.agreedRatio;
+      let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
+      if (!vector) {
+        try {
+          raster = await tryRasterRoomGeometry({
+            fileBuffer,
+            pageIndex: sheet.pageIndex,
+            pxPerFt,
+            textRuns,
+            ocr,
+            ocrLabel,
+            wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+          });
+        } catch (err) {
+          console.error("tryRasterRoomGeometry failed", drawingId, sheet.pageIndex, err);
+        }
+      }
+
+      if (vector) {
+        unifiedRooms = vector.rooms.map((r) => ({
+          name: r.name,
+          netAreaSqft: r.netAreaSqft,
+          grossAreaSqft: r.grossAreaSqft,
+          perimeterFt: r.perimeterFt,
+          polygonFt: r.polygonFt,
+          confidence: r.confidence,
+          compoundLabelCount: Math.max(r.names.length, 1),
+        }));
+        unresolvedNotes = vector.unresolvedNotes;
+      } else if (raster) {
         unifiedRooms = raster.rooms.map((r) => ({
           name: r.name,
           netAreaSqft: r.netAreaSqft,
@@ -192,9 +256,10 @@ export async function measureFloorPlanSheet(params: {
           confidence: r.confidence,
           compoundLabelCount: r.names.length,
         }));
-        unresolvedNotes = raster.unresolvedNotes;
-        // Known gap (see tryRasterRoomGeometry's own comment): the
-        // raster path doesn't produce wall_segments rows yet.
+        unresolvedNotes = [
+          "vector wall-fill geometry was unavailable on this sheet - fell back to raster fill-tone tracing; confirm rooms",
+          ...raster.unresolvedNotes,
+        ];
       } else {
         const geometry = await runRoomGeometryStage({
           parsed: sheet.parsed,

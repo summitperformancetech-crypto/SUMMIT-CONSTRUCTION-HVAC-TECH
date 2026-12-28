@@ -71,6 +71,9 @@ export type RasterRoomResult = {
   pinNorm: [number, number];
   sourceRegionLabel: number;
   confidence: number;
+  /** geometric kind when the tracer already knows it (open-sided porch).
+   *  Absent means classify from the printed name. */
+  kind?: "conditioned" | "garage" | "porch" | "attic";
 };
 
 export type RasterLabelingResult = {

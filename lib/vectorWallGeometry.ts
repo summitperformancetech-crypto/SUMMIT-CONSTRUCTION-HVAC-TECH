@@ -620,3 +620,236 @@ export function traceVectorRooms(parsed: ParsedWallGeometry, feetPerPoint: numbe
   const openings = findOpenings(model, strokes, wallColor);
   return { wallColor, model, openings, trace: traceRooms(model, openings) };
 }
+
+// -----------------------------------------------------------------------
+// 6. Open-sided porches. A porch has no enclosing walls: one side is the
+//    house, the others are a slab-edge line (and often a beam between
+//    columns). Wall flood-fill either leaks the porch into the page
+//    background or, when a beam closes as a header, measures to the beam
+//    instead of the slab. FIX-ROOM-TAKEOFF: trace the slab edge and mark
+//    the region UNRESOLVED. Never invent a wall that is not drawn.
+// -----------------------------------------------------------------------
+
+export type TracedPorch = { ring: Ring; areaSqft: number };
+
+const SLAB_MIN_LENGTH_FT = 2;
+const SLAB_CONNECT_FT = 0.35;
+const SLAB_THICKNESS_FT = 0.08;
+const TICK_MAX_LEN_FT = 0.6;
+const PORCH_MIN_SQFT = 6;
+
+function ringBox(ring: Ring): Box {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of ring) {
+    x0 = Math.min(x0, x);
+    x1 = Math.max(x1, x);
+    y0 = Math.min(y0, y);
+    y1 = Math.max(y1, y);
+  }
+  return { x0, y0, x1, y1 };
+}
+
+function pointNearBox(x: number, y: number, b: Box, pad: number): boolean {
+  return x >= b.x0 - pad && x <= b.x1 + pad && y >= b.y0 - pad && y <= b.y1 + pad;
+}
+
+function segmentLength(s: FtSegment): number {
+  return Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+}
+
+function isAxisAligned(s: FtSegment): boolean {
+  return isHorizontal(s) || isVertical(s);
+}
+
+// A dimension line carries a tick (short stroke) at each end. Slab edges
+// do not. Exclude ticked lines so a dimension string cannot become a
+// porch boundary.
+function hasTickAt(strokes: FtSegment[], x: number, y: number): boolean {
+  return strokes.some((s) => {
+    if (s.color !== "#000000") return false;
+    const len = segmentLength(s);
+    if (len > TICK_MAX_LEN_FT || len < 0.05) return false;
+    const d1 = Math.hypot(s.x1 - x, s.y1 - y);
+    const d2 = Math.hypot(s.x2 - x, s.y2 - y);
+    return Math.min(d1, d2) <= 0.25;
+  });
+}
+
+function isDimensionLike(s: FtSegment, strokes: FtSegment[]): boolean {
+  return hasTickAt(strokes, s.x1, s.y1) && hasTickAt(strokes, s.x2, s.y2);
+}
+
+function strokeBox(s: FtSegment, thickness: number): Box {
+  if (isHorizontal(s)) {
+    const y = (s.y1 + s.y2) / 2;
+    return { x0: Math.min(s.x1, s.x2), x1: Math.max(s.x1, s.x2), y0: y - thickness / 2, y1: y + thickness / 2 };
+  }
+  const x = (s.x1 + s.x2) / 2;
+  return { x0: x - thickness / 2, x1: x + thickness / 2, y0: Math.min(s.y1, s.y2), y1: Math.max(s.y1, s.y2) };
+}
+
+function endpointsTouchBuilding(s: FtSegment, building: Box[], pad: number): boolean {
+  return building.some((b) => pointNearBox(s.x1, s.y1, b, pad) || pointNearBox(s.x2, s.y2, b, pad));
+}
+
+function endpointsTouchStroke(s: FtSegment, others: FtSegment[], pad: number): boolean {
+  return others.some((o) => {
+    if (o === s) return false;
+    return (
+      Math.hypot(s.x1 - o.x1, s.y1 - o.y1) <= pad ||
+      Math.hypot(s.x1 - o.x2, s.y1 - o.y2) <= pad ||
+      Math.hypot(s.x2 - o.x1, s.y2 - o.y1) <= pad ||
+      Math.hypot(s.x2 - o.x2, s.y2 - o.y2) <= pad
+    );
+  });
+}
+
+function buildingBoxes(model: WallModel, openings: Opening[], rooms: TracedRoom[]): Box[] {
+  return [...model.pieces, ...openings.map((o) => o.box), ...rooms.map((r) => ringBox(r.ring))];
+}
+
+function centroid(ring: Ring): [number, number] {
+  let x = 0, y = 0;
+  for (const p of ring) {
+    x += p[0];
+    y += p[1];
+  }
+  return [x / ring.length, y / ring.length];
+}
+
+function pointInRing(x: number, y: number, ring: Ring): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function slabEdgeCandidates(strokes: FtSegment[], building: Box[]): FtSegment[] {
+  const raw = strokes.filter((s) => {
+    if (s.color !== "#000000" || !isAxisAligned(s)) return false;
+    if (segmentLength(s) < SLAB_MIN_LENGTH_FT) return false;
+    if (isDimensionLike(s, strokes)) return false;
+    // Must sit outside the wall pieces (a slab edge is not a wall face).
+    const midX = (s.x1 + s.x2) / 2;
+    const midY = (s.y1 + s.y2) / 2;
+    const insideWall = building.some((b) => pointNearBox(midX, midY, b, -0.02));
+    return !insideWall;
+  });
+  // Keep a stroke only if it touches the building or another kept stroke,
+  // grown to a fixed point so a three-sided slab loop stays together.
+  const kept = raw.filter((s) => endpointsTouchBuilding(s, building, SLAB_CONNECT_FT));
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const s of raw) {
+      if (kept.includes(s)) continue;
+      if (endpointsTouchStroke(s, kept, SLAB_CONNECT_FT) || endpointsTouchBuilding(s, building, SLAB_CONNECT_FT)) {
+        kept.push(s);
+        grew = true;
+      }
+    }
+  }
+  return kept;
+}
+
+function allHoles(model: WallModel, openings: Opening[], extraRings: Ring[]): TracedRoom[] {
+  const input = [...model.rings, ...openings.map((o) => boxRing(o.box)), ...extraRings].map(toClipperPath);
+  const clipper = new ClipperLib.Clipper();
+  clipper.AddPaths(input, ClipperLib.PolyType.ptSubject, true);
+  const unioned: ClipperLib.Paths = [];
+  clipper.Execute(ClipperLib.ClipType.ctUnion, unioned, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+  const closed = offsetPaths(offsetPaths(unioned, JUNCTION_CLOSE_FT), -JUNCTION_CLOSE_FT);
+  const cleaner = new ClipperLib.Clipper();
+  cleaner.AddPaths(closed, ClipperLib.PolyType.ptSubject, true);
+  const tree = new ClipperLib.PolyTree();
+  cleaner.Execute(ClipperLib.ClipType.ctUnion, tree, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+  const holes: TracedRoom[] = [];
+  const walk = (node: ClipperLib.PolyNode, topLevel: boolean) => {
+    if (!node.IsHole() && node.Contour().length > 0) {
+      for (const child of node.Childs()) {
+        if (!child.IsHole() || child.Contour().length === 0) continue;
+        if (!topLevel) continue;
+        const ring = fromClipperPath(child.Contour());
+        holes.push({ ring, areaSqft: shoelaceArea(ring) });
+      }
+    }
+    for (const child of node.Childs()) walk(child, false);
+  };
+  for (const child of tree.Childs()) walk(child, true);
+  return holes.filter((h) => h.areaSqft >= PORCH_MIN_SQFT);
+}
+
+export function traceOpenPorches(
+  model: WallModel,
+  openings: Opening[],
+  strokes: FtSegment[],
+  enclosed: RoomTrace,
+): { rooms: TracedRoom[]; porches: TracedPorch[] } {
+  const building = buildingBoxes(model, openings, enclosed.rooms);
+  const slabs = slabEdgeCandidates(strokes, building);
+  const extraRings = slabs.map((s) => boxRing(strokeBox(s, Math.max(SLAB_THICKNESS_FT, JUNCTION_CLOSE_FT * 2))));
+  // A porch closed at its beam is a hole INSIDE that beam. Adding more
+  // solid outside the beam only thickens the wall; the hole stays put.
+  // Drop beam closures that have a slab edge outside them and retrace
+  // with the slab as the outer barrier instead.
+  const beamOpenings = new Set<Opening>();
+  for (const opening of openings) {
+    if (opening.why !== "header" && opening.why !== "header/window") continue;
+    const horizontal = opening.box.x1 - opening.box.x0 >= opening.box.y1 - opening.box.y0;
+    const hasSlab = slabs.some((s) => {
+      if (horizontal !== isHorizontal(s)) return false;
+      if (horizontal) {
+        const y = (s.y1 + s.y2) / 2;
+        if (y >= opening.box.y0 - 0.05 && y <= opening.box.y1 + 0.05) return false;
+        const overlap = Math.min(Math.max(s.x1, s.x2), opening.box.x1) - Math.max(Math.min(s.x1, s.x2), opening.box.x0);
+        return overlap >= 0.5 * (opening.box.x1 - opening.box.x0);
+      }
+      const x = (s.x1 + s.x2) / 2;
+      if (x >= opening.box.x0 - 0.05 && x <= opening.box.x1 + 0.05) return false;
+      const overlap = Math.min(Math.max(s.y1, s.y2), opening.box.y1) - Math.max(Math.min(s.y1, s.y2), opening.box.y0);
+      return overlap >= 0.5 * (opening.box.y1 - opening.box.y0);
+    });
+    if (hasSlab) beamOpenings.add(opening);
+  }
+  if (extraRings.length === 0) return { rooms: enclosed.rooms, porches: [] };
+
+  const openingsForPorch = openings.filter((o) => !beamOpenings.has(o));
+  const retraced = allHoles(model, openingsForPorch, extraRings);
+  const rooms: TracedRoom[] = [];
+  const porches: TracedPorch[] = [];
+  for (const hole of retraced) {
+    const [cx, cy] = centroid(hole.ring);
+    const prior = enclosed.rooms.find((r) => pointInRing(cx, cy, r.ring));
+    if (!prior) {
+      rooms.push(hole);
+      porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
+      continue;
+    }
+    if (hole.areaSqft > prior.areaSqft + 0.5) {
+      rooms.push(hole);
+      porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
+      continue;
+    }
+    rooms.push(prior);
+  }
+  // Keep any enclosed room the retrace missed (should not happen).
+  for (const prior of enclosed.rooms) {
+    const [cx, cy] = centroid(prior.ring);
+    if (!rooms.some((r) => pointInRing(cx, cy, r.ring))) rooms.push(prior);
+  }
+  return { rooms, porches };
+}
+
+export function clipParsedWallGeometry(parsed: ParsedWallGeometry, bboxNorm: { x0: number; y0: number; x1: number; y1: number }): ParsedWallGeometry {
+  const x0 = bboxNorm.x0 * parsed.widthPt;
+  const y0 = bboxNorm.y0 * parsed.heightPt;
+  const x1 = bboxNorm.x1 * parsed.widthPt;
+  const y1 = bboxNorm.y1 * parsed.heightPt;
+  const hits = (x: number, y: number) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+  const fillPaths = parsed.fillPaths.filter((f) => f.rings.some((r) => r.some(([x, y]) => hits(x, y))));
+  const strokeSegments = parsed.strokeSegments.filter((s) => hits(s.x1, s.y1) || hits(s.x2, s.y2) || hits((s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2));
+  return { fillPaths, strokeSegments, widthPt: parsed.widthPt, heightPt: parsed.heightPt };
+}

@@ -29,6 +29,7 @@ import {
   findWallTone,
   extractWallMask,
   closeOpenings,
+  closePorchSlabEdges,
   traceRegions,
   graySelect,
   traceRegionPolygon,
@@ -75,7 +76,8 @@ export async function tryRasterRoomGeometry(params: {
   const wall = extractWallMask(solidMask, W, H, pxPerFt);
   const dash = graySelect(gray, (v) => v >= 183 && v <= 215 && Math.abs(v - tone) > 8);
   const dark = graySelect(gray, (v) => v < 150);
-  const { barrier } = closeOpenings(wall, dash, dark, W, H, pxPerFt);
+  const { barrier: closed } = closeOpenings(wall, dash, dark, W, H, pxPerFt);
+  const { barrier, porchLabels } = closePorchSlabEdges(closed, dark, W, H, pxPerFt);
   const { labels, regions, outsideLabel } = traceRegions(barrier, W, H);
 
   const epsilonPx = 0.05 * pxPerFt; // build-order step 5's <=0.05ft simplify tolerance
@@ -114,9 +116,35 @@ export async function tryRasterRoomGeometry(params: {
   // same measure lib/__tests__/rasterRoomGeometry.realSheet.test.mts
   // checks against the printed totals.
   const outsidePx = regions.filter((r) => r.label === outsideLabel).reduce((sum, r) => sum + r.pixelCount, 0);
-  const outlineSqft = (W * H - outsidePx) / pxPerFt / pxPerFt;
+  const porchPx = regions.filter((r) => porchLabels.has(r.label)).reduce((sum, r) => sum + r.pixelCount, 0);
+  // Porches sit outside the conditioned/garage outline the printed A/C
+  // total is compared with.
+  const outlineSqft = (W * H - outsidePx - porchPx) / pxPerFt / pxPerFt;
   const sheetCheck = checkOutlineAgainstSheetTotals(outlineSqft, labeled.rooms, printedTotals);
   const { rooms, notes } = applySheetTotalConfidence(labeled.rooms, sheetCheck);
+  const withPorchKind = rooms.map((r) => (porchLabels.has(r.sourceRegionLabel) ? { ...r, kind: "porch" as const, confidence: Math.min(r.confidence, 0.5) } : r));
+  const namedPorchLabels = new Set(withPorchKind.filter((r) => r.kind === "porch").map((r) => r.sourceRegionLabel));
+  for (const region of regions) {
+    if (!porchLabels.has(region.label) || namedPorchLabels.has(region.label)) continue;
+    const sqft = region.pixelCount / pxPerFt / pxPerFt;
+    const polygon = polygonsFt.get(region.label);
+    if (!polygon) continue;
+    withPorchKind.push({
+      names: [],
+      name: "UNRESOLVED PORCH",
+      polygonFt: polygon.map((p) => [p.x, p.y]),
+      netAreaSqft: sqft,
+      grossAreaSqft: sqft,
+      perimeterFt: 0,
+      pinNorm: [polygon[0].x / (W / pxPerFt), polygon[0].y / (H / pxPerFt)],
+      sourceRegionLabel: region.label,
+      confidence: 0.4,
+      kind: "porch",
+    });
+  }
+  const porchNotes = withPorchKind
+    .filter((r) => r.kind === "porch")
+    .map((r) => `room:${r.name} - open-sided porch traced to the slab edge; UNRESOLVED until a person confirms the outline`);
 
-  return { rooms, unresolvedNotes: [...labeled.unresolvedNotes, ...notes] };
+  return { rooms: withPorchKind, unresolvedNotes: [...labeled.unresolvedNotes, ...notes, ...porchNotes] };
 }

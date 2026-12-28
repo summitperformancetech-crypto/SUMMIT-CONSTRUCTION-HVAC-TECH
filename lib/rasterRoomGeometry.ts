@@ -268,7 +268,7 @@ function maxFilter(mask: Uint8Array, w: number, h: number, r: number): Uint8Arra
   return out;
 }
 
-export type OpeningEvidence = "header" | "glass line" | "header/window" | "window/door line" | "door leaf";
+export type OpeningEvidence = "header" | "glass line" | "header/window" | "window/door line" | "door leaf" | "stair edge";
 
 // Is a 45-degree door leaf hinged at either end of the opening? Ported
 // directly from takeoff_reference.py's leaf(): scans short diagonal
@@ -434,6 +434,11 @@ export function closeOpenings(wall: Uint8Array, dash: Uint8Array, dark: Uint8Arr
             if (leafEvidence(darkOriented, W, H, y0, y1, p, q)) why = "door leaf";
           }
         }
+        // A stair flight is a run of evenly spaced treads. Closing the
+        // gap at the top or bottom of the flight splits the stair from
+        // the hall without inventing a wall where none is drawn. Same
+        // spacing rule as lib/vectorWallGeometry.ts's isStairEdge.
+        if (!why && stairEdgeEvidence(dark, ax, w, h, y0, y1, p, q, pxPerFt)) why = "stair edge";
 
         if (why) {
           for (let row = y0; row < y1; row++) for (let col = p; col <= q; col++) setAt(barrier, row, col, 1);
@@ -450,6 +455,52 @@ function transpose(arr: Uint8Array, w: number, h: number): Uint8Array {
   const out = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[x * h + y] = arr[y * w + x];
   return out;
+}
+
+// Evenly spaced tread lines covering the gap, on one side of the wall
+// run. Spacing 0.7-1.1 ft matches a real stair; closer spacing is
+// decking or cabinetry and is rejected. Needs >=3 treads.
+function stairEdgeEvidence(
+  dark: Uint8Array,
+  ax: 0 | 1,
+  w: number,
+  h: number,
+  y0: number,
+  y1: number,
+  p: number,
+  q: number,
+  pxPerFt: number,
+): boolean {
+  const W = ax === 0 ? w : h;
+  const H = ax === 0 ? h : w;
+  const at = (row: number, col: number) => (ax === 0 ? dark[row * w + col] : dark[col * w + row]);
+  const minSpacing = 0.7 * pxPerFt;
+  const maxSpacing = 1.1 * pxPerFt;
+  const firstReach = 1.5 * pxPerFt;
+  const reach = firstReach + maxSpacing * 3;
+  const treadRows: number[] = [];
+  const rowLo = Math.max(0, Math.floor(y0 - reach));
+  const rowHi = Math.min(H - 1, Math.ceil(y1 + reach));
+  for (let row = rowLo; row <= rowHi; row++) {
+    if (row >= y0 && row < y1) continue;
+    let sum = 0;
+    for (let c = p; c < q; c++) sum += at(row, c);
+    if (q > p && sum / (q - p) >= 0.8) treadRows.push(row);
+  }
+  for (const side of [-1, 1] as const) {
+    const distances = treadRows
+      .filter((row) => (side === 1 ? row >= y1 : row < y0))
+      .map((row) => (side === 1 ? row - y1 : y0 - 1 - row))
+      .sort((a, b) => a - b);
+    if (distances.length < 3 || distances[0] > firstReach) continue;
+    const spacing = distances[1] - distances[0];
+    if (spacing < minSpacing || spacing > maxSpacing) continue;
+    let treadCount = 2;
+    for (let i = 2; i < distances.length && Math.abs(distances[i] - distances[i - 1] - spacing) <= 0.1 * pxPerFt; i++) treadCount++;
+    if (treadCount >= 3) return true;
+  }
+  void W;
+  return false;
 }
 
 export type TracedRegion = { label: number; pixelCount: number; minX: number; minY: number; maxX: number; maxY: number };
@@ -501,19 +552,120 @@ export const MIN_ROOM_SQFT = 6;
 // half of step 5 - the caller surfaces these to a human rather than
 // quietly omitting them from the room list.
 //
-// Known gap, not yet handled by this function or anything else in this
-// module: porches. Every porch on the real Schneider sheet has at
-// least one open (column-and-beam, no wall) side, so this pipeline's
-// wall-based flood fill always merges it into the single outsideLabel
-// region - it never becomes its own traceable region at all, named or
-// not. The task spec calls for tracing a porch to its SLAB edge (a
-// separate line from the wall network) instead, which needs its own
-// real-data investigation before it can be built - not done yet. A
-// porch is therefore invisible to flagUnmatchedRegions, not wrongly
-// flagged by it; it simply isn't produced as a region in the first
-// place until that work exists.
+// Porches are traced separately by closePorchSlabEdges (slab-edge lines,
+// not walls). An unnamed porch region still surfaces here if labeling
+// did not match it.
 export function flagUnmatchedRegions(regions: TracedRegion[], outsideLabel: number, matchedLabels: ReadonlySet<number>, pxPerFt: number): TracedRegion[] {
   return regions.filter((r) => r.label !== outsideLabel && !matchedLabels.has(r.label) && r.pixelCount / pxPerFt / pxPerFt >= MIN_ROOM_SQFT);
+}
+
+// Open-sided porches have no wall on at least one side. After rooms are
+// traced, dark slab-edge lines sitting just outside the building are
+// painted as barriers so the porch becomes its own region instead of
+// leaking into the page background. Dimension lines (ticks at both
+// ends) are left alone. Never invents a wall: only drawn dark lines
+// that touch the building or another slab line are used.
+export function closePorchSlabEdges(
+  barrier: Uint8Array,
+  dark: Uint8Array,
+  w: number,
+  h: number,
+  pxPerFt: number,
+): { barrier: Uint8Array; porchLabels: Set<number> } {
+  const { labels, outsideLabel } = traceRegions(barrier, w, h);
+  const next = barrier.slice();
+  const isOutside = (i: number) => labels[i] === outsideLabel;
+  // Grow dark slab-edge lines that touch the building, including a
+  // return leg several feet out. A dimension line is skipped when both
+  // ends carry a tick (short diagonal).
+  const tickReach = Math.max(2, Math.round(0.25 * pxPerFt));
+  const hasTickNear = (x: number, y: number) => {
+    for (let dy = -tickReach; dy <= tickReach; dy++) {
+      for (let dx = -tickReach; dx <= tickReach; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        if (dark[yy * w + xx] && Math.abs(dx) > 0 && Math.abs(dy) > 0) return true;
+      }
+    }
+    return false;
+  };
+  const seen = new Uint8Array(w * h);
+  const stack: number[] = [];
+  const touch = Math.max(2, Math.round(0.35 * pxPerFt));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!dark[i] || !isOutside(i) || barrier[i]) continue;
+      let near = false;
+      for (let dy = -touch; dy <= touch && !near; dy++) {
+        for (let dx = -touch; dx <= touch; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (barrier[yy * w + xx]) {
+            near = true;
+            break;
+          }
+        }
+      }
+      if (near) stack.push(i);
+    }
+  }
+  while (stack.length > 0) {
+    const i = stack.pop()!;
+    if (seen[i]) continue;
+    seen[i] = 1;
+    const x = i % w;
+    const y = (i / w) | 0;
+    if (!dark[i] || !isOutside(i)) continue;
+    // A tick is a short diagonal. A slab corner also has diagonal
+    // neighbours (the two legs meet), so only skip a pixel that is NOT
+    // part of a long axis-aligned run.
+    const onLongRun = (() => {
+      let horiz = 0, vert = 0;
+      for (let d = -tickReach * 2; d <= tickReach * 2; d++) {
+        if (x + d >= 0 && x + d < w && dark[y * w + (x + d)]) horiz++;
+        if (y + d >= 0 && y + d < h && dark[(y + d) * w + x]) vert++;
+      }
+      return horiz >= tickReach * 2 || vert >= tickReach * 2;
+    })();
+    // Skip isolated tick marks. A slab corner also has diagonal
+    // neighbours, but those pixels sit on a long run and must stay.
+    if (!onLongRun && hasTickNear(x, y)) continue;
+    next[i] = 1;
+    // 1px lines leave corner gaps; thicken the slab barrier by one pixel
+    // so the porch actually closes.
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        if (isOutside(yy * w + xx)) next[yy * w + xx] = 1;
+      }
+    }
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const j = yy * w + xx;
+        if (!seen[j] && dark[j] && isOutside(j)) stack.push(j);
+      }
+    }
+  }
+
+  const retraced = traceRegions(next, w, h);
+  const porchLabels = new Set<number>();
+  for (const r of retraced.regions) {
+    if (r.label === retraced.outsideLabel) continue;
+    // A porch is a region that was outside before slab edges closed.
+    let wasOutside = 0;
+    for (let y = r.minY; y <= r.maxY; y++) {
+      for (let x = r.minX; x <= r.maxX; x++) {
+        if (retraced.labels[y * w + x] === r.label && labels[y * w + x] === outsideLabel) wasOutside++;
+      }
+    }
+    if (wasOutside > r.pixelCount * 0.5 && r.pixelCount / pxPerFt / pxPerFt >= MIN_ROOM_SQFT) porchLabels.add(r.label);
+  }
+  return { barrier: next, porchLabels };
 }
 
 export function graySelect(gray: Grayscale, test: (v: number) => boolean): Uint8Array {

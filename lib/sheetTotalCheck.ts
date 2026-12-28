@@ -150,7 +150,11 @@ const GARAGE_KEYWORDS = ["GARAGE", "CARPORT"];
 const PORCH_KEYWORDS = ["PORCH", "PATIO", "LANAI", "BREEZEWAY"];
 const ATTIC_KEYWORDS = ["ATTIC", "CRAWL SPACE", "CRAWLSPACE"];
 
-export function classifyRoomKind(name: string): RoomKind {
+export function classifyRoomKind(name: string, geometricKind?: RoomKind | null): RoomKind {
+  // Geometry wins when the tracer already knows this region is an
+  // open-sided porch (slab edge, no enclosing walls). An unnamed porch
+  // must not fall through to "conditioned" just because OCR found no name.
+  if (geometricKind && geometricKind !== "conditioned") return geometricKind;
   const upper = name.toUpperCase();
   if (GARAGE_KEYWORDS.some((k) => upper.includes(k))) return "garage";
   if (PORCH_KEYWORDS.some((k) => upper.includes(k))) return "porch";
@@ -185,8 +189,8 @@ export type SheetTotalCheck = {
 // walls and closets together (lib/rasterRoomGeometryStage.ts). It is
 // compared with printed A/C plus the printed total of every
 // non-conditioned kind that was traced inside it (a garage, an attic, an
-// enclosed porch). Open porches merge into the outside, so they are
-// neither in the outline nor added. If a non-conditioned space was traced
+// enclosed porch). Open porches traced to the slab edge sit outside the
+// house+garage outline and are not added to it. If a non-conditioned space was traced
 // but the sheet prints no total for it, the check is unresolved: never
 // guessed, never skipped. A space inside the outline that the printed
 // totals leave out (a stair opening open to below) makes it disagree,
@@ -200,7 +204,7 @@ const PRINTED_AC_PATTERN = /\bA\s*\/?\s*C\b|\bAIR[\s-]*CONDITION|\bCONDITIONED\b
 
 export function checkOutlineAgainstSheetTotals(
   outlineSqft: number,
-  rooms: { names: string[] }[],
+  rooms: { names: string[]; kind?: RoomKind }[],
   printedTotals: PrintedAreaTotal[] | null,
 ): SheetTotalCheck {
   const base = { sumSqft: outlineSqft };
@@ -218,7 +222,9 @@ export function checkOutlineAgainstSheetTotals(
     };
   }
 
-  const tracedKinds = new Set(rooms.flatMap((r) => r.names.map(classifyRoomKind)).filter((k): k is Exclude<RoomKind, "conditioned"> => k !== "conditioned"));
+  const tracedKinds = new Set(
+    rooms.flatMap((r) => (r.names.length > 0 ? r.names.map((n) => classifyRoomKind(n, r.kind)) : [classifyRoomKind("", r.kind)])).filter((k): k is Exclude<RoomKind, "conditioned"> => k !== "conditioned"),
+  );
   let expected = acEntry.sqft;
   const parts = [`${acEntry.label} ${acEntry.sqft}`];
   for (const kind of tracedKinds) {
@@ -275,7 +281,7 @@ export function applySheetTotalConfidence(
 
   const revised = rooms.map((r) => {
     if (r.names.length > 1) return r; // compound case - labelRasterRegions's own 0.6 stands
-    if (classifyRoomKind(r.name) !== "conditioned") return r; // not covered by this check
+    if (classifyRoomKind(r.name, r.kind) !== "conditioned") return r; // not covered by this check
     const confidence = sheetCheck.status === "pass" ? 0.95 : sheetCheck.status === "warning" ? 0.75 : 0.5;
     return { ...r, confidence };
   });

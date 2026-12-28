@@ -9,7 +9,7 @@ Phase name: Fix the order of operations. One guided stepper, every stage gated o
 
 ## Next Work: Takeoff and Estimating
 Run in order from `docs/takeoff-standard/prompts/`, one fresh session each. Finish, test and commit each before starting the next.
-1. `01-floor-plan-extraction.md`: built on `fix-room-takeoff`, not merged to `main`. Vector wall tracing (`lib/vectorWallGeometry.ts`) in progress as of 2026-12-27.
+1. `01-floor-plan-extraction.md`: built on `fix-room-takeoff`, not merged to `main`. Remaining takeoff gaps (hall/stair split, open-sided porches, per-viewport scale) closed 2026-12-28 on `cursor/room-takeoff-gaps-2686`.
 2. `02-takeoff-conditions.md`: not started.
 3. `03-takeoff-packet.md`: not started.
 4. `04-estimating-system.md`: not started.
@@ -349,6 +349,7 @@ Implementation prompt: `FIX-ROOM-TAKEOFF.md` (repo root). Its golden data lives 
 - **Failed AI requests** were not logged or stored and left their run "running" forever. The error is now kept in `extraction_error.error_message` (shown on the Failed badge) and every early exit closes the run.
 - **Dimension check** (scale gate method 3) agreed on 1 of 12 readings on A3.0 and 0 on A3.1, so every sheet needed a person. Rewritten: one candidate per tick-to-tick span (chained dimensions), measured tick to tick (no overshoot), filled-slash ticks grouped by overlap (verticals were exactly 0.375 ft short), ticks must cross the line, labels must sit tight against their span, fraction glyphs parse, vertical labels rotated upright, center-label OCR, table grids read last, 20 reads.
 - **Live result (test project, full re-extraction):** A3.1 confirmed its own scale with no person (10 readings at 0.05556 ft/pt = 1/4"); A3.0's saved decision carried over and its dimension check now independently agrees (11 readings). A3.1 rooms within 1% of golden: Bedrooms #3/#4/#5, Bathrooms #3/#4, Unfinished Attic; closets and vanity alcoves flagged for a name. Exact drawn labels stored in `label_text_exact`.
-- **Still open:** A3.1's upstairs hall and stair opening trace as one 189 sf region named only "STAIRS" (no wall between them; a person must split it); porches untraced; per-viewport measurement not built; nothing deployed to Vercel. The test account is banned again.
+- **Still open at that live run:** A3.1's upstairs hall and stair opening traced as one 189 sf region named only "STAIRS"; porches untraced; per-viewport measurement not built; nothing deployed to Vercel. The test account is banned again.
+- **Closed 2026-12-28 (synthetic-verified, real-sheet fixtures absent here):** stair-edge split of hall vs stair; porch traced to slab edge and left UNRESOLVED; mixed-scale sheets measured per viewport. See `docs/extraction-benchmark-results.md`.
 - **Found, not touched:** files duplicated with a " 2" suffix across the repo (in `node_modules`, `.git/index 2`, `.claude/settings.local 2.json`, and `.next`, where they broke `tsc` and were removed), consistent with iCloud Drive syncing `~/Documents`. Worth moving the repo out of a synced folder.
 - Verification: `tsc --noEmit` clean; eslint clean on every changed file; `vitest run` 45 files / 663 tests green (+15 in `scaleDecision.test.mts`); `next build` clean.

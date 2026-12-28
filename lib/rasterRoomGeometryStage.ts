@@ -38,7 +38,7 @@ import {
   type PolyPoint,
 } from "./rasterRoomGeometry";
 import { labelRasterRegions, type RasterLabelingResult } from "./rasterRoomLabeling";
-import { findPrintedAreaTotals, checkConditionedAreaAgainstSheetTotal, applySheetTotalConfidence } from "./sheetTotalCheck";
+import { findPrintedAreaTotals, checkOutlineAgainstSheetTotals, applySheetTotalConfidence } from "./sheetTotalCheck";
 
 export async function tryRasterRoomGeometry(params: {
   fileBuffer: Buffer;
@@ -109,7 +109,13 @@ export async function tryRasterRoomGeometry(params: {
   // logic and why it only ever touches `confidence`/notes, never the
   // measured geometry itself.
   const printedTotals = await findPrintedAreaTotals(textRuns, ocr);
-  const sheetCheck = checkConditionedAreaAgainstSheetTotal(labeled.rooms, printedTotals);
+  // The building's outer outline on this sheet: every pixel that is not
+  // the outside background (rooms, walls and closets together) - the
+  // same measure lib/__tests__/rasterRoomGeometry.realSheet.test.mts
+  // checks against the printed totals.
+  const outsidePx = regions.filter((r) => r.label === outsideLabel).reduce((sum, r) => sum + r.pixelCount, 0);
+  const outlineSqft = (W * H - outsidePx) / pxPerFt / pxPerFt;
+  const sheetCheck = checkOutlineAgainstSheetTotals(outlineSqft, labeled.rooms, printedTotals);
   const { rooms, notes } = applySheetTotalConfidence(labeled.rooms, sheetCheck);
 
   return { rooms, unresolvedNotes: [...labeled.unresolvedNotes, ...notes] };

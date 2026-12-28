@@ -5,7 +5,7 @@ import {
   detectPrintedAreaCaptionCandidates,
   findPrintedAreaTotals,
   classifyRoomKind,
-  checkConditionedAreaAgainstSheetTotal,
+  checkOutlineAgainstSheetTotals,
   applySheetTotalConfidence,
   SHEET_TOTAL_PASS_TOLERANCE_PCT,
   SHEET_TOTAL_WARNING_TOLERANCE_PCT,
@@ -114,48 +114,68 @@ describe("classifyRoomKind", () => {
   });
 });
 
-describe("checkConditionedAreaAgainstSheetTotal", () => {
-  const rooms = [
-    { names: ["Living Room"], netAreaSqft: 370 },
-    { names: ["Master Bedroom"], netAreaSqft: 226 },
-    { names: ["2-Car Garage"], netAreaSqft: 531 }, // excluded from the conditioned sum
-  ];
+describe("checkOutlineAgainstSheetTotals", () => {
+  const house = [{ names: ["Living Room"] }, { names: ["Master Bedroom"] }];
+  const withGarage = [...house, { names: ["2-Car Garage"] }];
 
-  it("passes within 1%", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "A/C", sqft: 595 }]);
+  it("passes when the outline matches printed A/C plus the printed total of a traced garage (Schneider A3.0: 2,902 vs 2,350 + 553)", () => {
+    const result = checkOutlineAgainstSheetTotals(2902, withGarage, [
+      { label: "A/C", sqft: 2350 },
+      { label: "GARAGE", sqft: 553 },
+      { label: "PORCHES", sqft: 564 },
+    ]);
     expect(result.status).toBe("pass");
-    expect(result.sumSqft).toBeCloseTo(596, 5);
-    expect(result.diffPct).toBeLessThanOrEqual(SHEET_TOTAL_PASS_TOLERANCE_PCT);
+    expect(result.printedSqft).toBe(2903);
+    expect(result.reason).toMatch(/A\/C 2350 \+ GARAGE 553 = 2903/);
+  });
+
+  it("does not add porches that were not traced inside the outline (open porches merge into the outside)", () => {
+    const result = checkOutlineAgainstSheetTotals(2350, house, [
+      { label: "A/C", sqft: 2350 },
+      { label: "PORCHES", sqft: 564 },
+    ]);
+    expect(result.status).toBe("pass");
+    expect(result.printedSqft).toBe(2350);
   });
 
   it("warns between 1% and 3%", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "A/C", sqft: 580 }]);
+    const result = checkOutlineAgainstSheetTotals(2350 * 1.02, house, [{ label: "A/C", sqft: 2350 }]);
     expect(result.status).toBe("warning");
     expect(result.diffPct).toBeGreaterThan(SHEET_TOTAL_PASS_TOLERANCE_PCT);
     expect(result.diffPct).toBeLessThanOrEqual(SHEET_TOTAL_WARNING_TOLERANCE_PCT);
   });
 
-  it("is unresolved beyond 3%", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "A/C", sqft: 500 }]);
+  it("is unresolved beyond 3%, e.g. a stair opening inside the outline that A/C leaves out (Schneider A3.1: 1,027 vs 688 + 255)", () => {
+    const result = checkOutlineAgainstSheetTotals(1027, [...house, { names: ["Unfinished Attic"] }], [
+      { label: "A/C", sqft: 688 },
+      { label: "ATTIC", sqft: 255 },
+    ]);
     expect(result.status).toBe("unresolved");
+    expect(result.printedSqft).toBe(943);
     expect(result.diffPct).toBeGreaterThan(SHEET_TOTAL_WARNING_TOLERANCE_PCT);
   });
 
+  it("is unresolved when a garage was traced but the sheet prints no garage area - never guessed or skipped", () => {
+    const result = checkOutlineAgainstSheetTotals(2902, withGarage, [{ label: "A/C", sqft: 2350 }]);
+    expect(result.status).toBe("unresolved");
+    expect(result.reason).toMatch(/garage was traced inside the outline but the sheet prints no garage area/);
+  });
+
   it("is unresolved with no printed total at all", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, null);
+    const result = checkOutlineAgainstSheetTotals(2902, house, null);
     expect(result.status).toBe("unresolved");
     expect(result.reason).toMatch(/no printed area total/);
   });
 
   it("is unresolved when printed totals exist but none is labeled as the conditioned area", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "PORCHES", sqft: 564 }]);
+    const result = checkOutlineAgainstSheetTotals(2902, house, [{ label: "PORCHES", sqft: 564 }]);
     expect(result.status).toBe("unresolved");
     expect(result.reason).toMatch(/none labeled as the conditioned/);
   });
 
-  it("excludes garage/porch/attic rooms from the summed area", () => {
-    const result = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "A/C", sqft: 596 }]);
-    expect(result.sumSqft).toBeCloseTo(596, 5); // 370 + 226, not +531 garage
+  it("would never pass the old way: hand-measured room interiors alone fall 8.8% short of the printed A/C", () => {
+    // golden A3.0 conditioned interiors sum to 2,142.8 sf; the outline is what matches the printed figures
+    expect(checkOutlineAgainstSheetTotals(2142.8, house, [{ label: "A/C", sqft: 2350 }]).status).toBe("unresolved");
   });
 });
 

@@ -163,52 +163,93 @@ export const SHEET_TOTAL_WARNING_TOLERANCE_PCT = 3;
 
 export type SheetTotalCheck = {
   status: "pass" | "warning" | "unresolved";
+  /** the traced outer outline's area on this sheet (checkOutlineAgainstSheetTotals). */
   sumSqft: number;
   printedSqft: number | null;
   diffPct: number | null;
   reason: string;
 };
 
-// Sums only the CONDITIONED rooms (garage/porch/attic are never part of
-// this check, per the build order's "garage/porches never counted as
-// conditioned") and compares against whichever printed entry is
-// actually labeled as the conditioned/A-C total - a sheet that prints
-// other areas (porches, garage) but no conditioned total at all is
-// "unresolved", not matched against the wrong number.
-export function checkConditionedAreaAgainstSheetTotal(
-  rooms: { names: string[]; netAreaSqft: number }[],
+// Compares the traced OUTER OUTLINE of the building on this sheet with
+// the sum of the sheet's printed area totals for everything inside it.
+//
+// Replaced 2026-12-27: the earlier check summed the conditioned rooms'
+// interior (net) areas and compared that with the printed A/C figure,
+// which an architect measures to the outside of the framing, walls
+// included. Like was never compared with like: even the hand-measured
+// golden rooms on Schneider A3.0 sum to 2,142.8 sf against the printed
+// 2,350 sf (8.8% under), so the check could never pass on a real sheet
+// and every room stayed "needs confirmation" whatever the measurement.
+//
+// The outline is everything that is not the outside background: rooms,
+// walls and closets together (lib/rasterRoomGeometryStage.ts). It is
+// compared with printed A/C plus the printed total of every
+// non-conditioned kind that was traced inside it (a garage, an attic, an
+// enclosed porch). Open porches merge into the outside, so they are
+// neither in the outline nor added. If a non-conditioned space was traced
+// but the sheet prints no total for it, the check is unresolved: never
+// guessed, never skipped. A space inside the outline that the printed
+// totals leave out (a stair opening open to below) makes it disagree,
+// which is the correct, conservative result.
+const PRINTED_KIND_PATTERNS: Record<Exclude<RoomKind, "conditioned">, RegExp> = {
+  garage: /GARAGE|CARPORT/i,
+  attic: /ATTIC/i,
+  porch: /PORCH|PATIO|LANAI|BREEZEWAY/i,
+};
+const PRINTED_AC_PATTERN = /\bA\s*\/?\s*C\b|\bAIR[\s-]*CONDITION|\bCONDITIONED\b|\bLIVING\s+AREA\b|\bHEATED\b/i;
+
+export function checkOutlineAgainstSheetTotals(
+  outlineSqft: number,
+  rooms: { names: string[] }[],
   printedTotals: PrintedAreaTotal[] | null,
 ): SheetTotalCheck {
-  const conditionedRooms = rooms.filter((r) => r.names.every((n) => classifyRoomKind(n) === "conditioned"));
-  const sumSqft = conditionedRooms.reduce((s, r) => s + r.netAreaSqft, 0);
-
+  const base = { sumSqft: outlineSqft };
   if (!printedTotals || printedTotals.length === 0) {
-    return { status: "unresolved", sumSqft, printedSqft: null, diffPct: null, reason: "no printed area total found on this sheet to check against" };
+    return { ...base, status: "unresolved", printedSqft: null, diffPct: null, reason: "no printed area total found on this sheet to check against" };
   }
-  const acEntry = printedTotals.find((p) => /\bA\s*\/?\s*C\b|\bAIR[\s-]*CONDITION/i.test(p.label));
+  const acEntry = printedTotals.find((p) => PRINTED_AC_PATTERN.test(p.label));
   if (!acEntry) {
     return {
+      ...base,
       status: "unresolved",
-      sumSqft,
       printedSqft: null,
       diffPct: null,
       reason: `printed area total(s) found (${printedTotals.map((p) => p.label).join(", ")}) but none labeled as the conditioned/A-C area`,
     };
   }
 
-  const diffPct = Math.abs(sumSqft / acEntry.sqft - 1) * 100;
+  const tracedKinds = new Set(rooms.flatMap((r) => r.names.map(classifyRoomKind)).filter((k): k is Exclude<RoomKind, "conditioned"> => k !== "conditioned"));
+  let expected = acEntry.sqft;
+  const parts = [`${acEntry.label} ${acEntry.sqft}`];
+  for (const kind of tracedKinds) {
+    const entry = printedTotals.find((p) => PRINTED_KIND_PATTERNS[kind].test(p.label));
+    if (!entry) {
+      return {
+        ...base,
+        status: "unresolved",
+        printedSqft: null,
+        diffPct: null,
+        reason: `a ${kind} was traced inside the outline but the sheet prints no ${kind} area to include in the comparison`,
+      };
+    }
+    expected += entry.sqft;
+    parts.push(`${entry.label} ${entry.sqft}`);
+  }
+
+  const diffPct = Math.abs(outlineSqft / expected - 1) * 100;
+  const against = `traced outline ${outlineSqft.toFixed(0)} sf vs printed ${parts.join(" + ")} = ${expected} sf`;
   if (diffPct <= SHEET_TOTAL_PASS_TOLERANCE_PCT) {
-    return { status: "pass", sumSqft, printedSqft: acEntry.sqft, diffPct, reason: `within ${SHEET_TOTAL_PASS_TOLERANCE_PCT}% of the sheet's printed ${acEntry.sqft} sf` };
+    return { ...base, status: "pass", printedSqft: expected, diffPct, reason: `${against}, within ${SHEET_TOTAL_PASS_TOLERANCE_PCT}%` };
   }
   if (diffPct <= SHEET_TOTAL_WARNING_TOLERANCE_PCT) {
-    return { status: "warning", sumSqft, printedSqft: acEntry.sqft, diffPct, reason: `${diffPct.toFixed(1)}% off the sheet's printed ${acEntry.sqft} sf - within warning range` };
+    return { ...base, status: "warning", printedSqft: expected, diffPct, reason: `${against}, ${diffPct.toFixed(1)}% off - within warning range` };
   }
   return {
+    ...base,
     status: "unresolved",
-    sumSqft,
-    printedSqft: acEntry.sqft,
+    printedSqft: expected,
     diffPct,
-    reason: `${diffPct.toFixed(1)}% off the sheet's printed ${acEntry.sqft} sf - exceeds the ${SHEET_TOTAL_WARNING_TOLERANCE_PCT}% warning tolerance`,
+    reason: `${against}, ${diffPct.toFixed(1)}% off - exceeds the ${SHEET_TOTAL_WARNING_TOLERANCE_PCT}% warning tolerance`,
   };
 }
 
@@ -219,7 +260,7 @@ export function checkConditionedAreaAgainstSheetTotal(
 // by labelRasterRegions itself - this never touches that), a
 // conditioned room on a sheet with no usable printed total or one that
 // disagrees. Garage/porch/attic rooms aren't covered by the sheet
-// total at all (see checkConditionedAreaAgainstSheetTotal) and keep
+// total's room confidence (see checkOutlineAgainstSheetTotals) and keep
 // whatever confidence labelRasterRegions already gave them.
 export function applySheetTotalConfidence(
   rooms: RasterRoomResult[],
@@ -228,7 +269,7 @@ export function applySheetTotalConfidence(
   const notes: string[] = [];
   if (sheetCheck.status !== "pass") {
     notes.push(
-      `sheet-total check: ${sheetCheck.reason} (summed conditioned area ${sheetCheck.sumSqft.toFixed(1)} sf) - every conditioned room on this sheet needs confirmation`,
+      `sheet-total check: ${sheetCheck.reason} - every conditioned room on this sheet needs confirmation`,
     );
   }
 

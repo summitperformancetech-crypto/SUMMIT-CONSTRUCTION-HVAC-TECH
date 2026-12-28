@@ -24,7 +24,7 @@ import {
   type Canvas,
 } from "./syntheticPlan";
 import { findWallTone, extractWallMask, closeOpenings, traceRegions, graySelect } from "../rasterRoomGeometry";
-import { checkConditionedAreaAgainstSheetTotal, applySheetTotalConfidence } from "../sheetTotalCheck";
+import { checkOutlineAgainstSheetTotals, applySheetTotalConfidence } from "../sheetTotalCheck";
 import type { RasterRoomResult } from "../rasterRoomLabeling";
 
 const PX_PER_FT = 24;
@@ -176,7 +176,8 @@ describe("synthetic acceptance suite", () => {
       confidence: 0.9, // the old flat constant this mechanism replaces
     });
     const rooms = [room("Living Room", 180), room("Bedroom", 120)];
-    const sheetCheck = checkConditionedAreaAgainstSheetTotal(rooms, [{ label: "A/C", sqft: 330 }]);
+    // the traced outline (300 sf here) against a printed A/C 10% larger
+    const sheetCheck = checkOutlineAgainstSheetTotals(300, rooms, [{ label: "A/C", sqft: 330 }]);
     expect(sheetCheck.status).toBe("unresolved");
     expect(sheetCheck.diffPct).toBeCloseTo(9.1, 1);
 

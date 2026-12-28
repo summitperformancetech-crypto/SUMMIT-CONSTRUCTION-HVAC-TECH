@@ -559,12 +559,158 @@ export function flagUnmatchedRegions(regions: TracedRegion[], outsideLabel: numb
   return regions.filter((r) => r.label !== outsideLabel && !matchedLabels.has(r.label) && r.pixelCount / pxPerFt / pxPerFt >= MIN_ROOM_SQFT);
 }
 
+// A porch is a usable outdoor floor, not a dimension band. 2.5 ft is
+// below any real porch depth and above the 1.1-1.5 ft strips that
+// dimension lines and witness ticks close against a wall.
+export const MIN_PORCH_DEPTH_FT = 2.5;
+export const MAX_PORCH_ASPECT = 8;
+export const MIN_PORCH_WALL_ABUT_FT = 3;
+
+function runLengthAt(dark: Uint8Array, w: number, h: number, x: number, y: number, axis: "h" | "v"): number {
+  let n = 1;
+  if (axis === "h") {
+    for (let xx = x - 1; xx >= 0 && dark[y * w + xx]; xx--) n++;
+    for (let xx = x + 1; xx < w && dark[y * w + xx]; xx++) n++;
+  } else {
+    for (let yy = y - 1; yy >= 0 && dark[yy * w + x]; yy--) n++;
+    for (let yy = y + 1; yy < h && dark[yy * w + x]; yy++) n++;
+  }
+  return n;
+}
+
+function hasDiagonalTick(dark: Uint8Array, w: number, h: number, x: number, y: number, reach: number, minLong: number): boolean {
+  // A slab corner also has diagonal neighbours (the two legs meet). That
+  // is not a tick: both legs are long runs. A dimension tick is a short
+  // diagonal that is not itself a long wall-like run.
+  if (runLengthAt(dark, w, h, x, y, "h") >= minLong && runLengthAt(dark, w, h, x, y, "v") >= minLong) return false;
+  for (let dy = -reach; dy <= reach; dy++) {
+    for (let dx = -reach; dx <= reach; dx++) {
+      if (dx === 0 || dy === 0) continue;
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      if (!dark[yy * w + xx]) continue;
+      if (runLengthAt(dark, w, h, xx, yy, "h") >= minLong || runLengthAt(dark, w, h, xx, yy, "v") >= minLong) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Dimension lines are long dark runs with tick marks along them.
+// Witness lines are the short perpendiculars from the wall to that
+// string. Neither is a slab edge.
+function markDimensionNetwork(dark: Uint8Array, barrier: Uint8Array, w: number, h: number, pxPerFt: number): Uint8Array {
+  const dim = new Uint8Array(w * h);
+  const tickReach = Math.max(2, Math.round(0.25 * pxPerFt));
+  const minRun = Math.max(4, Math.round(2 * pxPerFt));
+
+  const markRun = (axis: "h" | "v") => {
+    const major = axis === "h" ? h : w;
+    const minor = axis === "h" ? w : h;
+    for (let a = 0; a < major; a++) {
+      let start = -1;
+      for (let b = 0; b <= minor; b++) {
+        const x = axis === "h" ? b : a;
+        const y = axis === "h" ? a : b;
+        const on = b < minor && dark[y * w + x] === 1 && barrier[y * w + x] === 0;
+        if (on && start < 0) start = b;
+        if (!on && start >= 0) {
+          if (b - start >= minRun) {
+            let ticks = 0;
+            const tickAt: number[] = [];
+            for (let p = start; p < b; p++) {
+              const xx = axis === "h" ? p : a;
+              const yy = axis === "h" ? a : p;
+              if (hasDiagonalTick(dark, w, h, xx, yy, tickReach, minRun)) {
+                if (tickAt.length === 0 || p - tickAt[tickAt.length - 1] > tickReach) {
+                  ticks++;
+                  tickAt.push(p);
+                }
+              }
+            }
+            // Two or more ticks along a long run is a dimension string.
+            // A slab edge has none, or a single corner where two legs meet.
+            if (ticks >= 2) {
+              for (let p = start; p < b; p++) {
+                const xx = axis === "h" ? p : a;
+                const yy = axis === "h" ? a : p;
+                dim[yy * w + xx] = 1;
+              }
+            }
+          }
+          start = -1;
+        }
+      }
+    }
+  };
+  markRun("h");
+  markRun("v");
+
+  // Witness / extension lines: short runs that touch both the building
+  // and a dimension string.
+  const touch = Math.max(2, Math.round(0.4 * pxPerFt));
+  const nearMask = (mask: Uint8Array, x: number, y: number) => {
+    for (let dy = -touch; dy <= touch; dy++) {
+      for (let dx = -touch; dx <= touch; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        if (mask[yy * w + xx]) return true;
+      }
+    }
+    return false;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!dark[i] || barrier[i] || dim[i]) continue;
+      if (nearMask(barrier, x, y) && nearMask(dim, x, y)) dim[i] = 1;
+    }
+  }
+  return dim;
+}
+
+function regionAbutsBuilding(
+  labels: Int32Array,
+  label: number,
+  barrier: Uint8Array,
+  w: number,
+  h: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): number {
+  let abut = 0;
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      if (labels[y * w + x] !== label) continue;
+      if (
+        (x > 0 && barrier[y * w + (x - 1)]) ||
+        (x + 1 < w && barrier[y * w + (x + 1)]) ||
+        (y > 0 && barrier[(y - 1) * w + x]) ||
+        (y + 1 < h && barrier[(y + 1) * w + x])
+      ) {
+        abut++;
+      }
+    }
+  }
+  return abut;
+}
+
+export function isPlausiblePorchRegion(widthFt: number, heightFt: number, abutFt: number): boolean {
+  const depth = Math.min(widthFt, heightFt);
+  const span = Math.max(widthFt, heightFt);
+  if (depth < MIN_PORCH_DEPTH_FT) return false;
+  if (span / Math.max(depth, 1e-6) > MAX_PORCH_ASPECT) return false;
+  if (abutFt < MIN_PORCH_WALL_ABUT_FT) return false;
+  return true;
+}
+
 // Open-sided porches have no wall on at least one side. After rooms are
 // traced, dark slab-edge lines sitting just outside the building are
 // painted as barriers so the porch becomes its own region instead of
-// leaking into the page background. Dimension lines (ticks at both
-// ends) are left alone. Never invents a wall: only drawn dark lines
-// that touch the building or another slab line are used.
+// leaking into the page background. Dimension lines, witness lines, and
+// thin high-aspect strips are never treated as porches.
 export function closePorchSlabEdges(
   barrier: Uint8Array,
   dark: Uint8Array,
@@ -575,28 +721,14 @@ export function closePorchSlabEdges(
   const { labels, outsideLabel } = traceRegions(barrier, w, h);
   const next = barrier.slice();
   const isOutside = (i: number) => labels[i] === outsideLabel;
-  // Grow dark slab-edge lines that touch the building, including a
-  // return leg several feet out. A dimension line is skipped when both
-  // ends carry a tick (short diagonal).
-  const tickReach = Math.max(2, Math.round(0.25 * pxPerFt));
-  const hasTickNear = (x: number, y: number) => {
-    for (let dy = -tickReach; dy <= tickReach; dy++) {
-      for (let dx = -tickReach; dx <= tickReach; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        const xx = x + dx, yy = y + dy;
-        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-        if (dark[yy * w + xx] && Math.abs(dx) > 0 && Math.abs(dy) > 0) return true;
-      }
-    }
-    return false;
-  };
+  const dimension = markDimensionNetwork(dark, barrier, w, h, pxPerFt);
   const seen = new Uint8Array(w * h);
   const stack: number[] = [];
   const touch = Math.max(2, Math.round(0.35 * pxPerFt));
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = y * w + x;
-      if (!dark[i] || !isOutside(i) || barrier[i]) continue;
+      if (!dark[i] || !isOutside(i) || barrier[i] || dimension[i]) continue;
       let near = false;
       for (let dy = -touch; dy <= touch && !near; dy++) {
         for (let dx = -touch; dx <= touch; dx++) {
@@ -617,29 +749,13 @@ export function closePorchSlabEdges(
     seen[i] = 1;
     const x = i % w;
     const y = (i / w) | 0;
-    if (!dark[i] || !isOutside(i)) continue;
-    // A tick is a short diagonal. A slab corner also has diagonal
-    // neighbours (the two legs meet), so only skip a pixel that is NOT
-    // part of a long axis-aligned run.
-    const onLongRun = (() => {
-      let horiz = 0, vert = 0;
-      for (let d = -tickReach * 2; d <= tickReach * 2; d++) {
-        if (x + d >= 0 && x + d < w && dark[y * w + (x + d)]) horiz++;
-        if (y + d >= 0 && y + d < h && dark[(y + d) * w + x]) vert++;
-      }
-      return horiz >= tickReach * 2 || vert >= tickReach * 2;
-    })();
-    // Skip isolated tick marks. A slab corner also has diagonal
-    // neighbours, but those pixels sit on a long run and must stay.
-    if (!onLongRun && hasTickNear(x, y)) continue;
+    if (!dark[i] || !isOutside(i) || dimension[i]) continue;
     next[i] = 1;
-    // 1px lines leave corner gaps; thicken the slab barrier by one pixel
-    // so the porch actually closes.
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         const xx = x + dx, yy = y + dy;
         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-        if (isOutside(yy * w + xx)) next[yy * w + xx] = 1;
+        if (isOutside(yy * w + xx) && !dimension[yy * w + xx]) next[yy * w + xx] = 1;
       }
     }
     for (let dy = -1; dy <= 1; dy++) {
@@ -647,7 +763,7 @@ export function closePorchSlabEdges(
         const xx = x + dx, yy = y + dy;
         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
         const j = yy * w + xx;
-        if (!seen[j] && dark[j] && isOutside(j)) stack.push(j);
+        if (!seen[j] && dark[j] && isOutside(j) && !dimension[j]) stack.push(j);
       }
     }
   }
@@ -656,14 +772,18 @@ export function closePorchSlabEdges(
   const porchLabels = new Set<number>();
   for (const r of retraced.regions) {
     if (r.label === retraced.outsideLabel) continue;
-    // A porch is a region that was outside before slab edges closed.
     let wasOutside = 0;
     for (let y = r.minY; y <= r.maxY; y++) {
       for (let x = r.minX; x <= r.maxX; x++) {
         if (retraced.labels[y * w + x] === r.label && labels[y * w + x] === outsideLabel) wasOutside++;
       }
     }
-    if (wasOutside > r.pixelCount * 0.5 && r.pixelCount / pxPerFt / pxPerFt >= MIN_ROOM_SQFT) porchLabels.add(r.label);
+    if (wasOutside <= r.pixelCount * 0.5 || r.pixelCount / pxPerFt / pxPerFt < MIN_ROOM_SQFT) continue;
+    const widthFt = (r.maxX - r.minX + 1) / pxPerFt;
+    const heightFt = (r.maxY - r.minY + 1) / pxPerFt;
+    const abutFt = regionAbutsBuilding(retraced.labels, r.label, barrier, w, h, r.minX, r.minY, r.maxX, r.maxY) / pxPerFt;
+    if (!isPlausiblePorchRegion(widthFt, heightFt, abutFt)) continue;
+    porchLabels.add(r.label);
   }
   return { barrier: next, porchLabels };
 }

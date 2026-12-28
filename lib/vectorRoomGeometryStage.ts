@@ -24,15 +24,6 @@ function ringToPoly(ring: Ring): PolyPoint[] {
   return ring.map(([x, y]) => ({ x, y }));
 }
 
-function ringCentroidNorm(ring: Ring, pageWidthFt: number, pageHeightFt: number): { x: number; y: number } {
-  let x = 0, y = 0;
-  for (const p of ring) {
-    x += p[0];
-    y += p[1];
-  }
-  return { x: x / ring.length / pageWidthFt, y: y / ring.length / pageHeightFt };
-}
-
 function polygonArea(ring: Ring): number {
   let sum = 0;
   for (let i = 0; i < ring.length; i++) {
@@ -119,24 +110,13 @@ export async function tryVectorRoomGeometry(params: {
       unresolvedNotes.push(`room:${r.name} - open-sided porch traced to the slab edge; UNRESOLVED until a person confirms the outline`);
     }
   }
-  // Unnamed porch holes never made it into labeled.rooms (no name). Surface
-  // them so a porch is not dropped just because it has no printed label.
+  // Unnamed porch holes never made it into labeled.rooms (no name). Flag
+  // them in unresolvedNotes; do not emit a nameless room. Empty OCR must
+  // leave rooms[] empty, same contract as tryRasterRoomGeometry.
   for (const porch of withPorches.porches) {
     const already = rooms.some((r) => Math.abs(r.netAreaSqft - porch.areaSqft) < 0.5);
     if (already) continue;
     unresolvedNotes.push(`open-sided porch of ${porch.areaSqft.toFixed(1)} sf traced to the slab edge with no readable name - UNRESOLVED`);
-    rooms.push({
-      names: [],
-      name: "UNRESOLVED PORCH",
-      polygonFt: porch.ring.map(([x, y]) => [x, y]),
-      netAreaSqft: porch.areaSqft,
-      grossAreaSqft: porch.areaSqft,
-      perimeterFt: 0,
-      pinNorm: [ringCentroidNorm(porch.ring, pageWidthFt, pageHeightFt).x, ringCentroidNorm(porch.ring, pageWidthFt, pageHeightFt).y],
-      sourceRegionLabel: -1,
-      confidence: 0.4,
-      kind: "porch",
-    });
   }
 
   // Envelope for the sheet-total check: the wall union's outer rings

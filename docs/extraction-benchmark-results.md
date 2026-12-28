@@ -637,6 +637,8 @@ Closed the remaining takeoff gaps from the live re-extraction above. Production 
 
 Verified with deterministic synthetic tests in `lib/__tests__/roomTakeoffGaps.synthetic.test.mts` (hall/stair split, porch slab tracing, mixed-scale viewports, rotation/mirror). Real-sheet fixtures were not present in this environment, so the git-ignored real-sheet tests skipped. No tolerance was loosened.
 
+**Follow-up:** a local real-sheet run of `rasterRoomGeometryStage.realSheet.test.mts` found 37 false-positive `UNRESOLVED PORCH` rooms from dimension-line / witness-line bands (thin strips ~1.2-1.5 ft deep with repeating ticks). Porch tracing now drops ticked dimension networks and witness lines, rejects high-aspect / shallow strips, and requires the candidate to abut the building wall. Unlabeled regions, including unlabeled porches, stay out of `rooms[]` and are reported in `unresolvedNotes` when OCR finds no name. Synthetic regressions cover dimension bands around a building (0 porch polygons) and empty OCR (`rooms: []`).
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

@@ -122,29 +122,21 @@ export async function tryRasterRoomGeometry(params: {
   const outlineSqft = (W * H - outsidePx - porchPx) / pxPerFt / pxPerFt;
   const sheetCheck = checkOutlineAgainstSheetTotals(outlineSqft, labeled.rooms, printedTotals);
   const { rooms, notes } = applySheetTotalConfidence(labeled.rooms, sheetCheck);
+  // Named porches stay in rooms[] as kind porch, UNRESOLVED. Unlabeled
+  // regions - porch or otherwise - stay out of rooms[] and are reported
+  // in unresolvedNotes, matching labelRasterRegions and the real-sheet
+  // glue test (empty OCR => rooms []).
   const withPorchKind = rooms.map((r) => (porchLabels.has(r.sourceRegionLabel) ? { ...r, kind: "porch" as const, confidence: Math.min(r.confidence, 0.5) } : r));
-  const namedPorchLabels = new Set(withPorchKind.filter((r) => r.kind === "porch").map((r) => r.sourceRegionLabel));
+  const namedLabels = new Set(withPorchKind.map((r) => r.sourceRegionLabel));
+  const unlabeledPorchNotes: string[] = [];
   for (const region of regions) {
-    if (!porchLabels.has(region.label) || namedPorchLabels.has(region.label)) continue;
+    if (!porchLabels.has(region.label) || namedLabels.has(region.label)) continue;
     const sqft = region.pixelCount / pxPerFt / pxPerFt;
-    const polygon = polygonsFt.get(region.label);
-    if (!polygon) continue;
-    withPorchKind.push({
-      names: [],
-      name: "UNRESOLVED PORCH",
-      polygonFt: polygon.map((p) => [p.x, p.y]),
-      netAreaSqft: sqft,
-      grossAreaSqft: sqft,
-      perimeterFt: 0,
-      pinNorm: [polygon[0].x / (W / pxPerFt), polygon[0].y / (H / pxPerFt)],
-      sourceRegionLabel: region.label,
-      confidence: 0.4,
-      kind: "porch",
-    });
+    unlabeledPorchNotes.push(`open-sided porch of ${sqft.toFixed(1)} sf traced to the slab edge with no readable name - UNRESOLVED`);
   }
   const porchNotes = withPorchKind
     .filter((r) => r.kind === "porch")
     .map((r) => `room:${r.name} - open-sided porch traced to the slab edge; UNRESOLVED until a person confirms the outline`);
 
-  return { rooms: withPorchKind, unresolvedNotes: [...labeled.unresolvedNotes, ...notes, ...porchNotes] };
+  return { rooms: withPorchKind, unresolvedNotes: [...labeled.unresolvedNotes, ...notes, ...porchNotes, ...unlabeledPorchNotes] };
 }

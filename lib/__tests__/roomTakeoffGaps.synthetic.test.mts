@@ -19,10 +19,13 @@ import {
   drawWallWithGaps,
   drawStairTreads,
   drawDarkLine,
+  drawDimensionLine,
   rotate90,
   mirrorHorizontal,
   type Canvas,
 } from "./syntheticPlan";
+import { PDFDocument, rgb } from "pdf-lib";
+import { tryRasterRoomGeometry } from "../rasterRoomGeometryStage";
 import { findWallTone, extractWallMask, closeOpenings, closePorchSlabEdges, traceRegions, graySelect } from "../rasterRoomGeometry";
 import { planViewportMeasurement, assignPointToViewport, type DimensionRead } from "../viewportScale";
 import type { DimensionLineCandidate } from "../scaleGate";
@@ -223,6 +226,34 @@ describe("open-sided porch tracing", () => {
     expect(regions.some((r) => r.label !== outsideLabel && !porchLabels.has(r.label))).toBe(true);
   });
 
+  it("does not trace exterior dimension-line bands with witness ticks as porches", () => {
+    const c = makeCanvas(20, 12, PX_PER_FT, 6);
+    drawRoomWalls(c, 0, 0, 20, 12, 0.4);
+    // Overall dimension strings sitting ~1.5 ft off each wall, with ticks
+    // and witness lines back to the building - the false-positive pattern
+    // from the real sheet.
+    drawDimensionLine(c, 0, -1.5, 20, -1.5);
+    drawDimensionLine(c, 0, 13.5, 20, 13.5);
+    drawDimensionLine(c, -1.5, 0, -1.5, 12);
+    drawDimensionLine(c, 21.5, 0, 21.5, 12);
+    drawDarkLine(c, 0, 0, 0, -1.5);
+    drawDarkLine(c, 20, 0, 20, -1.5);
+    drawDarkLine(c, 0, 12, 0, 13.5);
+    drawDarkLine(c, 20, 12, 20, 13.5);
+    drawDarkLine(c, 0, 0, -1.5, 0);
+    drawDarkLine(c, 0, 12, -1.5, 12);
+    drawDarkLine(c, 20, 0, 21.5, 0);
+    drawDarkLine(c, 20, 12, 21.5, 12);
+    const gray = toGrayscale(c);
+    const { tone, solidMask } = findWallTone(gray);
+    const wall = extractWallMask(solidMask, c.width, c.height, PX_PER_FT);
+    const dash = graySelect(gray, (v) => v >= 183 && v <= 215 && Math.abs(v - tone) > 8);
+    const dark = graySelect(gray, (v) => v < 150);
+    const { barrier: closed } = closeOpenings(wall, dash, dark, c.width, c.height, PX_PER_FT);
+    const { porchLabels } = closePorchSlabEdges(closed, dark, c.width, c.height, PX_PER_FT);
+    expect(porchLabels.size).toBe(0);
+  });
+
   it("rotated and mirrored porch plans keep porch area within 0.5%", () => {
     const { model: m, strokes } = porchPlan();
     const run = (mm: WallModel, ss: FtSegment[]) => {
@@ -309,6 +340,40 @@ describe("per-viewport mixed-scale measurement", () => {
     expect(plan.canMeasurePerViewport).toBe(true);
     expect(plan.distinctRatios).toHaveLength(2);
   });
+});
+
+async function syntheticPlanPdf(): Promise<Buffer> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([432, 360]); // 24 ft x 20 ft at 18 pt/ft
+  const gray = rgb(160 / 255, 160 / 255, 160 / 255);
+  const pt = 18;
+  const t = 0.4 * pt;
+  const ox = 2 * pt;
+  const oy = 2 * pt;
+  const W = 20 * pt;
+  const H = 12 * pt;
+  page.drawRectangle({ x: ox, y: oy, width: W, height: t, color: gray });
+  page.drawRectangle({ x: ox, y: oy + H - t, width: W, height: t, color: gray });
+  page.drawRectangle({ x: ox, y: oy, width: t, height: H, color: gray });
+  page.drawRectangle({ x: ox + W - t, y: oy, width: t, height: H, color: gray });
+  return Buffer.from(await doc.save());
+}
+
+describe("tryRasterRoomGeometry unlabeled-region contract", () => {
+  it("empty OCR yields no named rooms and reports traced regions in unresolvedNotes", async () => {
+    const fileBuffer = await syntheticPlanPdf();
+    const result = await tryRasterRoomGeometry({
+      fileBuffer,
+      pageIndex: 1,
+      pxPerFt: 24,
+      textRuns: [],
+      ocr: async () => "",
+      wholeDocumentRoomNames: [],
+    });
+    expect(result).not.toBeNull();
+    expect(result!.rooms).toEqual([]);
+    expect(result!.unresolvedNotes.length).toBeGreaterThanOrEqual(1);
+  }, 60000);
 });
 
 describe("raster hall/stair rotation invariance", () => {

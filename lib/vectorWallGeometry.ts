@@ -782,6 +782,32 @@ function allHoles(model: WallModel, openings: Opening[], extraRings: Ring[]): Tr
   return holes.filter((h) => h.areaSqft >= PORCH_MIN_SQFT);
 }
 
+function porchAbutsBuilding(ring: Ring, building: Box[]): number {
+  const b = ringBox(ring);
+  let best = 0;
+  for (const wall of building) {
+    const overlapX = Math.min(b.x1, wall.x1) - Math.max(b.x0, wall.x0);
+    const overlapY = Math.min(b.y1, wall.y1) - Math.max(b.y0, wall.y0);
+    const touchesX = Math.abs(b.x0 - wall.x1) <= 0.4 || Math.abs(b.x1 - wall.x0) <= 0.4 || (b.x0 <= wall.x1 && wall.x0 <= b.x1);
+    const touchesY = Math.abs(b.y0 - wall.y1) <= 0.4 || Math.abs(b.y1 - wall.y0) <= 0.4 || (b.y0 <= wall.y1 && wall.y0 <= b.y1);
+    if (touchesY && overlapX > best) best = overlapX;
+    if (touchesX && overlapY > best) best = overlapY;
+  }
+  return best;
+}
+
+function isPlausiblePorchRing(ring: Ring, building: Box[]): boolean {
+  const b = ringBox(ring);
+  const width = b.x1 - b.x0;
+  const height = b.y1 - b.y0;
+  const depth = Math.min(width, height);
+  const span = Math.max(width, height);
+  if (depth < 2.5) return false;
+  if (span / Math.max(depth, 1e-6) > 8) return false;
+  if (porchAbutsBuilding(ring, building) < 3) return false;
+  return true;
+}
+
 export function traceOpenPorches(
   model: WallModel,
   openings: Opening[],
@@ -824,11 +850,16 @@ export function traceOpenPorches(
     const [cx, cy] = centroid(hole.ring);
     const prior = enclosed.rooms.find((r) => pointInRing(cx, cy, r.ring));
     if (!prior) {
+      if (!isPlausiblePorchRing(hole.ring, building)) continue;
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
       continue;
     }
     if (hole.areaSqft > prior.areaSqft + 0.5) {
+      if (!isPlausiblePorchRing(hole.ring, building)) {
+        rooms.push(prior);
+        continue;
+      }
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
       continue;

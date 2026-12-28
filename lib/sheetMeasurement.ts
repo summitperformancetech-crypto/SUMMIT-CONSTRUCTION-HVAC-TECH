@@ -1,0 +1,277 @@
+// Takeoff-pipeline v2, Stages 3-6 for ONE floor-plan sheet whose scale is
+// confirmed: wall graph, room polygons, label containment, then merge the
+// measured rooms into the drawing's extraction. Moved out of
+// app/api/drawings/extract/route.ts (2026-12-27) so the scale-decision
+// route (app/api/drawings/[id]/scale-decision) re-measures a sheet a
+// person just unblocked with exactly the same code as a full extraction,
+// not a second copy that could drift.
+//
+// Best-effort, same standard as before the move: a failure is logged and
+// the sheet simply contributes no rooms; it never throws to the caller.
+
+import Anthropic from "@anthropic-ai/sdk";
+import type { createClient } from "@/lib/supabase/server";
+import type { DrawingExtraction } from "@/lib/drawingExtraction";
+import { findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
+import { openPdfPageCropRenderer } from "@/lib/floorPlanRender";
+import { runRoomGeometryStage, type GeometryRoomResult, type WallSegmentResult } from "@/lib/roomGeometryPipeline";
+import { tryRasterRoomGeometry } from "@/lib/rasterRoomGeometryStage";
+import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
+
+// A tiny, isolated OCR read of one cropped page region (far more
+// reliable than reading the whole dense sheet - see
+// lib/pdfRoomGeometry.ts's file header and this task's own Stage 1/2/6
+// "OCR one generous crop" steps). Uses the Anthropic vision API itself
+// as the OCR engine, matching this app's existing practice of never
+// depending on a separate OCR library/binary. Returns "" (never throws)
+// on any failure - every caller treats a blank/unreadable OCR result as
+// "this candidate didn't pan out," not a fatal error, same standard as
+// every other best-effort block in this file.
+export async function ocrCropText(anthropic: Anthropic, pngDataUri: string): Promise<string> {
+  try {
+    const base64 = pngDataUri.slice(pngDataUri.indexOf(",") + 1);
+    const message = await anthropic.messages.create({
+      model: "claude-sonnet-4-6",
+      max_tokens: 200,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
+            {
+              type: "text",
+              text: "This is a small, isolated crop from one architectural drawing sheet. Reply with ONLY the exact text visible in this image, verbatim, character for character - no commentary, no markdown. If no legible text is visible, reply with exactly: NONE",
+            },
+          ],
+        },
+      ],
+    });
+    const textBlock = message.content.find((block) => block.type === "text");
+    const text = textBlock && "text" in textBlock ? textBlock.text.trim() : "";
+    return text === "NONE" ? "" : text;
+  } catch (err) {
+    console.error("ocrCropText failed", err);
+    return "";
+  }
+}
+
+// Takeoff-pipeline v2, Stages 3-6: a room the geometry pass discovered
+// that didn't match any existing extraction.rooms[] entry by normalized
+// name - real new information (the exact "Wet Bar"/"STAIRS" case
+// buildRoomInsertPayload's own comment already treats this way for
+// re-extraction), not discarded. Everything this geometry stage doesn't
+// determine (windows, ducts, compass wall lengths) is left null/
+// unresolved, the same as any other genuine information gap - never
+// guessed to fill out the shape.
+export function buildMinimalRoomFromGeometry(
+  geomRoom: Pick<GeometryRoomResult, "name" | "netAreaSqft">,
+  geometryFields: Pick<
+    DrawingExtraction["rooms"][number],
+    "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
+  >,
+): DrawingExtraction["rooms"][number] {
+  return {
+    name: geomRoom.name,
+    floor_area_sqft: geomRoom.netAreaSqft,
+    wall_north_len_ft: null,
+    wall_south_len_ft: null,
+    wall_east_len_ft: null,
+    wall_west_len_ft: null,
+    wall_front_len_ft: null,
+    wall_rear_len_ft: null,
+    wall_left_len_ft: null,
+    wall_right_len_ft: null,
+    wall_page_horizontal_len_ft: null,
+    wall_page_vertical_len_ft: null,
+    window_north_area_sqft: null,
+    window_south_area_sqft: null,
+    window_east_area_sqft: null,
+    window_west_area_sqft: null,
+    window_front_area_sqft: null,
+    window_rear_area_sqft: null,
+    window_left_area_sqft: null,
+    window_right_area_sqft: null,
+    window_count: null,
+    windows: { value: null, unresolved: true, reason: "discovered by geometric wall-tracing, not read by the vision pass - window data not determined" },
+    door_count: null,
+    unresolved: true,
+    reason: "room discovered by geometric wall-tracing (Stage 3-6) with no matching entry in the whole-sheet vision read - confirm this is a real room",
+    duct_location: { value: null, unresolved: false },
+    duct_insulation_r_value: { value: null, unresolved: false },
+    duct_source: null,
+    duct_confidence: null,
+    ceiling_height_ft: null,
+    ceiling_height_ft_elevation_derived: null,
+    room_label_text: geomRoom.name,
+    source_sheet: null,
+    ...geometryFields,
+  };
+}
+
+export type MeasurableSheet = { sheetId: string; pageIndex: number; parsed: ParsedPage; agreedRatio: number };
+
+// Mutates extraction.rooms in place (matched by normalized name; a new
+// room is appended, so existing room[index] decisions keep their index).
+// Returns the sheet's UNRESOLVED notes for the drawing's unresolved_items.
+export async function measureFloorPlanSheet(params: {
+  supabase: Awaited<ReturnType<typeof createClient>>;
+  anthropic: Anthropic;
+  drawingId: string;
+  projectId: string;
+  fileBuffer: Buffer;
+  sheet: MeasurableSheet;
+  extraction: DrawingExtraction;
+  extractionRunId: string | null;
+  extractedAt: string;
+}): Promise<string[]> {
+  const { supabase, anthropic, drawingId, projectId, fileBuffer, sheet, extraction, extractionRunId, extractedAt } = params;
+  const notes: string[] = [];
+  try {
+    const textRuns = findTextRuns(sheet.parsed.segments);
+    // One browser + one already-rendered page per sheet, reused for
+    // every label candidate's crop - see openPdfPageCropRenderer's own
+    // comment (lib/floorPlanRender.ts) for why a fresh browser launch
+    // per crop is a real infrastructure ceiling at this call volume,
+    // not just slower.
+    const cropRenderer = await openPdfPageCropRenderer(fileBuffer, sheet.pageIndex);
+    type UnifiedGeomRoom = Pick<GeometryRoomResult, "name" | "netAreaSqft" | "grossAreaSqft" | "perimeterFt" | "polygonFt" | "confidence"> & {
+      compoundLabelCount: number;
+    };
+    let unifiedRooms: UnifiedGeomRoom[] = [];
+    let unresolvedNotes: string[] = [];
+    let wallSegments: WallSegmentResult[] = [];
+    try {
+      const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+        const dataUri = await cropRenderer.renderCrop(crop);
+        return ocrCropText(anthropic, dataUri);
+      };
+
+      // Primary: raster fill-tone geometry (see tryRasterRoomGeometry's
+      // own comment). Falls back to the vector line-pair method ONLY
+      // when the sheet has no solid wall-fill tone at all.
+      const pxPerFt = 96 / 72 / sheet.agreedRatio;
+      let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
+      try {
+        raster = await tryRasterRoomGeometry({
+          fileBuffer,
+          pageIndex: sheet.pageIndex,
+          pxPerFt,
+          textRuns,
+          ocr,
+          wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+        });
+      } catch (err) {
+        console.error("tryRasterRoomGeometry failed", drawingId, sheet.pageIndex, err);
+      }
+
+      if (raster) {
+        unifiedRooms = raster.rooms.map((r) => ({
+          name: r.name,
+          netAreaSqft: r.netAreaSqft,
+          grossAreaSqft: r.grossAreaSqft,
+          perimeterFt: r.perimeterFt,
+          polygonFt: r.polygonFt,
+          confidence: r.confidence,
+          compoundLabelCount: r.names.length,
+        }));
+        unresolvedNotes = raster.unresolvedNotes;
+        // Known gap (see tryRasterRoomGeometry's own comment): the
+        // raster path doesn't produce wall_segments rows yet.
+      } else {
+        const geometry = await runRoomGeometryStage({
+          parsed: sheet.parsed,
+          textRuns,
+          agreedRatioFeetPerPoint: sheet.agreedRatio,
+          ocr,
+        });
+        unifiedRooms = geometry.rooms.map((r) => ({
+          name: r.name,
+          netAreaSqft: r.netAreaSqft,
+          grossAreaSqft: r.grossAreaSqft,
+          perimeterFt: r.perimeterFt,
+          polygonFt: r.polygonFt,
+          confidence: r.confidence,
+          compoundLabelCount: r.sourceRegionLabelCount,
+        }));
+        // Per the build order: a sheet with no solid wall-fill tone
+        // falls back to the older, less-trusted vector method - every
+        // room from it needs a human to confirm, not just the ones
+        // the vector method's own compound-region check would flag.
+        unresolvedNotes = [
+          `sheet has no solid wall-fill tone - fell back to the vector line-pair geometry method for this sheet's rooms; every room below needs human confirmation`,
+          ...geometry.unresolvedNotes,
+        ];
+        wallSegments = geometry.wallSegments;
+      }
+    } finally {
+      await cropRenderer.close();
+    }
+
+    for (const geomRoom of unifiedRooms) {
+      const key = normalizeRoomNameForMatch(geomRoom.name);
+      const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
+      const geometryFields: Pick<
+        DrawingExtraction["rooms"][number],
+        "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
+      > = {
+        polygon: geomRoom.polygonFt,
+        net_area_sqft: geomRoom.netAreaSqft,
+        gross_area_sqft: geomRoom.grossAreaSqft,
+        perimeter_ft: geomRoom.perimeterFt,
+        label_text_exact: geomRoom.name,
+        polygon_confidence: geomRoom.confidence,
+        polygon_source_sheet_id: sheet.sheetId,
+      };
+      if (existingIndex >= 0) {
+        extraction.rooms[existingIndex] = { ...extraction.rooms[existingIndex], ...geometryFields };
+      } else {
+        // A genuinely new room this geometry pass revealed that the
+        // whole-sheet vision read either missed or named differently
+        // enough that normalized matching didn't connect them - real
+        // information, not discarded (the exact "Wet Bar"/"STAIRS"
+        // case buildRoomInsertPayload's own comment already treats
+        // this way for other sources). Everything this geometry stage
+        // doesn't determine (windows, ducts, wall lengths) stays
+        // null/unresolved, same as any other information gap.
+        extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
+      }
+      if (geomRoom.compoundLabelCount > 1) {
+        notes.push(
+          `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.compoundLabelCount} labels (Stage 6: possible merge, confirm the split)`,
+        );
+      }
+    }
+    notes.push(...unresolvedNotes);
+
+    if (wallSegments.length > 0) {
+      const { error: wallInsertError } = await supabase.from("wall_segments").insert(
+        wallSegments.map((w) => ({
+          project_id: projectId,
+          sheet_id: sheet.sheetId,
+          start_x_norm: w.startXNorm,
+          start_y_norm: w.startYNorm,
+          end_x_norm: w.endXNorm,
+          end_y_norm: w.endYNorm,
+          start_x_ft: w.startXFt,
+          start_y_ft: w.startYFt,
+          end_x_ft: w.endXFt,
+          end_y_ft: w.endYFt,
+          thickness_in: w.thicknessIn,
+          wall_type: w.wallType,
+          orientation_deg: w.orientationDeg,
+          detection_method: "vector",
+          confidence: 0.8,
+          bbox: w.bbox,
+          extraction_run_id: extractionRunId,
+          extracted_at: extractedAt,
+        })),
+      );
+      if (wallInsertError) {
+        console.error("wall_segments insert failed", drawingId, sheet.pageIndex, wallInsertError.message);
+      }
+    }
+  } catch (err) {
+    console.error("room geometry stage failed", drawingId, sheet.pageIndex, err);
+  }
+  return notes;
+}

@@ -454,6 +454,37 @@ export function isNtsScaleText(text: string | null | undefined): boolean {
   return text != null && NTS_PATTERN.test(text);
 }
 
+// Standard architectural and engineering scales, for labelling a
+// measured ratio in words ("about 1/4" = 1'-0"") on the screen.
+const STANDARD_SCALES: string[] = [
+  '1/16" = 1\'-0"',
+  '3/32" = 1\'-0"',
+  '1/8" = 1\'-0"',
+  '3/16" = 1\'-0"',
+  '1/4" = 1\'-0"',
+  '3/8" = 1\'-0"',
+  '1/2" = 1\'-0"',
+  '3/4" = 1\'-0"',
+  '1" = 1\'-0"',
+  '1-1/2" = 1\'-0"',
+  '3" = 1\'-0"',
+  '1" = 10\'-0"',
+  '1" = 20\'-0"',
+  '1" = 30\'-0"',
+  '1" = 40\'-0"',
+];
+
+export function nearestStandardScale(ratio: number): { text: string; offPct: number } | null {
+  let best: { text: string; offPct: number } | null = null;
+  for (const text of STANDARD_SCALES) {
+    const r = ratioFromStatedScaleText(text);
+    if (r == null) continue;
+    const offPct = (Math.abs(r - ratio) / Math.max(r, ratio)) * 100;
+    if (!best || offPct < best.offPct) best = { text, offPct };
+  }
+  return best && best.offPct <= SCALE_AGREEMENT_TOLERANCE_PCT ? best : null;
+}
+
 export type SheetScaleSummary = {
   /** distinct readable scales, grouped within SCALE_AGREEMENT_TOLERANCE_PCT. */
   scales: { ratio: number; texts: string[] }[];
@@ -509,7 +540,7 @@ export function mixedScaleBlockers(input: {
   }
   for (const r of input.secondaryDimensionRatios) {
     blockers.push(
-      `Dimension strings on this sheet agree on a second scale (${r.toPrecision(4)} ft/pt) beside the main one - likely an enlarged plan or detail drawn at another scale.`,
+      `Dimension strings on this sheet agree on a second scale (${nearestStandardScale(r) ? `about ${nearestStandardScale(r)!.text}` : `${r.toPrecision(4)} ft per point, not a standard scale`}) beside the main one - likely an enlarged plan or detail drawn at another scale.`,
     );
   }
   return blockers;
@@ -520,6 +551,12 @@ export type ScaleGateResult = {
   agreedRatio: number | null;
   maxDisagreementPct: number | null;
   blockers: string[];
+  /** "person" when a recorded human decision (lib/scaleDecision.ts)
+   *  settled the sheet, "methods" otherwise. */
+  decidedBy: "methods" | "person";
+  /** what the methods alone would have blocked on, kept when a person
+   *  overrides them so the record still shows what was overridden. */
+  overriddenBlockers: string[];
 };
 
 // Tolerance target per the task spec ("around 1% is the target").
@@ -544,18 +581,46 @@ export function computeScaleGate(ratios: {
   /** blockers from mixedScaleBlockers - any one blocks the sheet even
    *  when the main scale's methods agree. */
   mixedScaleBlockers?: string[];
+  /** a person's recorded decision for this sheet, if any. Applied after
+   *  the methods run, so their blockers are kept as overriddenBlockers. */
+  personDecision?: { kind: "confirmed"; ratio: number } | { kind: "do_not_measure" } | null;
 }): ScaleGateResult {
-  if (ratios.statedTextIsNts) {
+  const byMethods = computeScaleGateFromMethods(ratios);
+  const d = ratios.personDecision;
+  if (!d) return byMethods;
+  if (d.kind === "do_not_measure") {
     return {
+      status: "unresolved",
+      agreedRatio: null,
+      maxDisagreementPct: byMethods.maxDisagreementPct,
+      blockers: ["A person marked this sheet not to be measured."],
+      decidedBy: "person",
+      overriddenBlockers: byMethods.blockers,
+    };
+  }
+  return {
+    status: "confirmed",
+    agreedRatio: d.ratio,
+    maxDisagreementPct: byMethods.maxDisagreementPct,
+    blockers: [],
+    decidedBy: "person",
+    overriddenBlockers: byMethods.blockers,
+  };
+}
+
+function computeScaleGateFromMethods(ratios: Parameters<typeof computeScaleGate>[0]): ScaleGateResult {
+  const result = (r: Omit<ScaleGateResult, "decidedBy" | "overriddenBlockers">): ScaleGateResult => ({ ...r, decidedBy: "methods", overriddenBlockers: [] });
+  if (ratios.statedTextIsNts) {
+    return result({
       status: "unresolved",
       agreedRatio: null,
       maxDisagreementPct: null,
       blockers: ['Sheet is marked "NTS" (not to scale) - a real scale can never be assumed.'],
-    };
+    });
   }
 
   if (ratios.mixedScaleBlockers && ratios.mixedScaleBlockers.length > 0) {
-    return { status: "unresolved", agreedRatio: null, maxDisagreementPct: null, blockers: ratios.mixedScaleBlockers };
+    return result({ status: "unresolved", agreedRatio: null, maxDisagreementPct: null, blockers: ratios.mixedScaleBlockers });
   }
 
   const sources: { name: string; ratio: number }[] = [];
@@ -564,20 +629,20 @@ export function computeScaleGate(ratios: {
   if (ratios.dimensionCheck != null) sources.push({ name: "dimension check", ratio: ratios.dimensionCheck });
 
   if (sources.length === 0) {
-    return {
+    return result({
       status: "unresolved",
       agreedRatio: null,
       maxDisagreementPct: null,
       blockers: ["No scale could be confirmed by any method (no stated scale text, no graphic scale bar, no measurable dimension string)."],
-    };
+    });
   }
   if (sources.length === 1) {
-    return {
+    return result({
       status: "unresolved",
       agreedRatio: null,
       maxDisagreementPct: null,
       blockers: [`Only one scale-confirmation method available (${sources[0].name}) - a second independent method or a human confirmation is required before this sheet's scale can be trusted.`],
-    };
+    });
   }
 
   let maxDisagreementPct = 0;
@@ -591,16 +656,16 @@ export function computeScaleGate(ratios: {
   }
 
   if (maxDisagreementPct > SCALE_AGREEMENT_TOLERANCE_PCT) {
-    return {
+    return result({
       status: "unresolved",
       agreedRatio: null,
       maxDisagreementPct,
       blockers: [
         `Scale-confirmation methods disagree by ${maxDisagreementPct.toFixed(1)}% (${sources.map((s) => `${s.name}: ${s.ratio.toPrecision(4)}`).join(", ")}) - exceeds the ${SCALE_AGREEMENT_TOLERANCE_PCT}% tolerance.`,
       ],
-    };
+    });
   }
 
   const agreedRatio = sources.reduce((sum, s) => sum + s.ratio, 0) / sources.length;
-  return { status: "confirmed", agreedRatio, maxDisagreementPct, blockers: [] };
+  return result({ status: "confirmed", agreedRatio, maxDisagreementPct, blockers: [] });
 }

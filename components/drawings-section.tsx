@@ -14,6 +14,7 @@ import {
   type FieldResolution,
 } from "@/lib/fieldResolutions";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
+import { SheetScaleReview } from "@/components/sheet-scale-review";
 import type { Compass8 } from "@/lib/constants/compass";
 import type {
   ApplyExtractedDataResult,
@@ -534,6 +535,10 @@ export function DrawingsSection({
           resolutionMap={resolutionMap}
           onResolved={handleResolved}
           buildingFrontFaces={buildingFrontFaces}
+          onExtractedDataChanged={(data) =>
+            setDrawings((prev) => prev.map((d) => (d.id === reviewingDrawing.id ? { ...d, extracted_data: data } : d)))
+          }
+          onMutate={onMutate}
         />
       )}
     </section>
@@ -550,6 +555,8 @@ function ReviewPanel({
   resolutionMap,
   onResolved,
   buildingFrontFaces,
+  onExtractedDataChanged,
+  onMutate,
 }: {
   projectId: string;
   drawing: DrawingRow;
@@ -560,12 +567,21 @@ function ReviewPanel({
   resolutionMap: Map<string, FieldResolution>;
   onResolved: (resolution: FieldResolution) => void;
   buildingFrontFaces: Compass8 | null;
+  onExtractedDataChanged: (data: NonNullable<DrawingRow["extracted_data"]>) => void;
+  onMutate?: () => void;
 }) {
   const data = drawing.extracted_data!;
   const envelope = data.building_envelope;
 
   return (
     <div className="mt-4 space-y-4 rounded-lg border border-brand-gold/50 bg-zinc-900 p-4">
+      <SheetScaleReview
+        drawingId={drawing.id}
+        alreadyApplied={drawing.applied_to_field_data}
+        onExtractedDataChanged={onExtractedDataChanged}
+        onMutate={onMutate}
+      />
+
       <div className="rounded-md border border-brand-success/40 bg-brand-success/10 px-3 py-2 text-xs text-brand-success">
         <span className="font-semibold">Compass orientation supplied by technician:</span>{" "}
         {buildingFrontFaces

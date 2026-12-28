@@ -603,6 +603,29 @@ in-progress paid-API diagnostic from a parallel session excluded).
 `next build` not run - nothing imports this module yet, and a parallel
 session was using `.next/` at the time.
 
+## 2026-12-28 — Live full re-extraction after the scale-gate and naming fixes (Schneider A3.0 + A3.1)
+
+Live Supabase DB, local production build, test project only. Scale gate method 3 rewritten (see `lib/scaleGate.ts` `detectDimensionLineCandidates`).
+
+| Sheet | Stated | Dimension check | Status |
+| --- | --- | --- | --- |
+| A3.0 | 1/4" | 11 of 19 reads agree, 0.05551 ft/pt (both axes) | confirmed (person's saved decision; methods now agree too) |
+| A3.1 | 1/4" | 10 of 19 reads agree, 0.05556 ft/pt (both axes) | **confirmed by methods, no person** |
+
+A3.1 rooms vs `golden-A3.1.json`:
+
+| Traced | sf | Golden | sf |
+| --- | --- | --- | --- |
+| BEDROOM #5 | 104.6 | Bedroom #5 | 105 |
+| BEDROOM #4 | 123.1 | Bedroom #4 | 123.5 |
+| BEDROOM #3 | 119.6 | Bedroom #3 | 120 |
+| BATHROOM #3 | 45.3 | Bathroom #3 | 45 |
+| BATHROOM #4 | 45.4 | Bathroom #4 | 45 |
+| UNFINISHED ATTIC | 240.4 | Unfinished Attic | 240.4 |
+| STAIRS | 189.3 | Upstairs Hall 108 + Stairs, upper 81.5 | 189.5 (one open region, one label) |
+
+Flagged for a name, not guessed: three bedroom closets (11.3, 11.3, 12.2 sf), two vanity alcoves (20.1 sf each). Sheet-total check: A3.0 passes (outline 2,902 vs A/C 2,350 + garage 553); A3.1 unresolved (1,020 vs A/C 688 + attic 255 = 943; the stair opening is inside the outline but not in A/C).
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

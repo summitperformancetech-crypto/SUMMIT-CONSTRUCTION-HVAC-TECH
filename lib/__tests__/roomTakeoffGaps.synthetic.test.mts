@@ -24,8 +24,7 @@ import {
   mirrorHorizontal,
   type Canvas,
 } from "./syntheticPlan";
-import { PDFDocument, rgb } from "pdf-lib";
-import { tryRasterRoomGeometry } from "../rasterRoomGeometryStage";
+import { labelRasterGrayPage } from "../rasterRoomGeometryStage";
 import { findWallTone, extractWallMask, closeOpenings, closePorchSlabEdges, traceRegions, graySelect } from "../rasterRoomGeometry";
 import { planViewportMeasurement, assignPointToViewport, type DimensionRead } from "../viewportScale";
 import type { DimensionLineCandidate } from "../scaleGate";
@@ -342,30 +341,18 @@ describe("per-viewport mixed-scale measurement", () => {
   });
 });
 
-async function syntheticPlanPdf(): Promise<Buffer> {
-  const doc = await PDFDocument.create();
-  const page = doc.addPage([432, 360]); // 24 ft x 20 ft at 18 pt/ft
-  const gray = rgb(160 / 255, 160 / 255, 160 / 255);
-  const pt = 18;
-  const t = 0.4 * pt;
-  const ox = 2 * pt;
-  const oy = 2 * pt;
-  const W = 20 * pt;
-  const H = 12 * pt;
-  page.drawRectangle({ x: ox, y: oy, width: W, height: t, color: gray });
-  page.drawRectangle({ x: ox, y: oy + H - t, width: W, height: t, color: gray });
-  page.drawRectangle({ x: ox, y: oy, width: t, height: H, color: gray });
-  page.drawRectangle({ x: ox + W - t, y: oy, width: t, height: H, color: gray });
-  return Buffer.from(await doc.save());
-}
-
 describe("tryRasterRoomGeometry unlabeled-region contract", () => {
   it("empty OCR yields no named rooms and reports traced regions in unresolvedNotes", async () => {
-    const fileBuffer = await syntheticPlanPdf();
-    const result = await tryRasterRoomGeometry({
-      fileBuffer,
-      pageIndex: 1,
-      pxPerFt: 24,
+    // Same labeling path tryRasterRoomGeometry runs after the PDF render.
+    // The render itself needs Chromium, which CI does not provide.
+    const c = makeCanvas(20, 18, PX_PER_FT, 4);
+    drawRoomWalls(c, 0, 0, 20, 12, 0.4);
+    drawDarkLine(c, 5, 16.5, 15, 16.5);
+    drawDarkLine(c, 5, 12.2, 5, 16.5);
+    drawDarkLine(c, 15, 12.2, 15, 16.5);
+    const result = await labelRasterGrayPage({
+      gray: toGrayscale(c),
+      pxPerFt: PX_PER_FT,
       textRuns: [],
       ocr: async () => "",
       wholeDocumentRoomNames: [],
@@ -373,7 +360,8 @@ describe("tryRasterRoomGeometry unlabeled-region contract", () => {
     expect(result).not.toBeNull();
     expect(result!.rooms).toEqual([]);
     expect(result!.unresolvedNotes.length).toBeGreaterThanOrEqual(1);
-  }, 60000);
+    expect(result!.rooms.some((r) => r.kind === "porch" || r.name === "UNRESOLVED PORCH")).toBe(false);
+  });
 });
 
 describe("raster hall/stair rotation invariance", () => {

@@ -41,29 +41,16 @@ import {
 import { labelRasterRegions, type RasterLabelingResult } from "./rasterRoomLabeling";
 import { findPrintedAreaTotals, checkOutlineAgainstSheetTotals, applySheetTotalConfidence } from "./sheetTotalCheck";
 
-export async function tryRasterRoomGeometry(params: {
-  fileBuffer: Buffer;
-  pageIndex: number;
-  /** derived by the caller from Stage 2's confirmed agreed_ratio (feet
-   *  per PDF point): pxPerFt = (96/72) / agreedRatioFeetPerPoint, since
-   *  this module renders at 96 DPI (lib/floorPlanRender.ts's own
-   *  convention) and 1pt = 96/72 px at that DPI. */
+export async function labelRasterGrayPage(params: {
+  gray: Grayscale;
   pxPerFt: number;
   textRuns: ReturnType<typeof findTextRuns>;
   ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
-  /** reads only the label centered in a crop (room names); defaults to
-   *  `ocr`. The sheet-total caption read keeps using `ocr`. */
   ocrLabel?: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
-  /** the whole-document vision pass's own room names (extraction.rooms[].name) -
-   *  see labelRasterRegions's preferExactWholeDocumentMatch. */
   wholeDocumentRoomNames: string[];
 }): Promise<RasterLabelingResult | null> {
-  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, ocrLabel = ocr, wholeDocumentRoomNames } = params;
-  const pngDataUri = await renderPdfPageToPngDataUri(fileBuffer, pageIndex);
-  const pngBuffer = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
-  const { data, info } = await sharp(pngBuffer).grayscale().raw().toBuffer({ resolveWithObject: true });
-  const gray: Grayscale = { data: new Uint8Array(data), width: info.width, height: info.height };
-  const { width: W, height: H } = info;
+  const { gray, pxPerFt, textRuns, ocr, ocrLabel = ocr, wholeDocumentRoomNames } = params;
+  const { width: W, height: H } = gray;
 
   let tone: number;
   let solidMask: Uint8Array;
@@ -139,4 +126,29 @@ export async function tryRasterRoomGeometry(params: {
     .map((r) => `room:${r.name} - open-sided porch traced to the slab edge; UNRESOLVED until a person confirms the outline`);
 
   return { rooms: withPorchKind, unresolvedNotes: [...labeled.unresolvedNotes, ...notes, ...porchNotes, ...unlabeledPorchNotes] };
+}
+
+export async function tryRasterRoomGeometry(params: {
+  fileBuffer: Buffer;
+  pageIndex: number;
+  /** derived by the caller from Stage 2's confirmed agreed_ratio (feet
+   *  per PDF point): pxPerFt = (96/72) / agreedRatioFeetPerPoint, since
+   *  this module renders at 96 DPI (lib/floorPlanRender.ts's own
+   *  convention) and 1pt = 96/72 px at that DPI. */
+  pxPerFt: number;
+  textRuns: ReturnType<typeof findTextRuns>;
+  ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+  /** reads only the label centered in a crop (room names); defaults to
+   *  `ocr`. The sheet-total caption read keeps using `ocr`. */
+  ocrLabel?: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+  /** the whole-document vision pass's own room names (extraction.rooms[].name) -
+   *  see labelRasterRegions's preferExactWholeDocumentMatch. */
+  wholeDocumentRoomNames: string[];
+}): Promise<RasterLabelingResult | null> {
+  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, ocrLabel, wholeDocumentRoomNames } = params;
+  const pngDataUri = await renderPdfPageToPngDataUri(fileBuffer, pageIndex);
+  const pngBuffer = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
+  const { data, info } = await sharp(pngBuffer).grayscale().raw().toBuffer({ resolveWithObject: true });
+  const gray: Grayscale = { data: new Uint8Array(data), width: info.width, height: info.height };
+  return labelRasterGrayPage({ gray, pxPerFt, textRuns, ocr, ocrLabel, wholeDocumentRoomNames });
 }

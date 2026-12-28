@@ -496,7 +496,9 @@ export function DrawingsSection({
                     drawing.extraction_status === "failed" && drawing.extraction_error
                       ? drawing.extraction_error.stop_reason === "max_tokens"
                         ? `This drawing has too much content for the model to fully describe in one response (used all ${drawing.extraction_error.output_tokens} output tokens).`
-                        : `Extraction failed (stop_reason: ${drawing.extraction_error.stop_reason ?? "unknown"}).`
+                        : drawing.extraction_error.error_message
+                          ? `Extraction failed: ${drawing.extraction_error.error_message}`
+                          : `Extraction failed (stop_reason: ${drawing.extraction_error.stop_reason ?? "unknown"}).`
                       : undefined
                   }
                 >

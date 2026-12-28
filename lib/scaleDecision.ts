@@ -6,9 +6,9 @@
 //
 // Storage: the existing append-only field_resolutions audit table, the
 // same one every other Accept/Override in Summit uses (lib/aiProposals.ts).
-// Keyed on the DRAWING and page, not on a drawing_sheets row, because
-// every extraction run inserts fresh drawing_sheets rows - a decision
-// keyed on one would be lost the next time the drawing is processed.
+// Keyed on the DRAWING and page, not on a drawing_sheets row: the page is
+// what a person looked at, and the decision must survive the drawing
+// being processed again (each run refreshes that page's sheet row).
 //   table_name  = 'drawings'
 //   record_id   = <drawing id>
 //   field_name  = 'scale:page[<page index>]'

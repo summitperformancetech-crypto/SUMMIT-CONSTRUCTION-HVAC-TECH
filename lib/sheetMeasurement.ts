@@ -261,6 +261,11 @@ export async function measureFloorPlanSheet(params: {
     }
     notes.push(...unresolvedNotes);
 
+    // This sheet was just re-measured, so walls from an earlier run are
+    // stale - clear them before inserting, or a re-run doubles them.
+    const { error: wallClearError } = await supabase.from("wall_segments").delete().eq("sheet_id", sheet.sheetId);
+    if (wallClearError) console.error("wall_segments clear failed", drawingId, sheet.pageIndex, wallClearError.message);
+
     if (wallSegments.length > 0) {
       const { error: wallInsertError } = await supabase.from("wall_segments").insert(
         wallSegments.map((w) => ({

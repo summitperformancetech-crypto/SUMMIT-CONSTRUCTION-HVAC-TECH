@@ -83,8 +83,8 @@ function evidenceFromCalibration(c: CalibrationRow): SheetScaleEvidence {
 }
 
 async function loadSheetViews(supabase: SupabaseClient, drawingId: string): Promise<SheetScaleView[]> {
-  // Every extraction run inserts fresh drawing_sheets rows; the newest
-  // per page is the current one.
+  // One drawing_sheets row per page (unique file_id + page_index), which
+  // each extraction run refreshes. Newest-first stays as a safeguard.
   const { data: sheets } = await supabase
     .from("drawing_sheets")
     .select("id, page_index, sheet_number, sheet_title, created_at")

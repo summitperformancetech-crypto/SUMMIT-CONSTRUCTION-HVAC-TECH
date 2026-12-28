@@ -178,9 +178,15 @@ async function runSheetIndexAndScaleGate(params: {
       }
     }
 
+    // One row per drawing page (unique file_id + page_index), refreshed
+    // by every run. A plain insert failed with a duplicate key on any
+    // re-extraction (found 2026-12-28), so a re-run silently skipped the
+    // sheet index, scale gate and room tracing for every page and kept
+    // showing the first run's results. Updating in place also keeps the
+    // row's id, which rooms.polygon_source_sheet_id points to.
     const { data: sheetRow, error: sheetInsertError } = await supabase
       .from("drawing_sheets")
-      .insert({
+      .upsert({
         project_id: projectId,
         file_id: drawingId,
         page_index: pageIndex,
@@ -200,7 +206,7 @@ async function runSheetIndexAndScaleGate(params: {
         extraction_method: "vision",
         extraction_run_id: extractionRunId,
         extracted_at: extractedAt,
-      })
+      }, { onConflict: "file_id,page_index" })
       .select("id")
       .single();
 
@@ -305,7 +311,10 @@ async function runSheetIndexAndScaleGate(params: {
     if (gate.status === "confirmed") confirmedScaleCount += 1;
     else unresolvedScaleCount += 1;
 
-    const { error: calibrationError } = await supabase.from("sheet_scale_calibrations").insert({
+    // One calibration per sheet (unique sheet_id), refreshed each run.
+    // A person's decision lives in field_resolutions and is re-applied
+    // above, so refreshing this row never loses it.
+    const { error: calibrationError } = await supabase.from("sheet_scale_calibrations").upsert({
       project_id: projectId,
       sheet_id: sheetRow.id,
       stated_scale_text: statedScaleText,
@@ -335,7 +344,7 @@ async function runSheetIndexAndScaleGate(params: {
       status: gate.status,
       extraction_run_id: extractionRunId,
       extracted_at: extractedAt,
-    });
+    }, { onConflict: "sheet_id" });
     if (calibrationError) {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
@@ -454,6 +463,18 @@ export async function POST(request: Request) {
     console.error("extraction_runs insert failed", drawingId, err);
   }
 
+  // Every exit that ends this extraction early must close its run, or the
+  // run stays "running" forever (seen 2026-12-28: a dropped connection
+  // mid-request left a run open with no record of what happened).
+  async function closeRunAsFailed(reason: string) {
+    if (!extractionRunId) return;
+    const { error } = await supabase
+      .from("extraction_runs")
+      .update({ status: "failed", finished_at: new Date().toISOString(), summary: { failure: reason } })
+      .eq("id", extractionRunId);
+    if (error) console.error("extraction_runs failure update failed", drawingId, error.message);
+  }
+
   const isPdf = drawing.file_type === "pdf";
   const imageMediaType = isPdf ? null : imageMediaTypeFromFileName(drawing.file_name);
 
@@ -462,6 +483,7 @@ export async function POST(request: Request) {
       .from("drawings")
       .update({ extraction_status: "failed" })
       .eq("id", drawingId);
+    await closeRunAsFailed("unsupported file type");
     return NextResponse.json(
       {
         error:
@@ -476,11 +498,13 @@ export async function POST(request: Request) {
     .download(drawing.file_path);
 
   if (downloadError || !fileBlob) {
+    await closeRunAsFailed("could not download the file");
     return NextResponse.json({ error: "Could not download the file" }, { status: 500 });
   }
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
+    await closeRunAsFailed("ANTHROPIC_API_KEY is not configured");
     return NextResponse.json(
       { error: "ANTHROPIC_API_KEY is not configured on the server" },
       { status: 500 },
@@ -567,11 +591,26 @@ export async function POST(request: Request) {
     stopReason = message.stop_reason;
     outputTokens = message.usage?.output_tokens;
   } catch (err) {
+    // Keep what happened. This used to be discarded (no log, no stored
+    // error), the same undiagnosable gap the JSON-parse branch below was
+    // fixed for. A request that fails has no response or stop_reason, so
+    // the error's own message is the only record.
+    const message = err instanceof Error ? err.message : "Anthropic API request failed";
+    console.error("extraction request failed", drawingId, err);
     await supabase
       .from("drawings")
-      .update({ extraction_status: "failed" })
+      .update({
+        extraction_status: "failed",
+        extraction_error: {
+          stop_reason: null,
+          output_tokens: null,
+          raw_response: "",
+          diagnosed_at: new Date().toISOString(),
+          error_message: message,
+        },
+      })
       .eq("id", drawingId);
-    const message = err instanceof Error ? err.message : "Anthropic API request failed";
+    await closeRunAsFailed(`AI request failed: ${message}`);
     return NextResponse.json({ error: message }, { status: 502 });
   }
 
@@ -599,6 +638,7 @@ export async function POST(request: Request) {
         },
       })
       .eq("id", drawingId);
+    await closeRunAsFailed(truncated ? "AI response hit max_tokens" : "AI response was not valid JSON");
     return NextResponse.json(
       {
         error: truncated
@@ -824,6 +864,10 @@ export async function POST(request: Request) {
         extracted_at: extractionCompletedAt,
       });
     }
+    // Rebuilt from the schedules on every run: clear the previous run's
+    // rows for this drawing's sheets first, or a re-extraction doubles them.
+    const { error: openingClearError } = await supabase.from("opening_detections").delete().in("sheet_id", stageOneTwoSummary?.sheetIds ?? []);
+    if (openingClearError) console.error("opening_detections clear failed", drawingId, openingClearError.message);
     if (openingRows.length > 0) {
       const { error: openingInsertError } = await supabase.from("opening_detections").insert(openingRows);
       if (openingInsertError) {
@@ -849,6 +893,7 @@ export async function POST(request: Request) {
     .eq("id", drawingId);
 
   if (updateError) {
+    await closeRunAsFailed(`saving the extraction failed: ${updateError.message}`);
     return NextResponse.json({ error: updateError.message }, { status: 500 });
   }
 

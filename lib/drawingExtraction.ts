@@ -658,6 +658,10 @@ export type DrawingExtractionError = {
   output_tokens: number | null;
   raw_response: string;
   diagnosed_at: string;
+  /** the request's own error message when the AI call itself failed (a
+   *  dropped connection, an API error) and so there is no response or
+   *  stop_reason to keep. Absent on older rows. */
+  error_message?: string;
 };
 
 // Single source of truth for this exact sentence - EXTRACTION_PROMPT below

@@ -27,7 +27,20 @@ import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
 // on any failure - every caller treats a blank/unreadable OCR result as
 // "this candidate didn't pan out," not a fatal error, same standard as
 // every other best-effort block in this file.
-export async function ocrCropText(anthropic: Anthropic, pngDataUri: string): Promise<string> {
+// "center_label": the crop is centered on one room label but, to keep
+// every letter of it, also shows the edges of neighbouring labels. Read
+// verbatim ("all"), it returned the neighbours too ("CUSTOM FISH / FOYER /
+// LNE" for the Foyer on Schneider A3.0, 2026-12-27), and they were joined
+// into one wrong name. This asks for the centered label only, still
+// verbatim. Reading a label is a job the takeoff rules allow AI to do;
+// the measured numbers never come from this.
+const OCR_INSTRUCTIONS = {
+  all: "This is a small, isolated crop from one architectural drawing sheet. Reply with ONLY the exact text visible in this image, verbatim, character for character - no commentary, no markdown. If no legible text is visible, reply with exactly: NONE",
+  center_label:
+    "This crop from an architectural floor plan is centered on one text label. Text from neighbouring labels may show near the edges - ignore it. Reply with ONLY the text of the label at the center, verbatim, character for character, one line per printed line - no commentary, no markdown. If there is no legible text at the center, reply with exactly: NONE",
+} as const;
+
+export async function ocrCropText(anthropic: Anthropic, pngDataUri: string, mode: keyof typeof OCR_INSTRUCTIONS = "all"): Promise<string> {
   try {
     const base64 = pngDataUri.slice(pngDataUri.indexOf(",") + 1);
     const message = await anthropic.messages.create({
@@ -40,7 +53,7 @@ export async function ocrCropText(anthropic: Anthropic, pngDataUri: string): Pro
             { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
             {
               type: "text",
-              text: "This is a small, isolated crop from one architectural drawing sheet. Reply with ONLY the exact text visible in this image, verbatim, character for character - no commentary, no markdown. If no legible text is visible, reply with exactly: NONE",
+              text: OCR_INSTRUCTIONS[mode],
             },
           ],
         },
@@ -145,6 +158,10 @@ export async function measureFloorPlanSheet(params: {
         const dataUri = await cropRenderer.renderCrop(crop);
         return ocrCropText(anthropic, dataUri);
       };
+      const ocrLabel = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+        const dataUri = await cropRenderer.renderCrop(crop);
+        return ocrCropText(anthropic, dataUri, "center_label");
+      };
 
       // Primary: raster fill-tone geometry (see tryRasterRoomGeometry's
       // own comment). Falls back to the vector line-pair method ONLY
@@ -158,6 +175,7 @@ export async function measureFloorPlanSheet(params: {
           pxPerFt,
           textRuns,
           ocr,
+          ocrLabel,
           wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
         });
       } catch (err) {

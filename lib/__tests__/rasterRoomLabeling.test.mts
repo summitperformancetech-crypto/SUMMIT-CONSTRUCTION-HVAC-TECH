@@ -197,9 +197,11 @@ describe("labelRasterRegions", () => {
   it("prefers the candidate that exactly matches a whole-document vision name over a noisier OCR variant of the same room", async () => {
     const regions = [region(1, 130)];
     const polygonsFt = new Map([[1, rectFt(0, 0, 13, 10)]]);
-    // two text runs that both sit on the same physical label (a 2-line
-    // name+ceiling-height block OCR'd slightly differently by each crop)
-    const textRuns = [textAt(5, 5), textAt(6, 5)];
+    // two separate reads of the same room name that came back spelled
+    // differently. (Overlapping clusters of ONE printed label are now
+    // grouped into a single block and read once - groupRunsIntoLabelBlocks -
+    // so the two runs here sit apart and stay two reads.)
+    const textRuns = [textAt(3, 3), textAt(10, 8)];
     const variants = ["Bedroom 2", "BEDROOM #2"];
     let i = 0;
     const ocr = async () => variants[i++];
@@ -233,5 +235,70 @@ describe("labelRasterRegions", () => {
     });
     expect(result.rooms).toHaveLength(1);
     expect(result.rooms[0].names).toEqual(["LIVING ROOM"]);
+  });
+});
+
+// 2026-12-27 live test on Schneider A3.0: one printed label split into
+// several glyph clusters, each OCR'd on its own, so word fragments
+// ("PANTR", "TRY", "BATHRO") became extra room names.
+describe("groupRunsIntoLabelBlocks", () => {
+  const run = (x0: number, y0: number, x1: number, y1: number): TextRun => ({ xNorm: (x0 + x1) / 2, yNorm: (y0 + y1) / 2, bbox: { x0, y0, x1, y1 }, segCount: 10 });
+  it("joins clusters of one word and a second line of the same label", async () => {
+    const { groupRunsIntoLabelBlocks } = await import("../rasterRoomLabeling");
+    // "PAN" + "TRY" side by side (gap 0.001, glyph 0.004), and a line below (gap 0.002)
+    const blocks = groupRunsIntoLabelBlocks([run(0.1, 0.1, 0.11, 0.104), run(0.111, 0.1, 0.12, 0.104), run(0.1, 0.106, 0.118, 0.11)]);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].bbox).toEqual({ x0: 0.1, y0: 0.1, x1: 0.12, y1: 0.11 });
+  });
+  it("keeps two labels far apart in the same room as two blocks", async () => {
+    const { groupRunsIntoLabelBlocks } = await import("../rasterRoomLabeling");
+    const blocks = groupRunsIntoLabelBlocks([run(0.1, 0.1, 0.12, 0.104), run(0.2, 0.15, 0.22, 0.154)]);
+    expect(blocks).toHaveLength(2);
+  });
+});
+
+describe("dropFragmentNames", () => {
+  it("drops a name wholly contained in a longer one, keeps genuinely different names", async () => {
+    const { dropFragmentNames } = await import("../rasterRoomLabeling");
+    const names = (xs: string[]) => dropFragmentNames(xs.map((text) => ({ text }))).map((x) => x.text);
+    expect(names(["PANTRY", "PANTR", "TRY"])).toEqual(["PANTRY"]);
+    expect(names(["BATHROOM #2", "BATHRO", "ROOM #2", "BATH"])).toEqual(["BATHROOM #2"]);
+    expect(names(["KITCHEN", "DINING ROOM"])).toEqual(["KITCHEN", "DINING ROOM"]);
+    expect(names(["STUDY", "STUDY"])).toEqual(["STUDY"]);
+  });
+});
+
+describe("labelBlockCrop", () => {
+  it("pads by glyph height, wider along the line than across it, so edge letters stay in the crop", async () => {
+    const { labelBlockCrop } = await import("../rasterRoomLabeling");
+    const c = labelBlockCrop({ xNorm: 0.11, yNorm: 0.102, bbox: { x0: 0.1, y0: 0.1, x1: 0.12, y1: 0.104 }, segCount: 10 });
+    expect(0.1 - c.x0).toBeCloseTo(0.004, 6); // 1.0 x glyph height along the line
+    expect(0.1 - c.y0).toBeCloseTo(0.0024, 6); // 0.6 x glyph height across it
+  });
+});
+
+describe("labelRasterRegions with split clusters", () => {
+  it("names a room once when its label came out as several clusters", async () => {
+    const regions = [region(1, 50)];
+    const polygonsFt = new Map([[1, rectFt(0, 0, 10, 5)]]);
+    // two clusters of one word, touching: "PANT" + "RY"
+    const a = textAt(4, 2);
+    const b: TextRun = { ...a, xNorm: a.xNorm + (a.bbox.x1 - a.bbox.x0), bbox: { ...a.bbox, x0: a.bbox.x1, x1: a.bbox.x1 + (a.bbox.x1 - a.bbox.x0) } };
+    let calls = 0;
+    const result = await labelRasterRegions({
+      regions,
+      outsideLabel: 99,
+      polygonsFt,
+      pxPerFt: PX_PER_FT,
+      pageWidthPx: PAGE_W,
+      pageHeightPx: PAGE_H,
+      textRuns: [a, b],
+      ocr: async () => {
+        calls++;
+        return "PANTRY";
+      },
+    });
+    expect(calls).toBe(1); // one crop for the whole label
+    expect(result.rooms[0].names).toEqual(["PANTRY"]);
   });
 });

@@ -168,9 +168,18 @@ export async function openPdfPageCropRenderer(
         const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
         const clipWidth = Math.max(1, clipX1 - clipX0);
         const clipHeight = Math.max(1, clipY1 - clipY0);
+        // captureBeyondViewport: false - Puppeteer's default (true) briefly
+        // resizes the page for a clipped capture, which makes Chrome's PDF
+        // viewer throw away its painted tiles and repaint. Diagnosed
+        // 2026-12-27 on Schneider A3.0: the SAME crop alternated between
+        // drawn and solid gray (sd 48 -> 0 -> 0 -> 48 -> 0) at every zoom
+        // and any wait, so most room-label crops OCR'd as blank and rooms
+        // went unnamed in the live test. Every clip here is already inside
+        // the viewport, so nothing beyond it is ever needed.
         const screenshotBase64 = await page.screenshot({
           encoding: "base64",
           clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+          captureBeyondViewport: false,
         });
         return `data:image/png;base64,${screenshotBase64}`;
       });

@@ -50,11 +50,14 @@ export async function tryRasterRoomGeometry(params: {
   pxPerFt: number;
   textRuns: ReturnType<typeof findTextRuns>;
   ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+  /** reads only the label centered in a crop (room names); defaults to
+   *  `ocr`. The sheet-total caption read keeps using `ocr`. */
+  ocrLabel?: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
   /** the whole-document vision pass's own room names (extraction.rooms[].name) -
    *  see labelRasterRegions's preferExactWholeDocumentMatch. */
   wholeDocumentRoomNames: string[];
 }): Promise<RasterLabelingResult | null> {
-  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, wholeDocumentRoomNames } = params;
+  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, ocrLabel = ocr, wholeDocumentRoomNames } = params;
   const pngDataUri = await renderPdfPageToPngDataUri(fileBuffer, pageIndex);
   const pngBuffer = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
   const { data, info } = await sharp(pngBuffer).grayscale().raw().toBuffer({ resolveWithObject: true });
@@ -96,7 +99,7 @@ export async function tryRasterRoomGeometry(params: {
     pageWidthPx: W,
     pageHeightPx: H,
     textRuns,
-    ocr,
+    ocr: ocrLabel,
     wholeDocumentRoomNames,
   });
 

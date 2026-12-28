@@ -9,6 +9,13 @@ const nextConfig: NextConfig = {
   // scale-gate test. `next dev` was unaffected, which is why earlier runs
   // passed. Loading it from node_modules keeps the worker beside it.
   serverExternalPackages: ["pdfjs-dist"],
+  // The worker is loaded by a computed path at run time, which file
+  // tracing cannot see, so a deployment (Vercel) would ship pdf.js without
+  // it and hit the same failure. Name it for every route that reads PDF
+  // linework.
+  outputFileTracingIncludes: {
+    "/api/drawings/**": ["./node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs"],
+  },
 };
 
 export default nextConfig;

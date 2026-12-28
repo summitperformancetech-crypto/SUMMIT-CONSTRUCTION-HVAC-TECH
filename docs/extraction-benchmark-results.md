@@ -493,6 +493,45 @@ earlier in this doc's own history and `.gitignore`).
   - matches both real sheets in this set but hasn't been tested against
   a sheet with different naming conventions.
 
+## 2026-12-27 — Room naming on a real sheet, with real OCR (Schneider A3.0)
+
+The real-sheet tests above grade **geometry only**: they pair traced regions with golden rooms by shape and never run OCR naming. Naming was first exercised on a real sheet in the 2026-12-27 live test, where only 6 of about 20 regions got a name. Re-run offline (same `tryRasterRoomGeometry` + `ocrCropText` + crop renderer the app uses, `lib/__tests__/local-fixtures`, golden scale):
+
+| Run | Change | Regions named | Bad names |
+| --- | --- | --- | --- |
+| Live test | none | 6 | truncated ("BATHRO", "PANTR"); "Dining Room" at 347.5 sf |
+| 1 | crop renderer: `captureBeyondViewport: false` | 15 | word fragments as extra names ("PANTR + TRY", "ROOM #2 + BATHRO + BATH") |
+| 2 | one OCR crop per label block, fragment names dropped | 16 | clipped edge letters ("LINE", "SHELVE", "MUD RC") |
+| 3 | crop padded by glyph height | 18 | neighbours' labels pulled in ("CUSTOM FISH FOYER LNE") |
+| 4 | label OCR reads only the centered label | **16, all correct** | none |
+
+**Root cause of the live failure:** the SAME crop alternated between the drawn sheet and solid gray (stdev 48 → 0 → 0 → 48 → 0 at zoom 3, 2 and 1, at any wait). Puppeteer's default `captureBeyondViewport` resized the page for each clipped screenshot and Chrome's PDF viewer repainted from scratch, so most label crops OCR'd as blank. This also affected the scale gate's dimension-string and scale-bar OCR, which use the same renderer. Guarded by `lib/__tests__/floorPlanRender.realSheet.test.mts` (fails without the fix).
+
+**Final run (4), 119 OCR calls, about 4 minutes:**
+
+| Traced name | Net sf | Golden | sf |
+| --- | --- | --- | --- |
+| DINING ROOM + KITCHEN | 349.2 | Dining Room + Kitchen (open plan, flagged for a split) | 348.8 |
+| MASTER BEDROOM | 226.0 | Master Bedroom | 225.5 |
+| LIVING ROOM | 379.7 | Living Room (golden excludes the fireplace chase) | 369.8 |
+| PANTRY | 58.4 | Pantry | 57.9 |
+| UTILITY ROOM | 83.4 | Utility Room | 82.9 |
+| MASTER BATHROOM | 153.8 | Master Bathroom | 153.2 |
+| HALLWAY | 193.9 | Hallway | 192.9 |
+| MUD ROOM | 44.1 | Mud Room | 43.8 |
+| STUDY | 102.9 | Study | 102.4 |
+| FOYER | 99.6 | Foyer | 99.5 |
+| BATHROOM #2 | 65.9 | Bathroom #2 | 65.3 |
+| BEDROOM #2 | 131.5 | Bedroom #2 | 131.5 |
+| STAIRS | 92.6 | Stairs | 91.9 |
+| 2-CAR GARAGE | 531.2 | 2-Car Garage | 530.7 |
+| MASTER CLOSET | 135.4 | Master Closet | 134.9 |
+| CUSTOM FISH TANK | 10.0 | (built-in fixture, not a golden room) | - |
+
+Flagged for a person, not guessed: hall closet 14.7 sf (its only label is "LINEN", which the filter treats as a shelf callout), master toilet room 17.4 sf (its two label crops did not read as a room name), Bedroom #2 closet 11.4 sf (no label inside it). Porches are still not traced (open sides, known gap above).
+
+**Known limitation, not fixed:** the sheet-total check compares the summed room interiors with the sheet's printed "A/C" figure, which is measured to the outside of framing. Even the golden rooms sum to 2,142.8 sf against the printed 2,350 sf (8.8% under), so the check can never pass on this sheet and every room stays "needs confirmation". Comparing like with like needs the outer building outline, which is not built yet.
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

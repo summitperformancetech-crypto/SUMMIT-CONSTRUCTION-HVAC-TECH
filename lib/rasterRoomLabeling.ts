@@ -18,7 +18,7 @@
 //
 // Pure except for the injected `ocr` callback, same contract as
 // runRoomGeometryStage's own `ocr` param.
-import { looksLikeRealRoomName, dedupeByText, cropBoxForRun, DEFAULT_WALL_THICKNESS_FT } from "./roomGeometryPipeline";
+import { looksLikeRealRoomName, dedupeByText, DEFAULT_WALL_THICKNESS_FT } from "./roomGeometryPipeline";
 import { normalizeRoomNameForMatch } from "./fieldResolutions";
 import type { TextRun } from "./pdfRoomGeometry";
 import { flagUnmatchedRegions, MIN_ROOM_SQFT, type TracedRegion, type PolyPoint } from "./rasterRoomGeometry";
@@ -141,6 +141,95 @@ function preferExactWholeDocumentMatch<T extends { text: string }>(items: T[], w
   return out;
 }
 
+// findTextRuns clusters glyph strokes, and one printed label often comes
+// out as several clusters (a long word split in two, a two-line
+// "MASTER / BATHROOM", a name and its ceiling-height line). OCR-ing each
+// cluster's own tight crop then reads word FRAGMENTS - on real Schneider
+// A3.0 (2026-12-27): "PANTR" and "TRY" beside "PANTRY", "BATHRO" and
+// "ROOM #2" beside "BATHROOM #2", "NEE ACE" for "KNEE SPACE" - and every
+// fragment counted as its own room name, so ordinary rooms looked like
+// open-plan merges. This joins clusters whose boxes sit within half a
+// glyph height of each other into one label block, so each OCR crop
+// holds the whole printed label. The gap is relative to glyph size, not
+// a page constant, so it holds at any drawing scale. Two different room
+// names in one open region are far more than half a glyph apart, so
+// they stay separate (and the region is still flagged as a merge).
+export function groupRunsIntoLabelBlocks(runs: TextRun[], gapAlongFrac = 0.6, gapAcrossFrac = 0.9): TextRun[] {
+  const parent = runs.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const glyph = (r: TextRun) => Math.min(r.bbox.x1 - r.bbox.x0, r.bbox.y1 - r.bbox.y0);
+  for (let i = 0; i < runs.length; i++) {
+    for (let j = i + 1; j < runs.length; j++) {
+      const a = runs[i].bbox;
+      const b = runs[j].bbox;
+      const h = Math.min(glyph(runs[i]), glyph(runs[j]));
+      // along the line: the space between two words; across: line spacing
+      // of a two-line label ("MASTER" over "BATHROOM")
+      const gapX = gapAlongFrac * h;
+      const gapY = gapAcrossFrac * h;
+      const overlapX = a.x0 - gapX <= b.x1 && b.x0 - gapX <= a.x1;
+      const overlapY = a.y0 - gapY <= b.y1 && b.y0 - gapY <= a.y1;
+      if (overlapX && overlapY) parent[find(i)] = find(j);
+    }
+  }
+  const blocks = new Map<number, TextRun[]>();
+  runs.forEach((r, i) => {
+    const root = find(i);
+    if (!blocks.has(root)) blocks.set(root, []);
+    blocks.get(root)!.push(r);
+  });
+  return [...blocks.values()].map((members) => {
+    const bbox = {
+      x0: Math.min(...members.map((m) => m.bbox.x0)),
+      y0: Math.min(...members.map((m) => m.bbox.y0)),
+      x1: Math.max(...members.map((m) => m.bbox.x1)),
+      y1: Math.max(...members.map((m) => m.bbox.y1)),
+    };
+    return {
+      xNorm: (bbox.x0 + bbox.x1) / 2,
+      yNorm: (bbox.y0 + bbox.y1) / 2,
+      bbox,
+      segCount: members.reduce((s, m) => s + m.segCount, 0),
+    };
+  });
+}
+
+// The OCR crop for one label block. Glyph clusters do not always cover
+// every letter of a word (a stroke longer than the glyph-length cutoff is
+// left out), so a crop drawn tight around the cluster clipped the first
+// or last letters: "LINE" for LINEN, "SHELVE", "MUD RC". Pad by glyph
+// height, wider along the line than across it, so the whole word is in
+// the crop at any scale. Same normalized-box contract as cropBoxForRun.
+export function labelBlockCrop(block: TextRun): { x0: number; y0: number; x1: number; y1: number } {
+  const w = block.bbox.x1 - block.bbox.x0;
+  const h = block.bbox.y1 - block.bbox.y0;
+  const glyph = Math.min(w, h);
+  const horizontal = w >= h;
+  const along = Math.max(0.002, 1.0 * glyph);
+  const across = Math.max(0.002, 0.6 * glyph);
+  const padX = horizontal ? along : across;
+  const padY = horizontal ? across : along;
+  return { x0: block.bbox.x0 - padX, y0: block.bbox.y0 - padY, x1: block.bbox.x1 + padX, y1: block.bbox.y1 + padY };
+}
+
+// Backstop for any fragment the grouping above still misses (a crop
+// that caught only part of a word): drop a name whose letters are wholly
+// contained in another name found in the SAME region ("PANTR" inside
+// "PANTRY", "BATH" inside "BATHROOM #2"). Two genuinely different room
+// names are never one inside the other ("KITCHEN" vs "DINING ROOM").
+export function dropFragmentNames<T extends { text: string }>(items: T[]): T[] {
+  const letters = (s: string) => s.toUpperCase().replace(/[^A-Z0-9#]/g, "");
+  return items.filter((item, i) => {
+    const mine = letters(item.text);
+    return !items.some((other, j) => {
+      if (j === i) return false;
+      const theirs = letters(other.text);
+      // strictly longer, or an exact tie broken by position so one copy survives
+      return theirs.includes(mine) && (theirs.length > mine.length || j < i);
+    });
+  });
+}
+
 export async function labelRasterRegions(params: {
   regions: TracedRegion[];
   outsideLabel: number;
@@ -185,7 +274,11 @@ export async function labelRasterRegions(params: {
     }
 
     // step 6: "label center must be inside outline."
-    const candidates = textRuns.filter((t) => pointInPolygon(t.xNorm * feetPerNormX, t.yNorm * feetPerNormY, polygon));
+    const insideRuns = textRuns.filter((t) => pointInPolygon(t.xNorm * feetPerNormX, t.yNorm * feetPerNormY, polygon));
+    // One OCR crop per whole printed label, not per glyph cluster (see
+    // groupRunsIntoLabelBlocks). Grouped only among this region's own
+    // runs, so a block never reaches across a wall into the next room.
+    const candidates = groupRunsIntoLabelBlocks(insideRuns);
     if (candidates.length === 0) {
       unresolvedNotes.push(`region ${region.label} (${sqft.toFixed(1)} sf) has no text label inside its outline - needs a human name`);
       noteForLabel.add(region.label);
@@ -193,11 +286,16 @@ export async function labelRasterRegions(params: {
     }
 
     const readOnce = async () => {
-      const read = await Promise.all(candidates.map(async (c) => ({ text: await ocr(cropBoxForRun(c)) })));
-      return dedupeByText(
-        read
-          .filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text))
-          .map((r) => ({ text: extractRoomNameLine(r.text) })),
+      const read = await Promise.all(candidates.map(async (c) => ({ text: await ocr(labelBlockCrop(c)) })));
+      return dropFragmentNames(
+        dedupeByText(
+          read
+            .filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text))
+            .map((r) => ({ text: extractRoomNameLine(r.text) }))
+            // a block can hold a name plus a fixture note on its own line;
+            // the note alone ("KNEE SPACE") is not a second room name
+            .filter((r) => looksLikeRealRoomName(r.text)),
+        ),
       );
     };
 

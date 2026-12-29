@@ -88,7 +88,7 @@ export function buildMinimalRoomFromGeometry(
   geometryFields: Pick<
     DrawingExtraction["rooms"][number],
     "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
-  >,
+  > & { source_sheet?: string | null },
 ): DrawingExtraction["rooms"][number] {
   return {
     name: geomRoom.name,
@@ -415,11 +415,15 @@ export async function measureFloorPlanSheet(params: {
           fallback,
         );
       }
+      const sheetMeta = extraction.sheets?.find((s) => s.page_number === sheet.pageIndex);
       measuredOut.push({
         sheetId: sheet.sheetId,
-        sheetName: sheetNameForPage(extraction.sheets, sheet.pageIndex),
+        sheetName: sheetMeta?.name ?? sheetNameForPage(extraction.sheets, sheet.pageIndex),
+        sheetTitle: sheetMeta?.sheetTitle ?? null,
+        pageNumber: sheet.pageIndex,
         pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
         pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
+        shellRingsFt: vector?.shellRingsFt,
         result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
       });
     }

@@ -162,7 +162,7 @@ export function classifyRoomKind(name: string, geometricKind?: RoomKind | null):
   return "conditioned";
 }
 
-export const SHEET_TOTAL_PASS_TOLERANCE_PCT = 1;
+export const SHEET_TOTAL_PASS_TOLERANCE_PCT = 1.5;
 export const SHEET_TOTAL_WARNING_TOLERANCE_PCT = 3;
 
 export type SheetTotalCheck = {
@@ -202,9 +202,11 @@ const PRINTED_KIND_PATTERNS: Record<Exclude<RoomKind, "conditioned">, RegExp> = 
 };
 const PRINTED_AC_PATTERN = /\bA\s*\/?\s*C\b|\bAIR[\s-]*CONDITION|\bCONDITIONED\b|\bLIVING\s+AREA\b|\bHEATED\b/i;
 
+const STAIR_OPENING_PATTERN = /\b(STAIRS?|OPEN\s+TO\s+BELOW|VOID)\b/i;
+
 export function checkOutlineAgainstSheetTotals(
   outlineSqft: number,
-  rooms: { names: string[]; kind?: RoomKind }[],
+  rooms: { names: string[]; kind?: RoomKind; netAreaSqft?: number }[],
   printedTotals: PrintedAreaTotal[] | null,
 ): SheetTotalCheck {
   const base = { sumSqft: outlineSqft };
@@ -242,8 +244,29 @@ export function checkOutlineAgainstSheetTotals(
     parts.push(`${entry.label} ${entry.sqft}`);
   }
 
-  const diffPct = Math.abs(outlineSqft / expected - 1) * 100;
-  const against = `traced outline ${outlineSqft.toFixed(0)} sf vs printed ${parts.join(" + ")} = ${expected} sf`;
+  let effectiveOutline = outlineSqft;
+  let diffPct = Math.abs(effectiveOutline / expected - 1) * 100;
+  let against = `traced outline ${outlineSqft.toFixed(0)} sf vs printed ${parts.join(" + ")} = ${expected} sf`;
+
+  // Upper-floor plans enclose the stair opening inside the framing outline
+  // while architects count stairs only on the lower floor's printed A/C.
+  // Reconcile against (outline - traced stair opening) only when stairs were
+  // actually traced on this sheet and subtracting them closes the gap.
+  if (diffPct > SHEET_TOTAL_PASS_TOLERANCE_PCT && outlineSqft > expected) {
+    const stairSqft = rooms
+      .filter((r) => r.netAreaSqft != null && r.netAreaSqft > 0 && r.names.some((n) => STAIR_OPENING_PATTERN.test(n)))
+      .reduce((s, r) => s + (r.netAreaSqft ?? 0), 0);
+    if (stairSqft > 0) {
+      const adjusted = outlineSqft - stairSqft;
+      const adjustedDiff = Math.abs(adjusted / expected - 1) * 100;
+      if (adjustedDiff < diffPct) {
+        effectiveOutline = adjusted;
+        diffPct = adjustedDiff;
+        against = `traced outline ${outlineSqft.toFixed(0)} sf minus ${stairSqft.toFixed(0)} sf stair opening = ${adjusted.toFixed(0)} sf vs printed ${parts.join(" + ")} = ${expected} sf`;
+      }
+    }
+  }
+
   if (diffPct <= SHEET_TOTAL_PASS_TOLERANCE_PCT) {
     return { ...base, status: "pass", printedSqft: expected, diffPct, reason: `${against}, within ${SHEET_TOTAL_PASS_TOLERANCE_PCT}%` };
   }

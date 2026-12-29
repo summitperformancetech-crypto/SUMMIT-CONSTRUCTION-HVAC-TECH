@@ -346,7 +346,7 @@ async function runSheetIndexAndScaleGate(params: {
     // One calibration per sheet (unique sheet_id), refreshed each run.
     // A person's decision lives in field_resolutions and is re-applied
     // above, so refreshing this row never loses it.
-    const { error: calibrationError } = await supabase.from("sheet_scale_calibrations").upsert({
+    const { error: calibrationError } = await retrySupabaseOp(() => supabase.from("sheet_scale_calibrations").upsert({
       project_id: projectId,
       sheet_id: sheetRow.id,
       stated_scale_text: statedScaleText,
@@ -377,7 +377,7 @@ async function runSheetIndexAndScaleGate(params: {
       status: gate.status,
       extraction_run_id: extractionRunId,
       extracted_at: extractedAt,
-    }, { onConflict: "sheet_id" });
+    }, { onConflict: "sheet_id" }));
     if (calibrationError) {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
@@ -392,6 +392,28 @@ async function runSheetIndexAndScaleGate(params: {
   }
 
   return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount, floorPlanSheets };
+}
+
+async function retrySupabaseOp<T extends { error: { message: string } | null }>(
+  op: () => PromiseLike<T>,
+  attempts = 3,
+): Promise<T> {
+  let last!: T;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      last = await op();
+      if (!last.error || !/fetch failed|timeout|ECONNRESET|ETIMEDOUT/i.test(last.error.message)) {
+        return last;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      last = { error: { message: msg } } as T;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, 300 * Math.pow(3, i)));
+    }
+  }
+  return last;
 }
 
 function stripJsonFences(text: string): string {
@@ -877,6 +899,7 @@ export async function POST(request: Request) {
           label_text_exact: fields.label_text_exact ?? name,
           polygon_confidence: fields.polygon_confidence ?? null,
           polygon_source_sheet_id: fields.polygon_source_sheet_id ?? null,
+          source_sheet: fields.source_sheet ?? null,
         },
       ),
     pageBySheetId,
@@ -941,10 +964,10 @@ export async function POST(request: Request) {
     }
     // Rebuilt from the schedules on every run: clear the previous run's
     // rows for this drawing's sheets first, or a re-extraction doubles them.
-    const { error: openingClearError } = await supabase.from("opening_detections").delete().in("sheet_id", stageOneTwoSummary?.sheetIds ?? []);
+    const { error: openingClearError } = await retrySupabaseOp(() => supabase.from("opening_detections").delete().in("sheet_id", stageOneTwoSummary?.sheetIds ?? []));
     if (openingClearError) console.error("opening_detections clear failed", drawingId, openingClearError.message);
     if (openingRows.length > 0) {
-      const { error: openingInsertError } = await supabase.from("opening_detections").insert(openingRows);
+      const { error: openingInsertError } = await retrySupabaseOp(() => supabase.from("opening_detections").insert(openingRows));
       if (openingInsertError) {
         console.error("opening_detections insert failed", drawingId, openingInsertError.message);
       }

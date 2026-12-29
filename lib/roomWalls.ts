@@ -249,7 +249,10 @@ export function pendingWalls(
 
 // ---- which rooms have attic above or a garage below -----------------------
 
-export type FloorsCheck = { status: "one_floor" | "ask" };
+export type FloorsCheck =
+  | { status: "one_floor" }
+  | { status: "measured"; answer: FloorsAnswer }
+  | { status: "ask" };
 export type FloorsAnswer = { underHeated: string[]; overUnheated: string[] };
 
 export const floorsReviewField = (rooms: ExtractedRoom[]) => `floors above and below:${rooms.length} rooms`;
@@ -286,6 +289,12 @@ export function ceilingAndFloor(
   if (!check) return null;
   const a = parseFloors(resolution?.final_value);
   if (a) return { ceiling_exposed: !a.underHeated.includes(roomName), floor_exposed: a.overUnheated.includes(roomName) };
+  if (check.status === "measured") {
+    return {
+      ceiling_exposed: !check.answer.underHeated.includes(roomName),
+      floor_exposed: check.answer.overUnheated.includes(roomName),
+    };
+  }
   return check.status === "one_floor" ? { ceiling_exposed: true, floor_exposed: false } : null;
 }
 

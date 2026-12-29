@@ -61,6 +61,7 @@ export type OutsideOpening = { opening: ClosedOpening; room: number; side: PageS
 export type PlanTag = { text: string; x: number; y: number };
 
 const HEATED_ANYWAY = /\b(ENTRY|HALL|CLOSET|MUD)\b/i; // "garage entry", "attic closet"
+const OPEN_AIR_SPACE = /\b(PORCH|PATIO|LANAI|BREEZEWAY|DECK|BALCONY|TERRACE)\b/i;
 const SPACE_WITHOUT_HEAT = /\b(GARAGE|CARPORT|ATTIC|UNFINISHED|WORKSHOP|SHOP)\b/i;
 const MAYBE_WITHOUT_HEAT = /\b(STORAGE|MECH(ANICAL)?|EQUIPMENT)\b/i;
 
@@ -121,7 +122,7 @@ function straighten(p: Pt[]): Pt[] {
  *  or mechanical room counts only if no door joins it to a heated room. */
 export function unheatedRooms(names: string[][], polys: Pt[][], openings: ClosedOpening[], feetPerPoint: number): Set<number> {
   const out = new Set<number>();
-  names.forEach((n, i) => n.some((x) => SPACE_WITHOUT_HEAT.test(x) && !HEATED_ANYWAY.test(x)) && out.add(i));
+  names.forEach((n, i) => n.some((x) => (SPACE_WITHOUT_HEAT.test(x) || OPEN_AIR_SPACE.test(x)) && !HEATED_ANYWAY.test(x)) && out.add(i));
   names.forEach((n, i) => {
     if (out.has(i) || !n.some((x) => MAYBE_WITHOUT_HEAT.test(x)) || n.some((x) => /CLOSET|CLO\b/i.test(x) && !/MECH/i.test(x))) return;
     const joined = openings.some((o) => {
@@ -153,6 +154,8 @@ export function measureExteriorWalls(params: {
   const { traced, names, feetPerPoint: fpp, lines = [] } = params;
   const F = 1 / fpp;
   const polys = traced.rooms.map((r) => straighten(signedArea(r.polygon) > 0 ? r.polygon : [...r.polygon].reverse()));
+  const openAir = new Set<number>();
+  names.forEach((n, i) => n.some((x) => OPEN_AIR_SPACE.test(x)) && openAir.add(i));
   const unheated = unheatedRooms(names, polys, traced.openings, fpp);
   const notes: string[] = [];
 
@@ -190,6 +193,7 @@ export function measureExteriorWalls(params: {
     const own = rayHit(x + dx, y + dy, dx, dy, polys[i]);
     if (Math.min(own, near.d) < out) {
       if (own < near.d) return { kind: "inside" };
+      if (openAir.has(near.k)) return { kind: "outside" };
       return { kind: unheated.has(near.k) ? "buffer" : "inside" };
     }
     // Outdoors is one wall away, or a few feet through a chimney. Farther
@@ -250,14 +254,15 @@ export function measureExteriorWalls(params: {
     const [p, q] = bothSides(o, polys, fpp);
     const live = (k: number) => k >= 0 && rooms[k] != null;
     const dead = (k: number) => k < 0 || !real[k];
+    const open = (k: number) => dead(k) || openAir.has(k);
     let i = -1;
     let toBuffer = false;
     let side: PageSide = "top";
     for (const [mine, other, s] of [[p, q, o.axis === "h" ? "bottom" : "right"], [q, p, o.axis === "h" ? "top" : "left"]] as [number, number, PageSide][]) {
-      if (!live(mine) || !(dead(other) || unheated.has(other))) continue;
+      if (!live(mine) || !(open(other) || unheated.has(other))) continue;
       i = mine;
       side = s;
-      toBuffer = !dead(other);
+      toBuffer = !open(other);
     }
     if (i < 0) continue;
     if (!toBuffer) {

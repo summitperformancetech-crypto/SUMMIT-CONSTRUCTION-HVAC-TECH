@@ -23,6 +23,8 @@ import type { Opening } from "./vectorWallGeometry";
 import type { DrawingExtraction } from "./drawingExtraction";
 import { mergeMeasuredRooms, type MeasuredSheet } from "./roomArea";
 import { attachRoomWalls, type SheetWalls } from "./roomWalls";
+import { computeFloorStacking } from "./floorStacking";
+import { floorPlanSheetNamesFrom } from "./roomMatch";
 import type { PageSide } from "./exteriorWalls";
 import type { Compass8 } from "./constants/compass";
 
@@ -281,14 +283,48 @@ export function settleMeasuredTakeoff(params: {
   pageBySheetId?: Map<string, number>;
 }): DrawingExtraction {
   const { extraction, aiRooms, measuredSheets, frontFaces, floorPlanCount, notMeasuredReason, buildRoom, pageBySheetId } = params;
-  const rooms = mergeMeasuredRooms(aiRooms, measuredSheets, buildRoom, notMeasuredReason);
+  const floorPlanSheets = floorPlanSheetNamesFrom(extraction.sheets);
+  const rooms = mergeMeasuredRooms(aiRooms, measuredSheets, buildRoom, notMeasuredReason, floorPlanSheets);
   const sheets: SheetWalls[] = measuredSheets.map((s) => ({
     ...s,
-    frontEdge: frontEdgeOf(extraction, pageBySheetId?.get(s.sheetId) ?? 0),
+    frontEdge: frontEdgeOf(extraction, s.pageNumber ?? pageBySheetId?.get(s.sheetId) ?? 0),
   }));
+  const withWalls = attachRoomWalls(rooms, sheets, frontFaces);
+
+  // Derive floor stacking automatically when multiple floor plans were traced.
+  // Use the settled room names (matching polygonFt) so underHeated / overUnheated
+  // match the exact room names stored in extraction.rooms.
+  const nameByPoly = new Map<[number, number][], string>();
+  for (const r of withWalls) {
+    if (r.polygon) nameByPoly.set(r.polygon, r.name);
+  }
+  const stackingSheets = measuredSheets.map((s) => {
+    const pageNum = s.pageNumber ?? pageBySheetId?.get(s.sheetId);
+    const meta = extraction.sheets?.find((sh) => sh.page_number === pageNum || (s.sheetName && sh.name === s.sheetName));
+    return {
+      sheetName: s.sheetName ?? meta?.name ?? null,
+      sheetTitle: s.sheetTitle ?? meta?.sheetTitle ?? null,
+      pageNumber: pageNum,
+      shellRingsFt: s.shellRingsFt,
+      rooms: s.result.rooms.map((sp) => ({
+        name: nameByPoly.get(sp.polygonFt) ?? sp.name,
+        polygonFt: sp.polygonFt,
+        unheated: sp.unheated,
+      })),
+    };
+  });
+  const floorsCheck =
+    floorPlanCount === 0
+      ? null
+      : floorPlanCount === 1
+        ? ({ status: "one_floor" } as const)
+        : stackingSheets.length >= 2
+          ? computeFloorStacking(stackingSheets)
+          : ({ status: "ask" } as const);
+
   return {
     ...extraction,
-    rooms: attachRoomWalls(rooms, sheets, frontFaces),
-    floors_check: floorPlanCount === 0 ? null : { status: floorPlanCount === 1 ? "one_floor" : "ask" },
+    rooms: withWalls,
+    floors_check: floorsCheck,
   };
 }

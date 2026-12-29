@@ -15,7 +15,7 @@
 import type { ExtractedRoom } from "./drawingExtraction";
 import type { FieldResolution } from "./fieldResolutions";
 import type { RoomWalls } from "./exteriorWalls";
-import { findMeasuredRoomMatch, roomNameKey, roomKeys } from "./roomMatch";
+import { compatibleRoomNames, findMeasuredRoomMatch, isNonFloorPlanRoom, roomNameKey, roomKeys } from "./roomMatch";
 
 export type FloorAreaCheck = {
   status: "measured" | "review";
@@ -67,8 +67,11 @@ export type MeasuredSpace = {
 export type MeasuredSheet = {
   sheetId: string;
   sheetName?: string | null;
+  sheetTitle?: string | null;
+  pageNumber?: number;
   pageWidthFt?: number;
   pageHeightFt?: number;
+  shellRingsFt?: [number, number][][];
   result: {
     rooms: MeasuredSpace[];
     unresolvedNotes: string[];
@@ -86,129 +89,284 @@ const measuredFields = (room: MeasuredSpace, sheetId: string): Partial<Extracted
   polygon_source_sheet_id: sheetId,
 });
 
-/** Puts measured rooms onto the rooms the AI read, and gives EVERY room a
- *  floor_area_check. `buildRoom` makes a room the AI missed. */
+/** Takeoff-first room merge: traced regions on floor-plan sheets are the
+ *  source of truth for rooms. The AI vision list only supplies extras
+ *  (ceiling height, notes, windows) to compatible traced regions and never
+ *  creates rooms from non-floor-plan sheets (e.g. interior elevations).
+ *  Missing floor-plan names are flagged "named on plan but not traced". */
 export function mergeMeasuredRooms(
   aiRooms: ExtractedRoom[],
   sheets: MeasuredSheet[],
   buildRoom: (name: string, fields: Partial<ExtractedRoom>) => ExtractedRoom,
   notMeasuredReason = "the plan could not be measured",
+  floorPlanSheetNames: Set<string> | null = null,
 ): ExtractedRoom[] {
-  const rooms = [...aiRooms];
-  const aiArea = aiRooms.map((r) => r.floor_area_sqft);
-  const reasons = new Map<number, string>();
-  const find = (label: string, sheetId?: string, sheetName?: string | null) =>
-    rooms.findIndex((r) => {
-      if (sheetId && r.polygon_source_sheet_id && r.polygon_source_sheet_id !== sheetId) return false;
-      if (sheetName && r.source_sheet && r.source_sheet !== sheetName) return false;
-      return roomKeys(r).includes(nameKey(label)) || nameKey(r.name) === nameKey(label);
-    });
+  // Non-floor-plan sheets (interior elevations, details, schedules) may only
+  // annotate existing rooms (e.g. ceiling height), never create rooms.
+  const floorPlanAi = aiRooms.filter((r) => !isNonFloorPlanRoom(r, floorPlanSheetNames));
+  const annotationAi = aiRooms.filter((r) => isNonFloorPlanRoom(r, floorPlanSheetNames));
 
-  const add = (name: string, fields: Partial<ExtractedRoom>, reason: string | null) => {
-    rooms.push(buildRoom(name, fields));
-    aiArea.push(null);
+  const spaces = sheets.flatMap((s) =>
+    s.result.rooms.map((room) => ({
+      room,
+      sheetId: s.sheetId,
+      sheetName: s.sheetName ?? null,
+      pageWidthFt: s.pageWidthFt,
+      pageHeightFt: s.pageHeightFt,
+    })),
+  );
+
+  // Rule 3: when no floor-plan sheet could be measured, keep floor-plan AI
+  // rooms as review items with notMeasuredReason (never auto-apply AI sqft).
+  if (spaces.length === 0) {
+    return floorPlanAi.map((r) => {
+      const check: FloorAreaCheck = {
+        status: "review",
+        measured_sqft: null,
+        ai_sqft: r.floor_area_sqft,
+        reason: sheets.some((s) => s.result.shellSqft != null)
+          ? "no space with this name was measured on the plan"
+          : notMeasuredReason,
+      };
+      return { ...r, floor_area_sqft: r.floor_area_sqft, floor_area_check: check };
+    });
+  }
+
+  const rooms: ExtractedRoom[] = [];
+  const aiArea: (number | null)[] = [];
+  const reasons = new Map<number, string>();
+  const consumedAi = new Set<number>();
+
+  const enrichFromAnnotations = (r: ExtractedRoom): ExtractedRoom => {
+    if (r.ceiling_height_ft != null || annotationAi.length === 0) return r;
+    const key = nameKey(r.name);
+    const note = annotationAi.find((a) => compatibleRoomNames(r.name, a.name) && roomKeys(a).includes(key) && a.ceiling_height_ft != null);
+    return note ? { ...r, ceiling_height_ft: note.ceiling_height_ft } : r;
+  };
+
+  const pushRoom = (room: ExtractedRoom, originalAiSqft: number | null, reason: string | null) => {
+    rooms.push(enrichFromAnnotations(room));
+    aiArea.push(originalAiSqft);
     if (reason) reasons.set(rooms.length - 1, reason);
   };
-  const added = new Map<string, number>();
 
-  const spaces = sheets.flatMap((s) => s.result.rooms.map((room) => ({ room, sheetId: s.sheetId, sheetName: s.sheetName ?? null, pageWidthFt: s.pageWidthFt, pageHeightFt: s.pageHeightFt })));
-  const byName = new Map<string, number[]>();
+  const bySheetLabel = new Map<string, number[]>();
   const sheetsByLabel = new Map<string, Set<string>>();
+  const hasNamedSheets = sheets.some((s) => !!s.sheetName);
   for (const { room, sheetId } of spaces) {
     for (const label of room.labels) {
       const key = `${sheetId}:${nameKey(label)}`;
-      byName.set(key, [...(byName.get(key) ?? []), room.netAreaSqft]);
+      bySheetLabel.set(key, [...(bySheetLabel.get(key) ?? []), room.netAreaSqft]);
       const seen = sheetsByLabel.get(nameKey(label)) ?? new Set<string>();
       seen.add(sheetId);
       sheetsByLabel.set(nameKey(label), seen);
     }
   }
 
-  for (const { room, sheetId, sheetName, pageWidthFt, pageHeightFt } of spaces) {
-    // Two spaces, one name. If the AI listed none of them, each becomes its
-    // own room. If it listed some, nobody can say which is which: flag them
-    // all, and add the ones it left out so no floor area goes missing.
-    const repeated = room.labels.filter((l) => (byName.get(`${sheetId}:${nameKey(l)}`) ?? []).length > 1);
-    if (repeated.length) {
-      for (const label of repeated) {
-        const key = nameKey(label);
-        const areas = byName.get(`${sheetId}:${key}`)!;
-        const inAi = aiRooms.filter((r) => roomKeys(r).includes(key) && (!r.source_sheet || !sheetName || r.source_sheet === sheetName)).length;
-        const nth = (added.get(key) ?? 0) + 1;
-        added.set(key, nth);
-        if (inAi === 0 && room.labels.length === 1) {
-          add(nth === 1 ? label : `${label} (${nth})`, measuredFields(room, sheetId), room.reviewReason);
-          continue;
-        }
-        const reason = `the plan has more than one space with this name (${areas.map((a) => `${a.toFixed(0)} sf`).join(" and ")})`;
-        rooms.forEach((r, k) => {
-          if (roomKeys(r).includes(key) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)) {
-            rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
-            reasons.set(k, reason);
-          }
-        });
-        if (nth > inAi) add(nth === 1 ? label : `${label} (${nth})`, measuredFields(room, sheetId), reason);
-      }
-      continue;
+  const findAvailableAi = (
+    measuredName: string,
+    measuredLabels: string[],
+    sheetName: string | null,
+    sheetId: string,
+    polygonFt?: [number, number][],
+    pageWidthFt?: number,
+    pageHeightFt?: number,
+  ): number => {
+    const avail = floorPlanAi.map((r, idx) => ({ r, idx })).filter(({ idx }) => !consumedAi.has(idx));
+    const keys = new Set(
+      [measuredName, ...measuredLabels].flatMap((l) => [nameKey(l), ...l.split(/\s*\+\s*/).map(nameKey)]),
+    );
+
+    // 1. Exact/normalized name match on same sheet (or unassigned sheet)
+    const sameSheetHits = avail.filter(
+      ({ r }) =>
+        (!sheetName || !r.source_sheet || r.source_sheet === sheetName) &&
+        compatibleRoomNames(measuredName, r.name) &&
+        roomKeys(r).some((k) => keys.has(k)),
+    );
+    if (sameSheetHits.length === 1) return sameSheetHits[0].idx;
+    if (sameSheetHits.length > 1) {
+      const exact = sameSheetHits.find(({ r }) => nameKey(r.name) === nameKey(measuredName));
+      return exact ? exact.idx : sameSheetHits[0].idx;
     }
 
-    // An open space with several names holds their TOTAL. Never put that on
-    // one of them, or beside them: the floor would be counted twice.
-    if (room.labels.length > 1) {
-      const known = room.labels.map((l) => find(l, sheetId, sheetName)).filter((i) => i >= 0);
-      if (known.length) {
-        for (const i of known) {
-          const others = room.labels.filter((l) => !roomKeys(rooms[i]).includes(nameKey(l))).join(" and ");
-          rooms[i] = { ...rooms[i], ...measuredFields(room, sheetId) };
-          reasons.set(i, `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
-        }
-        for (const label of room.labels.filter((l) => find(l, sheetId, sheetName) < 0)) {
-          const others = room.labels.filter((l) => l !== label).join(" and ");
-          add(label, measuredFields(room, sheetId), `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
-        }
-        continue;
-      }
-    }
-
-    const fields = measuredFields(room, sheetId);
-    const acrossSheets = (sheetsByLabel.get(nameKey(room.name)) ?? new Set()).size > 1;
-    const aiOnSheets = aiRooms.filter((r) => roomKeys(r).includes(nameKey(room.name)) && r.source_sheet);
-    if (acrossSheets && aiOnSheets.length < 2) {
-      const reason = `the plan has this name on more than one sheet`;
-      rooms.forEach((r, k) => {
-        if (!roomKeys(r).includes(nameKey(room.name))) return;
-        rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
-        reasons.set(k, reason);
-      });
-      if (!rooms.some((r) => roomKeys(r).includes(nameKey(room.name)))) add(room.name, measuredFields(room, sheetId), reason);
-      continue;
-    }
-    let i = find(room.name, sheetId, sheetName);
-    if (i < 0) {
-      i = findMeasuredRoomMatch({
-        rooms,
-        measuredName: room.name,
-        measuredLabels: room.labels,
+    // 2. Compatible spatial match on same sheet (never closet <-> non-closet)
+    if (polygonFt && pageWidthFt && pageHeightFt) {
+      const subset = avail.map(({ r }) => r);
+      const localIdx = findMeasuredRoomMatch({
+        rooms: subset,
+        measuredName,
+        measuredLabels,
         sheetName,
         sheetId,
-        polygonFt: room.polygonFt,
+        polygonFt,
         pageWidthFt,
         pageHeightFt,
       });
+      if (localIdx >= 0) return avail[localIdx].idx;
     }
-    if (i < 0) {
-      add(room.name, fields, room.reviewReason);
-    } else if (rooms.filter((r) => nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)).length > 1) {
-      rooms.forEach((r, k) => {
-        if (nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)) {
-          rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
-          reasons.set(k, `the AI listed this name more than once, but the plan shows one space of ${room.netAreaSqft.toFixed(0)} sf`);
+
+    // 3. Cross-sheet rescue when AI misfiled a room on the wrong floor-plan sheet
+    //    (e.g. AI listed "Bedroom 5" on A3.0 when BEDROOM #5 is traced on A3.1)
+    //    ONLY if no traced region with this name exists on that AI room's sheet.
+    const crossHits = avail.filter(({ r }) => {
+      if (!r.source_sheet || r.source_sheet === sheetName) return false;
+      if (!compatibleRoomNames(measuredName, r.name)) return false;
+      if (!roomKeys(r).some((k) => keys.has(k))) return false;
+      const tracedOnAiSheet = spaces.some(
+        (sp) => sp.sheetName === r.source_sheet && sp.room.labels.some((l) => keys.has(nameKey(l))),
+      );
+      return !tracedOnAiSheet;
+    });
+    if (crossHits.length === 1) return crossHits[0].idx;
+
+    return -1;
+  };
+
+  const addedRepeated = new Map<string, number>();
+  const handledAnonymousAcross = new Set<string>();
+
+  for (const { room, sheetId, sheetName, pageWidthFt, pageHeightFt } of spaces) {
+    const fields: Partial<ExtractedRoom> = {
+      ...measuredFields(room, sheetId),
+      ...(sheetName ? { source_sheet: sheetName } : {}),
+    };
+
+    // Case A: Two traced spaces share the exact same name on the SAME sheet.
+    const repeated = room.labels.filter((l) => (bySheetLabel.get(`${sheetId}:${nameKey(l)}`) ?? []).length > 1);
+    if (repeated.length) {
+      for (const label of repeated) {
+        const key = nameKey(label);
+        const areas = bySheetLabel.get(`${sheetId}:${key}`)!;
+        const matchingAi = floorPlanAi
+          .map((r, idx) => ({ r, idx }))
+          .filter(
+            ({ r, idx }) =>
+              !consumedAi.has(idx) &&
+              compatibleRoomNames(label, r.name) &&
+              roomKeys(r).includes(key) &&
+              (!r.source_sheet || !sheetName || r.source_sheet === sheetName),
+          );
+        const totalAiForLabel = floorPlanAi.filter(
+          (r) =>
+            compatibleRoomNames(label, r.name) &&
+            roomKeys(r).includes(key) &&
+            (!r.source_sheet || !sheetName || r.source_sheet === sheetName),
+        ).length;
+        const nth = (addedRepeated.get(`${sheetId}:${key}`) ?? 0) + 1;
+        addedRepeated.set(`${sheetId}:${key}`, nth);
+        if (totalAiForLabel === 0 && room.labels.length === 1) {
+          pushRoom(buildRoom(nth === 1 ? label : `${label} (${nth})`, fields), null, room.reviewReason);
+          continue;
         }
-      });
-    } else {
-      rooms[i] = { ...rooms[i], ...fields };
-      if (room.reviewReason) reasons.set(i, room.reviewReason);
+        const reason = `the plan has more than one space with this name (${areas.map((a) => `${a.toFixed(0)} sf`).join(" and ")})`;
+        if (matchingAi.length > 0) {
+          const picked = matchingAi[0];
+          consumedAi.add(picked.idx);
+          pushRoom({ ...picked.r, ...fields }, picked.r.floor_area_sqft, reason);
+        } else {
+          pushRoom(buildRoom(nth === 1 ? label : `${label} (${nth})`, fields), null, reason);
+        }
+      }
+      continue;
     }
+
+    // Case B: One compound open space with multiple labels holds their TOTAL.
+    if (room.labels.length > 1) {
+      for (const label of room.labels) {
+        const others = room.labels.filter((l) => l !== label).join(" and ");
+        const reason = `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`;
+        const aiIdx = findAvailableAi(label, [label], sheetName, sheetId);
+        if (aiIdx >= 0) {
+          consumedAi.add(aiIdx);
+          pushRoom({ ...floorPlanAi[aiIdx], ...fields }, floorPlanAi[aiIdx].floor_area_sqft, reason);
+        } else {
+          pushRoom(buildRoom(label, fields), null, reason);
+        }
+      }
+      continue;
+    }
+
+    // Case C: Anonymous sheets (no sheetName) share the same room name across
+    // sheets while AI listed it without sheet attribution -> cannot guess which floor.
+    const acrossSheets = (sheetsByLabel.get(nameKey(room.name)) ?? new Set()).size > 1;
+    if (acrossSheets && !hasNamedSheets) {
+      const key = nameKey(room.name);
+      if (handledAnonymousAcross.has(key)) continue;
+      handledAnonymousAcross.add(key);
+      const reason = `the plan has this name on more than one sheet`;
+      const matchingAi = floorPlanAi
+        .map((r, idx) => ({ r, idx }))
+        .filter(({ r, idx }) => !consumedAi.has(idx) && roomKeys(r).includes(key));
+      if (matchingAi.length > 0) {
+        for (const { r, idx } of matchingAi) {
+          consumedAi.add(idx);
+          pushRoom({ ...r, ...fields }, r.floor_area_sqft, reason);
+        }
+      } else {
+        pushRoom(buildRoom(room.name, fields), null, reason);
+      }
+      continue;
+    }
+
+    // Check if AI listed the exact same room name MORE than once on this sheet
+    // while the plan shows one traced space.
+    const dupAi = floorPlanAi
+      .map((r, idx) => ({ r, idx }))
+      .filter(
+        ({ r, idx }) =>
+          !consumedAi.has(idx) &&
+          nameKey(r.name) === nameKey(room.name) &&
+          (!sheetName || !r.source_sheet || r.source_sheet === sheetName),
+      );
+    if (dupAi.length > 1) {
+      const reason = `the AI listed this name more than once, but the plan shows one space of ${room.netAreaSqft.toFixed(0)} sf`;
+      for (const { r, idx } of dupAi) {
+        consumedAi.add(idx);
+        pushRoom({ ...r, ...fields }, r.floor_area_sqft, reason);
+      }
+      continue;
+    }
+
+    // Standard takeoff-first case: traced region is the room; attach extras from
+    // compatible AI vision room if one exists.
+    const aiIdx = findAvailableAi(room.name, room.labels, sheetName, sheetId, room.polygonFt, pageWidthFt, pageHeightFt);
+    if (aiIdx >= 0) {
+      consumedAi.add(aiIdx);
+      const matched = floorPlanAi[aiIdx];
+      // Preserve AI's human-friendly casing/name when it matches the traced name,
+      // but always keep the traced room's authoritative geometry & sheet.
+      pushRoom({ ...matched, ...fields, source_sheet: sheetName ?? matched.source_sheet }, matched.floor_area_sqft, room.reviewReason);
+    } else {
+      pushRoom(buildRoom(room.name, fields), null, room.reviewReason);
+    }
+  }
+
+  // Any remaining unmatched AI vision room on a floor-plan sheet:
+  // Skip if already covered by a traced room (duplicate alias like "Utility"
+  // when "Utility Room" is traced, or "Hallway / Hallbat" when "Hallway" is traced).
+  // Otherwise emit one flagged "named on plan but not traced" item.
+  const tracedKeys = new Set(
+    rooms.flatMap((r) => [
+      nameKey(r.name),
+      ...roomKeys(r),
+      // Also normalize trailing "room" so "Utility" matches "Utility Room"
+      nameKey(r.name).replace(/\s+room$/, ""),
+    ]),
+  );
+  for (let idx = 0; idx < floorPlanAi.length; idx++) {
+    if (consumedAi.has(idx)) continue;
+    const aiRoom = floorPlanAi[idx];
+    const baseKey = nameKey(aiRoom.name);
+    const strippedKey = baseKey.replace(/\s+room$/, "");
+    // Also check slash-separated aliases like "Hallway / Hallbat"
+    const slashParts = aiRoom.name.split(/\s*\/\s*/).map((p) => nameKey(p));
+    const alreadyCovered =
+      tracedKeys.has(baseKey) ||
+      tracedKeys.has(strippedKey) ||
+      slashParts.some((p) => p.length > 0 && tracedKeys.has(p));
+    if (alreadyCovered) continue;
+    pushRoom(aiRoom, aiRoom.floor_area_sqft, "named on plan but not traced");
   }
 
   return rooms.map((r, i) => {
@@ -224,7 +382,7 @@ export function mergeMeasuredRooms(
           (measured != null
             ? "the measured size did not pass every check"
             : sheets.some((s) => s.result.shellSqft != null)
-              ? "no space with this name was measured on the plan"
+              ? "named on plan but not traced"
               : notMeasuredReason)),
     };
     return { ...r, floor_area_sqft: trusted ? measured : aiArea[i], floor_area_check: check };

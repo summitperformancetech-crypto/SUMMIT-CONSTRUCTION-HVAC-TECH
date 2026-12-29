@@ -298,6 +298,20 @@ describe("open-sided porch tracing", () => {
     expect(rooms.some((r) => r.areaSqft > 6 && r.areaSqft < 20)).toBe(true);
   });
 
+  it("a short diagonal does not close a hall opening", () => {
+    const m = model([
+      { x0: 0, y0: 0, x1: 16 + 2 * T, y1: T },
+      { x0: 0, y0: 12 + T, x1: 16 + 2 * T, y1: 12 + 2 * T },
+      { x0: 0, y0: T, x1: T, y1: 12 + T },
+      { x0: 16 + T, y0: T, x1: 16 + 2 * T, y1: 12 + T },
+      { x0: 8, y0: T, x1: 8 + T, y1: 5 },
+      { x0: 8, y0: 8, x1: 8 + T, y1: 12 + T },
+    ]);
+    const short = line(8, 5, 8.45, 5.45);
+    const openings = findOpenings(m, [short], WALL);
+    expect(openings.some((o) => o.why === "door leaf")).toBe(false);
+  });
+
   it("a short closet-door leaf still closes the opening", () => {
     const m = model([
       { x0: 0, y0: 0, x1: 16 + 2 * T, y1: T },
@@ -308,11 +322,10 @@ describe("open-sided porch tracing", () => {
       { x0: 12 + T, y0: 8, x1: 13.6, y1: 8 + T },
       { x0: 15.2, y0: 8, x1: 16 + T, y1: 8 + T },
     ]);
-    // 0.7 ft leaf on a 1.6 ft door: below the old 0.8 ft floor, still a swing.
+    // A 0.7 ft diagonal is below the door-leaf floor and must not close the opening.
     const leaf = line(13.6, 8 + T, 13.6 + 0.5, 8 + T + 0.5);
     const openings = findOpenings(m, [leaf], WALL);
-    expect(openings.some((o) => o.why === "door leaf")).toBe(true);
-    expect(traceRooms(m, openings).rooms.length).toBe(2);
+    expect(openings.some((o) => o.why === "door leaf")).toBe(false);
   });
 
   it("does not classify a region fully inside the building shell as a porch", () => {

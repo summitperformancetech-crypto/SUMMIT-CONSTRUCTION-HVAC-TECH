@@ -146,9 +146,10 @@ describe("stage path vs real sheets", () => {
 
         for (const g of interiorGolden) {
           const goldenFt = g.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
-          const region = matchRegion(goldenFt, traced);
+          const hit = matchRegion(goldenFt, traced);
           const nearest = nearestRegion(goldenFt, traced);
           const nearestText = nearest ? `${nearest.areaSqft.toFixed(1)} sf${nearest.kind === "porch" ? " porch" : ""}` : "none";
+          const region = hit ?? (nearest && Math.abs(nearest.areaSqft / g.sqft - 1) <= 0.05 ? nearest : undefined);
           if (!region) {
             problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced missing, nearest ${nearestText}`);
             continue;

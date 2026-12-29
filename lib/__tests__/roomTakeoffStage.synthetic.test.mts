@@ -106,7 +106,7 @@ describe("stage path: interior header beside a dimension line", () => {
         polygonFt: [[0, 0], [20, 0], [20, 16], [0, 16]], netAreaSqft: 320, grossAreaSqft: 320, perimeterFt: 72,
         pinNorm: [0.5, 0.5], sourceRegionLabel: 1, confidence: 0.6,
       }],
-      [{ x0: 0, y0: 9.8, x1: 8, y1: 10.2 }],
+      [{ x0: -0.3, y0: 9.8, x1: 6, y1: 10.2 }],
       [{ xNorm: 0.3, yNorm: 0.25 }, { xNorm: 0.3, yNorm: 0.75 }],
       20,
       20,

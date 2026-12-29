@@ -347,7 +347,7 @@ const FREE_END_PROBE_FT = 0.1;
 const CORNER_PROBE_FT = 0.25;
 const EVIDENCE_BAND_PAD_FT = 0.15;
 const DASH_MAX_LENGTH_FT = 1;
-const LEAF_MIN_LENGTH_FT = 0.5;
+const LEAF_MIN_LENGTH_FT = 0.8;
 const LEAF_JAMB_REACH_FT = 0.6;
 // Measured on both real floors: treads 0.83-0.84ft apart.
 const STAIR_TREAD_MIN_SPACING_FT = 0.7;
@@ -482,9 +482,9 @@ export function findOpenings(model: WallModel, strokes: FtSegment[], wallColor: 
 
         let why: OpeningEvidence | null = null;
         if (corner) {
-          if (hdr > 0.45 && lines === 0 && !(part > 0.3 && part < 0.7)) why = "header";
+          if (hdr > 0.45 && hdr < 0.9 && lines === 0 && !(part > 0.3 && part < 0.7)) why = "header";
           else if (lines >= 2) why = "glass line";
-          else if (gap <= MAX_DOOR_LEAF_OPENING_FT && hasDoorLeaf(diagonals, ax, p, q, r.c0, r.c1)) why = "door leaf";
+          else if (gap <= MAX_DOOR_LEAF_OPENING_FT && hasDoorLeaf(diagonals, ax, p, q, r.c0, r.c1) && hasDoorLeafSpan(diagonals, gap)) why = "door leaf";
         } else {
           if (hdr > 0.45) why = "header/window";
           else if (lines >= 2 || (lines >= 1 && gap > 2)) why = "window/door line";
@@ -531,6 +531,10 @@ function isStairEdge(darks: AxisSeg[], p: number, q: number, c0: number, c1: num
 // double door is about half (confirmed: the A3.0 closet doors are two
 // 2.00ft leaves across a 4.00ft opening) - the raster module's ray test
 // accepted anything covering ~0.3 of the width for the same reason.
+function hasDoorLeafSpan(diagonals: FtSegment[], gap: number): boolean {
+  return diagonals.some((s) => Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= gap * 0.75);
+}
+
 function hasDoorLeaf(diagonals: FtSegment[], ax: 0 | 1, p: number, q: number, c0: number, c1: number): boolean {
   const width = q - p;
   for (const s of diagonals) {

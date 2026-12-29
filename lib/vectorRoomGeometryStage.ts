@@ -125,8 +125,11 @@ function hasStairTreads(poly: [number, number][], strokes: { x1: number; y1: num
     const vert = Math.abs(s.x2 - s.x1) < 0.15;
     if (!horiz && !vert) return false;
     const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
-    if (len < 2 || len > 6) return false;
-    return pointInPoly((s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2, poly);
+    if (len < 1.5 || len > 8) return false;
+    const mx = (s.x1 + s.x2) / 2;
+    const my = (s.y1 + s.y2) / 2;
+    if (pointInPoly(mx, my, poly)) return true;
+    return poly.some(([x, y]) => Math.hypot(x - mx, y - my) < 0.6);
   });
   return treads.length >= 3;
 }
@@ -145,8 +148,7 @@ export function nameUnlabeledRegions(params: {
   for (const region of traced) {
     if (region.areaSqft < MIN_ROOM_SQFT) continue;
     const poly = region.ring.map(([x, y]) => [x, y] as [number, number]);
-    const [cx, cy] = [poly.reduce((s, p) => s + p[0], 0) / poly.length, poly.reduce((s, p) => s + p[1], 0) / poly.length];
-    if (rooms.some((r) => pointInPoly(cx, cy, r.polygonFt))) continue;
+    if (rooms.some((r) => poly.some(([x, y]) => pointInPoly(x, y, r.polygonFt)) && r.polygonFt.some(([x, y]) => pointInPoly(x, y, poly)))) continue;
     if (hasStairTreads(poly, strokes)) {
       rooms.push(roomResult("Stairs", poly, pageWidthFt, pageHeightFt, 0.5));
       notes.push(`room:Stairs - stair treads found in an unlabeled region; UNRESOLVED name`);
@@ -196,11 +198,24 @@ export function splitCompoundRooms(
     const labels = textRuns
       .map((t) => [t.xNorm * pageWidthFt, t.yNorm * pageHeightFt] as [number, number])
       .filter(([x, y]) => pointInPoly(x, y, room.polygonFt));
+    const nearRoom = (x: number, y: number) => {
+      if (pointInPoly(x, y, room.polygonFt)) return true;
+      for (let i = 0; i < room.polygonFt.length; i++) {
+        const [x0, y0] = room.polygonFt[i];
+        const [x1, y1] = room.polygonFt[(i + 1) % room.polygonFt.length];
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const len2 = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len2));
+        if (Math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= 1.2) return true;
+      }
+      return false;
+    };
     const wall = wallPieces.find((w) => {
       const horizontal = w.x1 - w.x0 >= w.y1 - w.y0;
       const mx = (w.x0 + w.x1) / 2;
       const my = (w.y0 + w.y1) / 2;
-      if (!pointInPoly(mx, my, room.polygonFt) && !room.polygonFt.some(([x, y]) => Math.hypot(x - mx, y - my) < 0.8)) return false;
+      if (!nearRoom(mx, my) && !nearRoom(w.x0, w.y0) && !nearRoom(w.x1, w.y1)) return false;
       if (labels.length < 2) return false;
       const side = (p: [number, number]) => (horizontal ? p[1] - my : p[0] - mx);
       return labels.some((p) => side(p) > 0.4) && labels.some((p) => side(p) < -0.4);

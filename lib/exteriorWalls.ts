@@ -398,6 +398,16 @@ export function sizeOpening(
     const r = row(near[0])!;
     return done([r], `${where}: tagged ${r.mark}, but the schedule says ${feet(r.widthFt)} wide. Used the width drawn`, width / r.widthFt);
   }
+  // Fallback when no tag is printed near the opening: if schedule entries
+  // matching the drawn width all agree on height and glass flag, use them.
+  const byWidth = schedule.filter((r) => fits(r.widthFt, 1));
+  if (byWidth.length > 0) {
+    const first = byWidth[0];
+    const consistent = byWidth.every(
+      (r) => Math.abs(r.heightFt + r.transomFt - (first.heightFt + first.transomFt)) < 0.05 && r.glass === first.glass,
+    );
+    if (consistent) return done([first]);
+  }
   return { glassSqft: 0, solidDoors: 0, marks: [], problem: `${where}: no schedule mark could be matched, so its size is not counted` };
 }
 
@@ -531,7 +541,7 @@ export function tagSymbols(plan: PlanVectors, shell: Pt[][], feetPerPoint: numbe
 /** The ceiling height printed in a room, feet. Null when it is vaulted,
  *  sloped or not given. The lowest flat height wins over a tray. */
 export function ceilingFromText(lines: string[]): number | null {
-  const text = lines.join("\n").replace(/[′’]/g, "'").replace(/[″”]/g, '"').replace(/[Øø]/g, "0").replace(/½/g, " 1/2");
+  const text = lines.join("\n").replace(/[′’]/g, "'").replace(/[″”]/g, '"').replace(/[Øø]/g, "0").replace(/½/g, " 1/2").replace(/(\d)\\(?=")/g, "$1 1/2");
   if (/VAULT|SLOP|CATHEDRAL|BARREL|TWO.?STORY|2.?STORY/i.test(text)) return null;
   const found = [...text.matchAll(/(\d{1,2})\s*'\s*-?\s*(?:(\d{1,2})(?:\s*-?\s*(\d)\/(\d))?\s*"?)?\s*(?:CLG|CEIL)/gi)]
     .map((m) => Number(m[1]) + (Number(m[2] ?? 0) + (m[3] ? Number(m[3]) / Number(m[4]) : 0)) / 12)

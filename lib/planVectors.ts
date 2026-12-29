@@ -212,7 +212,27 @@ export async function parsePlanVectors(pdfBuffer: Buffer, pageNumber: number): P
       texts.push({ text: item.str.trim(), size: hgt, x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) });
     }
 
-    const { width: widthPt, height: heightPt } = viewport;
+    // AutoCAD exports SHX fonts (room names, ceiling heights, window/door
+    // tags, schedules) as Square/FreeText PDF annotations rather than text
+    // operators. Include them alongside getTextContent items.
+    try {
+      const annots = await page.getAnnotations();
+      for (const a of annots ?? []) {
+        const raw = (a?.contentsObj?.str ?? a?.contents ?? "").trim();
+        if (!raw || !Array.isArray(a?.rect) || a.rect.length < 4) continue;
+        const [rx1, ry1, rx2, ry2] = viewport.convertToViewportRectangle(a.rect);
+        const x0 = Math.min(rx1, rx2);
+        const y0 = Math.min(ry1, ry2);
+        const x1 = Math.max(rx1, rx2);
+        const y1 = Math.max(ry1, ry2);
+        const size = Math.min(Math.abs(x1 - x0), Math.abs(y1 - y0)) || Math.abs(y1 - y0) || 8;
+        texts.push({ text: raw, size, x0, y0, x1, y1 });
+      }
+    } catch {
+      // Some PDFs have no annotations or malformed annotation dictionaries.
+    }
+
+        const { width: widthPt, height: heightPt } = viewport;
     return { widthPt, heightPt, fills, lines, texts, imageCoverage: Math.min(1, imageArea / (widthPt * heightPt)) };
   } finally {
     await doc.destroy();

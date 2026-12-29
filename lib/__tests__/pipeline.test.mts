@@ -107,6 +107,10 @@ function fullInput(): PipelineInput {
       building_front_faces: "N",
       hvac_system_configuration: "single_system",
       finalized_at: "2026-09-01T00:00:00.000Z",
+      supply_duct_location: "Attic-Unconditioned",
+      supply_duct_insulation_r_value: 8,
+      supply_duct_confirmed_at: "2026-09-01T00:00:00.000Z",
+      attic_construction_type: "vented_unconditioned",
     },
     climateZone: {
       winter_design_temp_f: 12,

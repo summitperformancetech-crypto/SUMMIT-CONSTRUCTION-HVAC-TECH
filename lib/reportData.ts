@@ -47,6 +47,8 @@ import {
   type ProcessLoad,
 } from "./manualIndustrial";
 import { latestResolutions, type FieldResolution } from "./fieldResolutions";
+import { applyEffectiveDucts, type ProjectDuctSettingRow } from "./ductSystem";
+import type { DrawingExtraction } from "./drawingExtraction";
 import { resolveCounty, resolveLatLong } from "./countyLookup";
 import { assessAed, type AedZoneInput, type AedZoneResult } from "./aedAssessment";
 import type { CompassDirection } from "./solarIrradiance";
@@ -608,7 +610,7 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
   const { data: project } = await supabase
     .from("projects")
     .select(
-      "id, org_id, name, project_type, address_line1, address_line2, city, state, zip, wall_insulation_r_value, ceiling_insulation_r_value, floor_insulation_r_value, window_u_value, window_shgc, door_u_value, ach50, indoor_design_temp_heating_f, indoor_design_temp_cooling_f, occupants, attic_construction_type, foundation_type, available_static_pressure_iwc, supply_air_temp_f, hvac_system_configuration, blower_tesp_iwc, no_vented_attic_or_crawlspace, selected_makeup_air_equipment_id",
+      "id, org_id, name, project_type, address_line1, address_line2, city, state, zip, wall_insulation_r_value, ceiling_insulation_r_value, floor_insulation_r_value, window_u_value, window_shgc, door_u_value, ach50, indoor_design_temp_heating_f, indoor_design_temp_cooling_f, occupants, attic_construction_type, supply_duct_location, supply_duct_insulation_r_value, supply_duct_confirmed_at, foundation_type, available_static_pressure_iwc, supply_air_temp_f, hvac_system_configuration, blower_tesp_iwc, no_vented_attic_or_crawlspace, selected_makeup_air_equipment_id",
     )
     .eq("id", projectId)
     .maybeSingle();
@@ -791,8 +793,23 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
       attic_construction_type: project.attic_construction_type as AtticConstructionType,
     };
 
-    const manualJ = computeManualJ(
+    // Each room's effective duct location / R-value: its own override if a
+    // person set one, otherwise the project supply duct setting (Rooms &
+    // Envelope). Unconditioned rooms get no ducts.
+    const { data: ductDrawings } = await supabase
+      .from("drawings")
+      .select("id, extraction_status, extracted_data")
+      .eq("project_id", projectId)
+      .returns<{ id: string; extraction_status: string; extracted_data: DrawingExtraction | null }[]>();
+    const effectiveRooms = applyEffectiveDucts(
       rooms ?? [],
+      project as ProjectDuctSettingRow,
+      ductDrawings ?? [],
+      fieldResolutions ?? [],
+    );
+
+    const manualJ = computeManualJ(
+      effectiveRooms,
       envelope,
       climateZone.winter_design_temp_f,
       climateZone.summer_design_temp_f,
@@ -1027,7 +1044,7 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
     }
 
     const roomsById = new Map(
-      (rooms ?? []).map((r) => [
+      effectiveRooms.map((r) => [
         r.id,
         { duct_location: r.duct_location, duct_insulation_r_value: r.duct_insulation_r_value },
       ]),
@@ -1322,7 +1339,7 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
       ductSchedule,
       aed,
       ductRuns: ductRuns ?? [],
-      rooms: rooms ?? [],
+      rooms: effectiveRooms,
       zones: zones ?? [],
       zoneEquipment,
       ductInsulationCompliance,
@@ -1337,7 +1354,7 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
       ),
       ahuInstallationDetails: ahuInstallationDetails ?? [],
       ductRoutingModeByZone: (zones ?? []).map((zone) => {
-        const zoneRoomDuctLocations = (rooms ?? [])
+        const zoneRoomDuctLocations = effectiveRooms
           .filter((r) => r.zone_id === zone.id)
           .map((r) => r.duct_location);
         const { basis, source } = deriveDuctRoutingModeBasis(

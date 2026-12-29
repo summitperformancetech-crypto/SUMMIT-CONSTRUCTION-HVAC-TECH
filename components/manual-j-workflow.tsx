@@ -76,6 +76,14 @@ import {
 } from "@/components/system-configuration-section";
 import type { Compass8 } from "@/lib/constants/compass";
 import { mutateOrQueue } from "@/lib/offlineMutation";
+import { SupplyDuctSetting } from "@/components/supply-duct-setting";
+import {
+  applyEffectiveDucts,
+  projectDuctSetting,
+  roomDuctOverrides,
+  type ProjectDuctSettingRow,
+  type RoomDuctOverride,
+} from "@/lib/ductSystem";
 
 export type RoomRow = ManualJRoom & {
   project_id: string;
@@ -257,9 +265,11 @@ function buildRoomInsertPayload(
     occupant_count: null,
     sensible_gain_override: null,
     latent_gain_override: null,
-    duct_location: normalizeDuctLocation(room.duct_location?.value),
-    duct_insulation_r_value: room.duct_insulation_r_value?.value ?? null,
-    duct_source: room.duct_source ?? null,
+    // New rooms inherit the project supply duct setting; the old
+    // construction-based default is not stored on the room.
+    duct_location: room.duct_source === "default" ? null : normalizeDuctLocation(room.duct_location?.value),
+    duct_insulation_r_value: room.duct_source === "default" ? null : (room.duct_insulation_r_value?.value ?? null),
+    duct_source: room.duct_person_resolved ? "manual" : room.duct_source === "default" ? null : (room.duct_source ?? null),
     duct_confidence: room.duct_confidence ?? null,
     wall_north_len_ft: room.wall_north_len_ft,
     wall_south_len_ft: room.wall_south_len_ft,
@@ -478,7 +488,7 @@ function formToEnvelope(form: EnvelopeFormValues): ManualJEnvelope {
   };
 }
 
-function roomToForm(room: RoomRow): RoomFormValues {
+function roomToForm(room: RoomRow, ductOverride?: RoomDuctOverride): RoomFormValues {
   return {
     name: room.name,
     level: room.level,
@@ -493,8 +503,10 @@ function roomToForm(room: RoomRow): RoomFormValues {
     occupant_count: room.occupant_count?.toString() ?? "",
     sensible_gain_override: room.sensible_gain_override?.toString() ?? "",
     latent_gain_override: room.latent_gain_override?.toString() ?? "",
-    duct_location: room.duct_location ?? "",
-    duct_insulation_r_value: room.duct_insulation_r_value?.toString() ?? "",
+    // The per-room duct fields are an override of the project supply duct
+    // setting: show them only when a person set this room's ducts.
+    duct_location: ductOverride?.duct_location ?? "",
+    duct_insulation_r_value: ductOverride?.duct_insulation_r_value?.toString() ?? "",
     wall_north_len_ft: room.wall_north_len_ft?.toString() ?? "",
     wall_south_len_ft: room.wall_south_len_ft?.toString() ?? "",
     wall_east_len_ft: room.wall_east_len_ft?.toString() ?? "",
@@ -592,6 +604,7 @@ export const ManualJWorkflow = forwardRef<
     initialWindowType: string | null;
     initialWindowCount: number | null;
     initialNoVentedAtticOrCrawlspace: boolean;
+    initialSupplyDuctSetting?: ProjectDuctSettingRow;
     winterDesignTempF: number | null;
     summerDesignTempF: number | null;
     roomTypeDefaults: RoomTypeDefault[];
@@ -643,6 +656,7 @@ export const ManualJWorkflow = forwardRef<
     initialWindowType,
     initialWindowCount,
     initialNoVentedAtticOrCrawlspace,
+    initialSupplyDuctSetting,
     winterDesignTempF,
     summerDesignTempF,
     roomTypeDefaults,
@@ -705,6 +719,28 @@ export const ManualJWorkflow = forwardRef<
   const [envelopeSaved, setEnvelopeSaved] = useState(false);
 
   const [rooms, setRooms] = useState<RoomRow[]>(initialRooms);
+  // Project-level supply duct setting (Rooms & Envelope). Rooms inherit it
+  // unless a person gave the room its own duct value.
+  const [ductSettingRow, setDuctSettingRow] = useState<ProjectDuctSettingRow>(() => ({
+    supply_duct_location: initialSupplyDuctSetting?.supply_duct_location ?? null,
+    supply_duct_insulation_r_value: initialSupplyDuctSetting?.supply_duct_insulation_r_value ?? null,
+    supply_duct_confirmed_at: initialSupplyDuctSetting?.supply_duct_confirmed_at ?? null,
+    attic_construction_type:
+      initialSupplyDuctSetting?.attic_construction_type ?? initialEnvelope.attic_construction_type ?? null,
+  }));
+  const ductOverrides = useMemo(
+    () => roomDuctOverrides(rooms, initialDrawings, initialFieldResolutions),
+    [rooms, initialDrawings, initialFieldResolutions],
+  );
+  const roomsForCalc = useMemo(
+    () => applyEffectiveDucts(rooms, ductSettingRow, initialDrawings, initialFieldResolutions),
+    [rooms, ductSettingRow, initialDrawings, initialFieldResolutions],
+  );
+  function ductInheritanceFor(room: RoomRow): string {
+    const setting = projectDuctSetting(ductSettingRow);
+    if (!room.is_conditioned) return "This room is not conditioned, so it gets no ducts.";
+    return `Leave both blank to use the project supply duct setting (${setting.location}, R-${setting.rValue}). Enter a value only if this room's ducts are different.`;
+  }
   const [areaSetBy, setAreaSetBy] = useState<Map<string, FieldResolution>>(() => roomRecords(initialFieldResolutions, ROOM_AREA_FIELD));
   const [wallsSetBy, setWallsSetBy] = useState<Map<string, FieldResolution>>(() => roomRecords(initialFieldResolutions, ROOM_WALLS_FIELD));
 
@@ -786,7 +822,7 @@ export const ManualJWorkflow = forwardRef<
   const results = useMemo(() => {
     if (!canCalculate) return null;
     return computeManualJ(
-      rooms,
+      roomsForCalc,
       envelope,
       winterDesignTempF!,
       summerDesignTempF!,
@@ -795,7 +831,7 @@ export const ManualJWorkflow = forwardRef<
       codeMinimumsByLocation,
     );
   }, [
-    rooms,
+    roomsForCalc,
     envelope,
     winterDesignTempF,
     summerDesignTempF,
@@ -1405,10 +1441,18 @@ export const ManualJWorkflow = forwardRef<
           // extraction pass didn't see any) and extends the same
           // invariant to wall data.
           const updatePayload: Record<string, unknown> = {};
-          if (hasDuctData) {
+          // Construction-based duct defaults are never written onto rooms any
+          // more: rooms inherit the project supply duct setting. Only a value
+          // read from a drawing or set by a person is written, and a room a
+          // person already set by hand is never overwritten by a re-apply.
+          const ductWorthWriting =
+            hasDuctData &&
+            (extractedRoom.duct_source !== "default" || !!extractedRoom.duct_person_resolved) &&
+            target.duct_source !== "manual";
+          if (ductWorthWriting) {
             updatePayload.duct_location = ductLocation;
             updatePayload.duct_insulation_r_value = ductR;
-            updatePayload.duct_source = extractedRoom.duct_source ?? null;
+            updatePayload.duct_source = extractedRoom.duct_person_resolved ? "manual" : (extractedRoom.duct_source ?? null);
             updatePayload.duct_confidence = extractedRoom.duct_confidence ?? null;
           }
           if (hasWallData && !floorAreaMismatch) {
@@ -1827,6 +1871,20 @@ export const ManualJWorkflow = forwardRef<
   return (
     <div className="space-y-6">
       {show("rooms_envelope") && (
+        <SupplyDuctSetting
+          projectId={projectId}
+          initial={ductSettingRow}
+          rooms={rooms}
+          drawings={initialDrawings}
+          resolutions={initialFieldResolutions}
+          onSaved={(saved) => {
+            setDuctSettingRow(saved);
+            notifyPipeline();
+          }}
+        />
+      )}
+
+      {show("rooms_envelope") && (
       <section className="rounded-lg border border-brand-gold/50 bg-brand-bg p-6">
         <h2 className="mb-4 text-lg font-semibold text-brand-gold">
           Building Envelope
@@ -2004,6 +2062,7 @@ export const ManualJWorkflow = forwardRef<
               onCancel={() => setShowAddForm(false)}
               roomTypeDefaults={roomTypeDefaults}
               zones={zones}
+              ductInheritance={`Leave blank to use the project supply duct setting (${projectDuctSetting(ductSettingRow).location}, R-${projectDuctSetting(ductSettingRow).rValue}).`}
             />
           </div>
         )}
@@ -2020,7 +2079,8 @@ export const ManualJWorkflow = forwardRef<
               editingRoomId === room.id ? (
                 <li key={room.id}>
                   <RoomForm
-                    initialValues={roomToForm(room)}
+                    initialValues={roomToForm(room, ductOverrides.get(room.id))}
+                    ductInheritance={ductInheritanceFor(room)}
                     submitLabel="Save Room"
                     onSubmit={(values) => handleUpdateRoom(room.id, values)}
                     onCancel={() => setEditingRoomId(null)}

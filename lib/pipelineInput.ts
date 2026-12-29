@@ -28,7 +28,7 @@ export async function buildPipelineInput(
   const { data: proj } = await supabase
     .from("projects")
     .select(
-      "id, project_type, climate_confirmed, building_front_faces, hvac_system_configuration, finalized_at",
+      "id, project_type, climate_confirmed, building_front_faces, hvac_system_configuration, finalized_at, supply_duct_location, supply_duct_insulation_r_value, supply_duct_confirmed_at, attic_construction_type",
     )
     .eq("id", projectId)
     .maybeSingle<{
@@ -38,6 +38,10 @@ export async function buildPipelineInput(
       building_front_faces: Compass8 | null;
       hvac_system_configuration: string;
       finalized_at: string | null;
+      supply_duct_location: string | null;
+      supply_duct_insulation_r_value: number | null;
+      supply_duct_confirmed_at: string | null;
+      attic_construction_type: string | null;
     }>();
   if (!proj) return null;
 
@@ -97,6 +101,10 @@ export async function buildPipelineInput(
       building_front_faces: proj.building_front_faces,
       hvac_system_configuration: proj.hvac_system_configuration,
       finalized_at: proj.finalized_at ?? null,
+      supply_duct_location: proj.supply_duct_location ?? null,
+      supply_duct_insulation_r_value: proj.supply_duct_insulation_r_value ?? null,
+      supply_duct_confirmed_at: proj.supply_duct_confirmed_at ?? null,
+      attic_construction_type: proj.attic_construction_type ?? null,
     },
     climateZone: data.climateZone
       ? {

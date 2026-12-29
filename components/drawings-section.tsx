@@ -10,12 +10,10 @@ import {
 } from "@/lib/drawingExtraction";
 import {
   latestResolutions,
-  pendingDuctDefaults,
   resolutionKey,
   type FieldResolution,
 } from "@/lib/fieldResolutions";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
-import { AcceptDuctDefaults } from "@/components/accept-duct-defaults";
 import { SheetScaleReview } from "@/components/sheet-scale-review";
 import { FloorAreaReview } from "@/components/floor-area-review";
 import { FloorsReview, WallReview } from "@/components/wall-review";
@@ -76,7 +74,6 @@ export function DrawingsSection({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const resolutionMap = useMemo(() => latestResolutions(resolutions), [resolutions]);
-  const ductDefaults = useMemo(() => pendingDuctDefaults(drawings, resolutions), [drawings, resolutions]);
   const pendingAreas = useMemo(
     () =>
       new Set(
@@ -102,15 +99,6 @@ export function DrawingsSection({
   function handleResolved(resolution: FieldResolution) {
     setResolutions((prev) => [...prev, resolution]);
     onMutate?.();
-  }
-
-  async function handleBulkResolved(updated: FieldResolution[]) {
-    setResolutions((prev) => {
-      const byId = new Map(prev.map((r) => [r.id, r]));
-      for (const r of updated) byId.set(r.id, r);
-      return [...byId.values()];
-    });
-    await onMutate?.();
   }
 
   // At most one drawing per project is the floor plan (SUMMIT-REPORT-
@@ -395,8 +383,6 @@ export function DrawingsSection({
           {floorPlanError}
         </p>
       )}
-
-      <AcceptDuctDefaults projectId={projectId} pending={ductDefaults} onSaved={handleBulkResolved} />
 
       {drawings.length > 0 && (
         <ul className="mt-4 space-y-2">
@@ -770,49 +756,6 @@ function ReviewPanel({
                       )}
                   </div>
                 )}
-                <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Ducts: {room.duct_location?.value ?? "—"}
-                    {room.duct_insulation_r_value?.value != null &&
-                      ` (R-${room.duct_insulation_r_value.value})`}
-                    {room.duct_source === "default" && " · construction-based default"}
-                    {room.duct_source === "ai_extracted" && " · read from drawing"}
-                  </span>
-                  {room.duct_location?.unresolved && (
-                    <FieldResolutionBadge
-                      projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].duct_location`}
-                      aiExtractedValue={room.duct_location.value}
-                      resolution={resolutionMap.get(
-                        resolutionKey("drawings", drawing.id, `room[${index}].duct_location`),
-                      )}
-                      onResolved={onResolved}
-                    />
-                  )}
-                  {room.duct_insulation_r_value?.unresolved && (
-                    <FieldResolutionBadge
-                      projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].duct_insulation_r_value`}
-                      aiExtractedValue={
-                        room.duct_insulation_r_value.value != null
-                          ? String(room.duct_insulation_r_value.value)
-                          : null
-                      }
-                      resolution={resolutionMap.get(
-                        resolutionKey(
-                          "drawings",
-                          drawing.id,
-                          `room[${index}].duct_insulation_r_value`,
-                        ),
-                      )}
-                      onResolved={onResolved}
-                    />
-                  )}
-                </div>
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
                   <span className="text-xs text-brand-grey-text">
                     Windows:{" "}

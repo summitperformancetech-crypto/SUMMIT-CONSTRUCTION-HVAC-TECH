@@ -30,6 +30,7 @@ import { ReportSignOffSection, type ReportSignOffRow } from "@/components/report
 import { StalenessBanner } from "@/components/staleness-banner";
 import type { StaleItem } from "@/lib/staleness";
 import { PipelineProvider, usePipeline } from "@/components/pipeline/pipeline-provider";
+import type { ProjectDuctSettingRow } from "@/lib/ductSystem";
 import { PipelineRail } from "@/components/pipeline/pipeline-rail";
 import { ProposalPanel } from "@/components/pipeline/proposal-panel";
 import { FinalizePanel } from "@/components/pipeline/finalize-panel";
@@ -63,6 +64,7 @@ type ProjectWorkspaceProps = {
   initialWindowType: string | null;
   initialWindowCount: number | null;
   initialNoVentedAtticOrCrawlspace: boolean;
+  initialSupplyDuctSetting?: ProjectDuctSettingRow;
   initialRooms: RoomRow[];
   initialDrawings: DrawingRow[];
   initialFieldResolutions: FieldResolution[];
@@ -199,6 +201,7 @@ function StepperShell(props: ProjectWorkspaceProps) {
     initialWindowType: props.initialWindowType,
     initialWindowCount: props.initialWindowCount,
     initialNoVentedAtticOrCrawlspace: props.initialNoVentedAtticOrCrawlspace,
+    initialSupplyDuctSetting: props.initialSupplyDuctSetting,
     initialRooms: props.initialRooms,
     winterDesignTempF: props.winterDesignTempF,
     summerDesignTempF: props.summerDesignTempF,

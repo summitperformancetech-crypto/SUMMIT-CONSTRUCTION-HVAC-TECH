@@ -27,6 +27,7 @@ import {
 } from "./aiProposals";
 import type { DrawingExtraction } from "./drawingExtraction";
 import type { ManualJResult } from "./manualJ";
+import { projectDuctSetting } from "./ductSystem";
 
 export const PIPELINE_STAGES = [
   "project",
@@ -99,6 +100,13 @@ export type PipelineProjectInput = {
   building_front_faces: Compass8 | null;
   hvac_system_configuration: string;
   finalized_at: string | null;
+  // Project-level supply duct setting (Rooms & Envelope, stage 7). Optional
+  // so older callers/tests that don't supply them still type-check; absent
+  // means "not confirmed".
+  supply_duct_location?: string | null;
+  supply_duct_insulation_r_value?: number | null;
+  supply_duct_confirmed_at?: string | null;
+  attic_construction_type?: string | null;
 };
 
 export type PipelineClimateInput = {
@@ -324,6 +332,12 @@ export function fieldReviewExitGate(i: PipelineInput, rk: ReadonlySet<string>): 
   };
 }
 
+/** The project supply duct setting counts as answered only once a person
+ *  confirmed it (a pre-fill from the attic type is not an answer). */
+export function projectDuctSettingConfirmed(p: PipelineProjectInput): boolean {
+  return projectDuctSetting(p).confirmed;
+}
+
 export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>): GateResult {
   const blockers: string[] = [];
   const cond = conditionedRooms(i);
@@ -354,6 +368,12 @@ export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>)
   }
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.rooms));
   if (proposalPending) blockers.push("The AI-proposed room set has not been Accepted or Overridden.");
+  // Duct location and insulation are confirmed once here, for the whole
+  // project, before Manual J (stage 9) uses them for duct gains/losses.
+  // A project that is already Finalized is left alone.
+  if (!projectDuctSettingConfirmed(i.project) && i.project.finalized_at == null) {
+    blockers.push('The supply duct location and insulation have not been confirmed. Answer "Where do the supply ducts run?" at the top of Rooms & Envelope and press Confirm.');
+  }
   return {
     met: blockers.length === 0,
     blockers,

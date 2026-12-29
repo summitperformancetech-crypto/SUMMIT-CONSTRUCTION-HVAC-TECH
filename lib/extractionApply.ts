@@ -17,6 +17,9 @@ export type RoomForApply = ExtractedRoom & {
   wall_decision?: WallDecision;
   /** what is above and below the room; null when not known. */
   above_below?: { ceiling_exposed: boolean; floor_exposed: boolean } | null;
+  /** A person Accepted/Overrode this room's duct location or R-value in
+   *  Field Review, so it is saved as a per-room override ('manual'). */
+  duct_person_resolved?: boolean;
 };
 
 /** Overlays every human answer on one extracted room. */
@@ -42,6 +45,10 @@ export function resolveRoomForApply(
     duct_insulation_r_value: rval
       ? { value: rval.final_value != null ? Number(rval.final_value) : null, unresolved: false }
       : room.duct_insulation_r_value,
+    // A duct field a person Accepted/Overrode in Field Review is a
+    // person-set value, so it is saved as a per-room override ('manual')
+    // of the project supply duct setting (lib/ductSystem.ts).
+    duct_person_resolved: !!(loc || rval),
   };
 }
 

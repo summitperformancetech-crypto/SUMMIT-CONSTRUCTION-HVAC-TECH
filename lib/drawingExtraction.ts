@@ -191,6 +191,10 @@ export type ExtractedRoom = {
   // see the extraction prompt: an AI guess or a construction-based default
   // are equally "not yet confirmed by a human" from an audit-trail
   // standpoint.
+  // Since the project-level supply duct setting (lib/ductSystem.ts) these
+  // per-room values are informational only: they are not Field Review
+  // items, and rooms take their ducts from the project setting unless a
+  // person overrides the room.
   duct_location: ExtractedField<string>;
   duct_insulation_r_value: ExtractedField<number>;
   duct_source: "ai_extracted" | "default" | null;
@@ -1048,12 +1052,8 @@ export function collectUnresolvedItems(
       const label = `room[${index}]:${room.name || "unnamed"}`;
       items.push(room.reason ? `${label} - ${room.reason}` : label);
     }
-    if (room.duct_location?.unresolved) {
-      items.push(`room[${index}].duct_location:${room.name || "unnamed"}`);
-    }
-    if (room.duct_insulation_r_value?.unresolved) {
-      items.push(`room[${index}].duct_insulation_r_value:${room.name || "unnamed"}`);
-    }
+    // Per-room duct fields are not emitted: duct location and insulation
+    // are confirmed once per project in Rooms & Envelope (stage 7).
     if (room.room_position?.unresolved) {
       const label = `room[${index}].position:${room.name || "unnamed"}`;
       items.push(room.room_position.reason ? `${label} - ${room.room_position.reason}` : label);
@@ -1394,8 +1394,11 @@ export function applyDuctFallbackDefaults(extraction: DrawingExtraction): Drawin
         // no drawing evidence at all, filled from a construction-based
         // default. The model itself is instructed never to set "assumed"
         // on its own output; this is where it actually gets applied.
-        duct_location: { value: DUCT_FALLBACK_LOCATION, unresolved: true, certainty: "assumed" },
-        duct_insulation_r_value: { value: DUCT_FALLBACK_R_VALUE, unresolved: true, certainty: "assumed" },
+        // Not unresolved: the duct default is no longer a Field Review item.
+        // The project-level supply duct setting (Rooms & Envelope, stage 7)
+        // is what a person confirms, and rooms inherit it.
+        duct_location: { value: DUCT_FALLBACK_LOCATION, unresolved: false, certainty: "assumed" },
+        duct_insulation_r_value: { value: DUCT_FALLBACK_R_VALUE, unresolved: false, certainty: "assumed" },
         duct_source: "default" as const,
         duct_confidence: null,
       };

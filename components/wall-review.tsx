@@ -256,16 +256,21 @@ export function FloorsReview({
 }) {
   const { saving, error, save } = useSave(projectId, drawingId, onResolved);
   const saved = parseFloors(resolution?.final_value);
+  // The takeoff stacks the floor plans itself (lib/floorStacking.ts). When it
+  // could, show its answer instead of asking - the form only opens for a
+  // person when the plans truly could not answer it, or when they press Change.
+  const measured = check.status === "measured" ? check.answer : null;
+  const shown = saved ?? measured;
   const [open, setOpen] = useState(false);
-  const [under, setUnder] = useState<Set<string>>(new Set(saved?.underHeated));
-  const [over, setOver] = useState<Set<string>>(new Set(saved?.overUnheated));
+  const [under, setUnder] = useState<Set<string>>(new Set(shown?.underHeated));
+  const [over, setOver] = useState<Set<string>>(new Set(shown?.overUnheated));
   const names = [...new Set(rooms.filter((r) => r.wall_check?.measured?.heated !== false).map((r) => r.name))];
 
-  if (!open && (saved || check.status === "one_floor")) {
+  if (!open && (shown || check.status === "one_floor")) {
     return (
       <p className="text-xs text-brand-grey-text">
-        {saved
-          ? `Heated floor above: ${saved.underHeated.join(", ") || "none"}. Garage or open air below: ${saved.overUnheated.join(", ") || "none"}.`
+        {shown
+          ? `${saved ? "" : "Measured from the floor plans. "}Heated floor above: ${shown.underHeated.join(", ") || "none"}. Garage or open air below: ${shown.overUnheated.join(", ") || "none"}.`
           : "One floor plan found, so every room counts as having an attic or roof above it."}{" "}
         <button type="button" onClick={() => setOpen(true)} className={LINK}>
           Change

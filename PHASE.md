@@ -9,7 +9,7 @@ Phase name: Fix the order of operations. One guided stepper, every stage gated o
 
 ## Next Work: Takeoff and Estimating
 Run in order from `docs/takeoff-standard/prompts/`, one fresh session each. Finish, test and commit each before starting the next.
-1. `01-floor-plan-extraction.md`: built on `fix-room-takeoff`, not merged to `main`. Remaining takeoff gaps (hall/stair split, open-sided porches, per-viewport scale) closed 2026-12-28 on `cursor/room-takeoff-gaps-2686`.
+1. `01-floor-plan-extraction.md`: built on `fix-room-takeoff`, not merged to `main`. Remaining takeoff gaps (hall/stair split, open-sided porches, per-viewport scale) closed 2026-12-28 on `cursor/room-takeoff-gaps-2686`. Measured floor areas, outside walls, windows and doors now feed Manual J under the five review rules (2026-12-29, same branch).
 2. `02-takeoff-conditions.md`: not started.
 3. `03-takeoff-packet.md`: not started.
 4. `04-estimating-system.md`: not started.

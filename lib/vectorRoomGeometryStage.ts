@@ -16,8 +16,20 @@ import {
   traceOpenPorches,
   clipParsedWallGeometry,
   toFeet,
+  type Opening,
+  type ParsedWallGeometry,
   type Ring,
 } from "./vectorWallGeometry";
+
+export type VectorSheetGeometry = RasterLabelingResult & {
+  porchCount: number;
+  outlineSqft: number;
+  feetPerPoint?: number;
+  parsed?: ParsedWallGeometry;
+  openings?: Opening[];
+  wallPieces?: { x0: number; y0: number; x1: number; y1: number }[];
+  shellRingsFt?: [number, number][][];
+};
 import { MIN_ROOM_SQFT } from "./rasterRoomGeometry";
 
 function ringToPoly(ring: Ring): PolyPoint[] {
@@ -45,7 +57,7 @@ export async function tryVectorRoomGeometry(params: {
   /** when set, only geometry inside this normalized viewport is traced,
    *  using this viewport's own feetPerPoint - never a neighbour's scale. */
   viewportBboxNorm?: { x0: number; y0: number; x1: number; y1: number };
-}): Promise<(RasterLabelingResult & { porchCount: number; outlineSqft: number }) | null> {
+}): Promise<VectorSheetGeometry | null> {
   const { fileBuffer, pageNumber, feetPerPoint, textRuns, ocr, ocrLabel = ocr, wholeDocumentRoomNames, viewportBboxNorm } = params;
   let parsed = await parseWallGeometry(fileBuffer, pageNumber);
   if (viewportBboxNorm) parsed = clipParsedWallGeometry(parsed, viewportBboxNorm);
@@ -128,10 +140,17 @@ export async function tryVectorRoomGeometry(params: {
   const sheetCheck = checkOutlineAgainstSheetTotals(outlineSqft, rooms, printedTotals);
   const { rooms: gated, notes } = applySheetTotalConfidence(rooms, sheetCheck);
 
+  const shellRingsFt = traced.trace.wallPolygon.map((polygon) => polygon[0] ?? []);
+
   return {
     rooms: gated,
     unresolvedNotes: [...unresolvedNotes, ...notes],
     porchCount: withPorches.porches.length,
     outlineSqft,
+    feetPerPoint,
+    parsed,
+    openings: traced.openings,
+    wallPieces: traced.model.pieces,
+    shellRingsFt,
   };
 }

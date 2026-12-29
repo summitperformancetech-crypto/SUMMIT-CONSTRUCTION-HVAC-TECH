@@ -43,7 +43,9 @@ import {
   type DimensionLineCandidate,
 } from "@/lib/scaleGate";
 import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewportScale";
-import { ocrCropText, measureFloorPlanSheet } from "@/lib/sheetMeasurement";
+import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
+import { settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
+import type { MeasuredSheet } from "@/lib/roomArea";
 import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
 
@@ -831,8 +833,12 @@ export async function POST(request: Request) {
   // stage applies this same extracted_data) - and persists
   // wall_segments rows directly (not part of the extraction JSON).
   const stage36Notes: string[] = [];
+  const aiRooms = extraction.rooms.map((room) => ({ ...room }));
+  const measuredSheets: MeasuredSheet[] = [];
+  const pageBySheetId = new Map<string, number>();
   for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
     if (!fp.parsed || fp.agreedRatio == null) continue;
+    pageBySheetId.set(fp.sheetId, fp.pageIndex);
     stage36Notes.push(
       ...(await measureFloorPlanSheet({
         supabase,
@@ -844,9 +850,33 @@ export async function POST(request: Request) {
         extraction,
         extractionRunId,
         extractedAt: extractionCompletedAt,
+        measuredOut: measuredSheets,
       })),
     );
   }
+
+  extraction = settleMeasuredTakeoff({
+    extraction,
+    aiRooms,
+    measuredSheets,
+    frontFaces: buildingFrontFaces,
+    floorPlanCount: stageOneTwoSummary?.floorPlanSheets.length ?? 0,
+    notMeasuredReason: stage36Notes[0]?.replace(/^page \d+: /, "") ?? "no floor plan with a confirmed scale was found",
+    buildRoom: (name, fields) =>
+      buildMinimalRoomFromGeometry(
+        { name, netAreaSqft: fields.net_area_sqft ?? 0 },
+        {
+          polygon: fields.polygon ?? null,
+          net_area_sqft: fields.net_area_sqft ?? null,
+          gross_area_sqft: fields.gross_area_sqft ?? null,
+          perimeter_ft: fields.perimeter_ft ?? null,
+          label_text_exact: fields.label_text_exact ?? name,
+          polygon_confidence: fields.polygon_confidence ?? null,
+          polygon_source_sheet_id: fields.polygon_source_sheet_id ?? null,
+        },
+      ),
+    pageBySheetId,
+  });
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).
   extraction = computeRoomVolumes(extraction);

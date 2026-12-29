@@ -15,6 +15,7 @@ import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "./fieldResolutio
 import type { DrawingExtraction } from "./drawingExtraction";
 import type { Compass8 } from "./constants/compass";
 import type { PipelineInput } from "./pipeline";
+import { WALL_COLUMN_NAMES } from "./roomWalls";
 
 export async function buildPipelineInput(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -109,6 +110,7 @@ export async function buildPipelineInput(
       name: r.name,
       is_conditioned: r.is_conditioned,
       floor_area_sqft: r.floor_area_sqft,
+      net_area_sqft: r.net_area_sqft,
       zone_id: r.zone_id,
       position_x_norm: r.position_x_norm,
       position_y_norm: r.position_y_norm,
@@ -120,7 +122,10 @@ export async function buildPipelineInput(
       window_south_area_sqft: r.window_south_area_sqft,
       window_east_area_sqft: r.window_east_area_sqft,
       window_west_area_sqft: r.window_west_area_sqft,
-    })),
+      ceiling_exposed: r.ceiling_exposed,
+      ceiling_height_ft: r.ceiling_height_ft,
+      ...Object.fromEntries(WALL_COLUMN_NAMES.map((k) => [k, (r as Record<string, unknown>)[k] ?? null])),
+    }) as PipelineInput["rooms"][number]),
     zones: (res?.zones ?? []).map((z) => ({
       id: z.id,
       name: z.name,

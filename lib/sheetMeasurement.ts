@@ -21,6 +21,9 @@ import type { RasterRoomResult } from "@/lib/rasterRoomLabeling";
 import type { ViewportCalibration } from "@/lib/viewportScale";
 import { assignPointToViewport } from "@/lib/viewportScale";
 import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
+import { spacesFromGeometryRooms, spacesFromLabeledRooms } from "@/lib/sheetTakeoff";
+import type { MeasuredSheet } from "@/lib/roomArea";
+import type { VectorSheetGeometry } from "@/lib/vectorRoomGeometryStage";
 
 // A tiny, isolated OCR read of one cropped page region (far more
 // reliable than reading the whole dense sheet - see
@@ -149,8 +152,9 @@ export async function measureFloorPlanSheet(params: {
   extraction: DrawingExtraction;
   extractionRunId: string | null;
   extractedAt: string;
+  measuredOut?: MeasuredSheet[];
 }): Promise<string[]> {
-  const { supabase, anthropic, drawingId, projectId, fileBuffer, sheet, extraction, extractionRunId, extractedAt } = params;
+  const { supabase, anthropic, drawingId, projectId, fileBuffer, sheet, extraction, extractionRunId, extractedAt, measuredOut } = params;
   const notes: string[] = [];
   try {
     const textRuns = findTextRuns(sheet.parsed.segments);
@@ -166,6 +170,9 @@ export async function measureFloorPlanSheet(params: {
     let unifiedRooms: UnifiedGeomRoom[] = [];
     let unresolvedNotes: string[] = [];
     let wallSegments: WallSegmentResult[] = [];
+    let vector: VectorSheetGeometry | null = null;
+    let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
+    const viewportParts: VectorSheetGeometry[] = [];
     try {
       const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
         const dataUri = await cropRenderer.renderCrop(crop);
@@ -194,7 +201,6 @@ export async function measureFloorPlanSheet(params: {
           viewportBboxNorm,
         });
 
-      let vector: Awaited<ReturnType<typeof tryVectorRoomGeometry>> = null;
       try {
         if (mixedViewports) {
           const mergedRooms: RasterRoomResult[] = [];
@@ -202,6 +208,7 @@ export async function measureFloorPlanSheet(params: {
           for (const vp of confirmedViewports) {
             const part = await runVector(vp.ratio!, vp.bbox);
             if (!part) continue;
+            viewportParts.push(part);
             for (const room of part.rooms) {
               const assigned = assignPointToViewport(room.pinNorm[0], room.pinNorm[1], confirmedViewports);
               if (assigned && assigned.id !== vp.id) continue; // would leak another viewport's scale
@@ -218,7 +225,6 @@ export async function measureFloorPlanSheet(params: {
       }
 
       const pxPerFt = 96 / 72 / sheet.agreedRatio;
-      let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
       if (!vector) {
         try {
           raster = await tryRasterRoomGeometry({
@@ -325,6 +331,84 @@ export async function measureFloorPlanSheet(params: {
       }
     }
     notes.push(...unresolvedNotes);
+
+    if (measuredOut) {
+      const fallback =
+        vector && !vector.openings
+          ? "this sheet mixes drawing scales, so outside walls wait for a person"
+          : raster
+            ? "vector wall-fill geometry was unavailable on this sheet - fell back to raster fill-tone tracing; confirm rooms"
+            : !vector
+              ? "sheet has no solid wall-fill tone - fell back to the vector line-pair geometry method; every room needs human confirmation"
+              : null;
+      let spaces;
+      if (vector?.openings && vector.wallPieces && vector.shellRingsFt && vector.feetPerPoint) {
+        spaces = await spacesFromLabeledRooms({
+          fileBuffer,
+          pageNumber: sheet.pageIndex,
+          feetPerPoint: vector.feetPerPoint,
+          rooms: vector.rooms,
+          textRuns,
+          extraction,
+          openings: vector.openings,
+          wallPieces: vector.wallPieces,
+          shellRingsFt: vector.shellRingsFt,
+          outlineSqft: vector.outlineSqft,
+          pageWidthPt: vector.parsed?.widthPt,
+          pageHeightPt: vector.parsed?.heightPt,
+        });
+      } else if (viewportParts.length > 0) {
+        spaces = [];
+        for (const part of viewportParts) {
+          if (!part.feetPerPoint || !part.openings || !part.wallPieces || !part.shellRingsFt) continue;
+          spaces.push(
+            ...(await spacesFromLabeledRooms({
+              fileBuffer,
+              pageNumber: sheet.pageIndex,
+              feetPerPoint: part.feetPerPoint,
+              rooms: part.rooms,
+              textRuns,
+              extraction,
+              openings: part.openings,
+              wallPieces: part.wallPieces,
+              shellRingsFt: part.shellRingsFt,
+              outlineSqft: part.outlineSqft,
+              pageWidthPt: part.parsed?.widthPt,
+              pageHeightPt: part.parsed?.heightPt,
+              fallbackReason: "this sheet mixes drawing scales, so confirm each room's size and walls",
+            })),
+          );
+        }
+      } else if (raster) {
+        spaces = await spacesFromLabeledRooms({
+          fileBuffer,
+          pageNumber: sheet.pageIndex,
+          feetPerPoint: sheet.agreedRatio,
+          rooms: raster.rooms,
+          textRuns,
+          extraction,
+          fallbackReason: fallback,
+        });
+      } else {
+        spaces = spacesFromGeometryRooms(
+          unifiedRooms.map((r) => ({
+            name: r.name,
+            polygonFt: r.polygonFt,
+            netAreaSqft: r.netAreaSqft,
+            grossAreaSqft: r.grossAreaSqft,
+            perimeterFt: r.perimeterFt,
+            pinNorm: [0, 0] as [number, number],
+            sourceRegionLabelCount: r.compoundLabelCount,
+            confidence: r.confidence,
+          })),
+          fallback,
+        );
+      }
+      measuredOut.push({
+        sheetId: sheet.sheetId,
+        result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
+      });
+    }
 
     // This sheet was just re-measured, so walls from an earlier run are
     // stale - clear them before inserting, or a re-run doubles them.

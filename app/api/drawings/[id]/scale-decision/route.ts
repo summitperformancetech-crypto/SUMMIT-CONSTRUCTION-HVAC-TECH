@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@/lib/supabase/server";
 import { parsePageSegments } from "@/lib/pdfRoomGeometry";
-import { measureFloorPlanSheet } from "@/lib/sheetMeasurement";
+import { measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
+import { measuredSheetsFromExtraction, settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
+import type { MeasuredSheet } from "@/lib/roomArea";
 import {
   latestScaleDecisions,
   scaleDecisionFieldName,
@@ -265,9 +267,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (downloadError || !blob) throw new Error("Could not download the drawing file.");
         const fileBuffer = Buffer.from(await blob.arrayBuffer());
         const parsed = await parsePageSegments(fileBuffer, pageIndex);
-        const extraction = drawing.extracted_data;
+        let extraction = drawing.extracted_data;
         const roomsBefore = extraction.rooms.length;
         const measuredAt = new Date().toISOString();
+        const aiRooms = extraction.rooms.map((room) => ({ ...room }));
+        const measuredSheets: MeasuredSheet[] = measuredSheetsFromExtraction(extraction, view.sheetId);
         const notes = await measureFloorPlanSheet({
           supabase,
           anthropic: new Anthropic({ apiKey }),
@@ -278,6 +282,29 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           extraction,
           extractionRunId: null,
           extractedAt: measuredAt,
+          measuredOut: measuredSheets,
+        });
+        extraction = settleMeasuredTakeoff({
+          extraction,
+          aiRooms,
+          measuredSheets,
+          frontFaces: null,
+          floorPlanCount: 1,
+          notMeasuredReason: notes[0] ?? "the plan could not be measured",
+          buildRoom: (name, fields) =>
+            buildMinimalRoomFromGeometry(
+              { name, netAreaSqft: fields.net_area_sqft ?? 0 },
+              {
+                polygon: fields.polygon ?? null,
+                net_area_sqft: fields.net_area_sqft ?? null,
+                gross_area_sqft: fields.gross_area_sqft ?? null,
+                perimeter_ft: fields.perimeter_ft ?? null,
+                label_text_exact: fields.label_text_exact ?? name,
+                polygon_confidence: fields.polygon_confidence ?? null,
+                polygon_source_sheet_id: fields.polygon_source_sheet_id ?? view.sheetId,
+              },
+            ),
+          pageBySheetId: new Map([[view.sheetId, pageIndex]]),
         });
         const measuredRooms = extraction.rooms.filter((r) => r.polygon_source_sheet_id === view.sheetId).length;
         // Set: confirming the same sheet twice must not list its notes twice.

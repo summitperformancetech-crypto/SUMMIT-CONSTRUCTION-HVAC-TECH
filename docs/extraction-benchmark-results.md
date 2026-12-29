@@ -639,6 +639,17 @@ Verified with deterministic synthetic tests in `lib/__tests__/roomTakeoffGaps.sy
 
 **Follow-up:** a local real-sheet run of `rasterRoomGeometryStage.realSheet.test.mts` found 37 false-positive `UNRESOLVED PORCH` rooms from dimension-line / witness-line bands (thin strips ~1.2-1.5 ft deep with repeating ticks). Porch tracing now drops ticked dimension networks and witness lines, rejects high-aspect / shallow strips, and requires the candidate to abut the building wall. Unlabeled regions, including unlabeled porches, stay out of `rooms[]` and are reported in `unresolvedNotes` when OCR finds no name. Synthetic regressions cover dimension bands around a building (0 porch polygons) and empty OCR (`rooms: []`).
 
+## 2026-12-29 — Measured takeoff feeds the load calculation
+
+The geometry path stored `net_area_sqft` and left Manual J on the AI's `floor_area_sqft`. Outside walls still came from the vision pass, which copies a room's printed width onto both opposite walls even when those walls are inside.
+
+Closed on `cursor/room-takeoff-gaps-2686`:
+- `lib/roomArea.ts` — measured size is used automatically only when every check passes; otherwise a person picks. A size a person typed is never replaced.
+- `lib/exteriorWalls.ts` / `lib/roomWalls.ts` — each room gets only the walls that face outdoors or an unheated space, plus schedule-checked glass. Same five review rules.
+- Drawing review shows FloorAreaReview / WallReview / FloorsReview. Apply writes the settled numbers onto rooms.
+
+Verified with unit tests (`roomArea.test.mts`, `roomWalls.test.mts`). Real Schneider fixtures and a live extraction were not available in this environment.
+
 ## Vector vs. raster
 
 Every page of this real drawing set is vector content (9,942–45,410

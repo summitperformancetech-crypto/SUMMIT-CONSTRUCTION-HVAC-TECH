@@ -275,18 +275,21 @@ export type ExtractedRoom = {
     unresolved: boolean;
     reason: string | null;
   } | null;
-  // Takeoff-pipeline v2, Stages 3-6 (lib/roomGeometryPipeline.ts) - a TRUE
-  // wall polygon recovered from a confirmed-scale vector floor-plan
-  // sheet's own line geometry, replacing room_position's AI-estimated
-  // bounding box for any room this ran on. Optional/nullable like
-  // room_position above, for the identical reason: most rooms (any
+  // Takeoff-pipeline v2, Stages 3-6 - a TRUE wall polygon recovered from
+  // a confirmed-scale floor-plan sheet, replacing room_position's
+  // AI-estimated bounding box for any room this ran on. Optional/nullable
+  // like room_position above, for the identical reason: most rooms (any
   // extraction without a vector-content, scale-confirmed floor plan)
-  // never get this populated at all - always read defensively. Distinct
-  // from floor_area_sqft (the pre-existing, still-live Manual J input,
-  // untouched by this feature) - net_area_sqft is the new, precisely-
-  // measured figure; carrying it into rooms.net_area_sqft does not
-  // redirect what Manual J itself reads.
+  // never get this populated at all - always read defensively.
+  // floor_area_sqft is the live Manual J input: lib/roomArea.ts decides
+  // when the measured figure becomes that input.
   polygon?: [number, number][] | null;
+  // How floor_area_sqft was settled - see lib/roomArea.ts. Missing on
+  // drawings extracted before it existed; those behave as they always did.
+  floor_area_check?: import("./roomArea").FloorAreaCheck | null;
+  // Outside walls, windows and doors measured from the plan, and who has
+  // to confirm them - see lib/roomWalls.ts. Missing on older drawings.
+  wall_check?: import("./roomWalls").WallCheck | null;
   net_area_sqft?: number | null;
   gross_area_sqft?: number | null;
   perimeter_ft?: number | null;
@@ -639,6 +642,9 @@ export type DrawingExtraction = {
   // with no revision markings at all is the normal, unremarkable case
   // and should leave this null, not prompt a guess.
   revisionConcern?: string | null;
+  // Which rooms have a floor above or an unheated space below. Missing on
+  // drawings extracted before wall measurement existed.
+  floors_check?: import("./roomWalls").FloorsCheck | null;
 };
 
 export type DrawingExtractionStatus = "pending" | "completed" | "failed";
@@ -1073,7 +1079,12 @@ export function collectUnresolvedItems(
     // logic at all. Mirrors lib/dataCompleteness.ts's own two room-level
     // checks exactly (missing floor area; floor area present but no
     // walls) - same nesting, same reasoning, so the two stay consistent.
-    if (room.floor_area_sqft == null) {
+    if (room.wall_check?.status === "review") {
+      items.push(`room[${index}].walls:${room.name || "unnamed"} - ${room.wall_check.reason}`);
+    }
+    if (room.floor_area_check?.status === "review") {
+      items.push(`room[${index}].floor_area:${room.name || "unnamed"} - ${room.floor_area_check.reason}`);
+    } else if (room.floor_area_sqft == null) {
       items.push(`room[${index}].floor_area:${room.name || "unnamed"}`);
     } else {
       const hasAnyWall = [

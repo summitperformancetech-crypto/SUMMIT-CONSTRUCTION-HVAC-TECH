@@ -47,6 +47,7 @@ import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from
 import { rereadPlanAndElevationSheets } from "@/lib/sheetVisionReread";
 import { foldFixtureNicheRooms, settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
 import { computeElevationTakeoff } from "@/lib/elevationTakeoff";
+import { fillEnvelopeFromPdf } from "@/lib/envelopeFromVectors";
 import type { MeasuredSheet } from "@/lib/roomArea";
 import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
@@ -988,6 +989,16 @@ export async function POST(request: Request) {
       if (openingInsertError) {
         console.error("opening_detections insert failed", drawingId, openingInsertError.message);
       }
+    }
+  }
+
+  // Building envelope from the PDF's own vector text (insulation callouts,
+  // window schedule quantities vs. tags, slab foundation, vents, finishes).
+  if (isPdf) {
+    try {
+      extraction = await fillEnvelopeFromPdf(fileBuffer, extraction);
+    } catch (err) {
+      console.error("fillEnvelopeFromPdf failed", drawingId, err);
     }
   }
 

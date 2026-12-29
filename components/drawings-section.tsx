@@ -841,7 +841,7 @@ function FieldRow({
       <div className="flex items-center justify-between gap-4">
         <dt className="text-brand-grey-text">{label}</dt>
         <dd className="flex items-center gap-2 text-right font-medium text-brand-silver-highlight">
-          {field.value ?? "—"}
+          {field.value ?? (field.unresolved ? "—" : fieldName === "ceiling_height_ft" ? "by room" : "N/A")}
           {field.unresolved && (
             <FieldResolutionBadge
               projectId={projectId}
@@ -855,7 +855,7 @@ function FieldRow({
           )}
         </dd>
       </div>
-      {field.unresolved && field.reason && (
+      {(field.unresolved || field.value == null) && field.reason && (
         <p className="mt-1 text-right text-xs text-brand-gold">{field.reason}</p>
       )}
     </div>

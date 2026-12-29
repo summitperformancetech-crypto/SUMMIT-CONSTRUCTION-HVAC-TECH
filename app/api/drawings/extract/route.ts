@@ -46,6 +46,7 @@ import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewpor
 import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
 import { rereadPlanAndElevationSheets } from "@/lib/sheetVisionReread";
 import { foldFixtureNicheRooms, settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
+import { computeElevationTakeoff } from "@/lib/elevationTakeoff";
 import type { MeasuredSheet } from "@/lib/roomArea";
 import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
@@ -912,6 +913,22 @@ export async function POST(request: Request) {
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).
   extraction = computeRoomVolumes(extraction);
+
+  // Elevation takeoff: measure exterior wall areas (heated, garage, attic/gable,
+  // porch faces) and openings directly from elevation sheet vectors (A4.0/A4.1).
+  if (isPdf) {
+    try {
+      const elevationPages = (extraction.sheets ?? [])
+        .filter((s) => s.classification === "elevation" && s.page_number != null && !/INTERIOR/i.test(s.sheetTitle ?? ""))
+        .map((s) => ({ pageNumber: s.page_number!, sheetName: s.name }));
+      if (elevationPages.length > 0) {
+        const elevations = await computeElevationTakeoff({ fileBuffer, elevationPages, extraction });
+        if (elevations) extraction = { ...extraction, elevations };
+      }
+    } catch (err) {
+      console.error("computeElevationTakeoff failed", drawingId, err);
+    }
+  }
 
   // Takeoff-pipeline v2, Stage 7 (openings + schedule reconciliation):
   // persist opening_detections from the window/door schedule tables

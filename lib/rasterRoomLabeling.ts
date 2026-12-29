@@ -74,6 +74,9 @@ export type RasterRoomResult = {
   /** geometric kind when the tracer already knows it (open-sided porch).
    *  Absent means classify from the printed name. */
   kind?: "conditioned" | "garage" | "porch" | "attic";
+  /** normalized [0,1] label-block anchor per name in `names`, when known,
+   *  so open-plan splitters assign each name to the side holding its label. */
+  nameAnchors?: { name: string; xNorm: number; yNorm: number }[];
 };
 
 export type RasterLabelingResult = {
@@ -289,12 +292,14 @@ export async function labelRasterRegions(params: {
     }
 
     const readOnce = async () => {
-      const read = await Promise.all(candidates.map(async (c) => ({ text: await ocr(labelBlockCrop(c)) })));
+      const read = await Promise.all(
+        candidates.map(async (c) => ({ text: await ocr(labelBlockCrop(c)), xNorm: c.xNorm, yNorm: c.yNorm })),
+      );
       return dropFragmentNames(
         dedupeByText(
           read
             .filter((r) => r.text.length > 0 && looksLikeRealRoomName(r.text))
-            .map((r) => ({ text: extractRoomNameLine(r.text) }))
+            .map((r) => ({ text: extractRoomNameLine(r.text), xNorm: r.xNorm, yNorm: r.yNorm }))
             // a block can hold a name plus a fixture note on its own line;
             // the note alone ("KNEE SPACE") is not a second room name
             .filter((r) => looksLikeRealRoomName(r.text)),
@@ -322,6 +327,7 @@ export async function labelRasterRegions(params: {
     const perim = perimeterFtOf(polygon);
     const pin: [number, number] = [polygon[0].x / feetPerNormX, polygon[0].y / feetPerNormY];
     const names = validLabels.map((l) => l.text);
+    const nameAnchors = validLabels.map((l) => ({ name: l.text, xNorm: l.xNorm, yNorm: l.yNorm }));
 
     rooms.push({
       names,
@@ -333,6 +339,7 @@ export async function labelRasterRegions(params: {
       pinNorm: pin,
       sourceRegionLabel: region.label,
       confidence: names.length === 1 ? 0.9 : 0.6,
+      nameAnchors,
     });
     if (names.length > 1) {
       unresolvedNotes.push(

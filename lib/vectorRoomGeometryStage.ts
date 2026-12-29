@@ -240,9 +240,15 @@ export function splitCompoundRooms(
       out.push(room);
       continue;
     }
-    const labels = textRuns
-      .map((t) => [t.xNorm * pageWidthFt, t.yNorm * pageHeightFt] as [number, number])
-      .filter(([x, y]) => pointInPoly(x, y, room.polygonFt));
+    const anchors = (room.nameAnchors ?? [])
+      .map((a) => ({ name: a.name, x: a.xNorm * pageWidthFt, y: a.yNorm * pageHeightFt }))
+      .filter((a) => pointInPoly(a.x, a.y, room.polygonFt));
+    const points: [number, number][] =
+      anchors.length >= 2
+        ? anchors.map((a) => [a.x, a.y] as [number, number])
+        : textRuns
+            .map((t) => [t.xNorm * pageWidthFt, t.yNorm * pageHeightFt] as [number, number])
+            .filter(([x, y]) => pointInPoly(x, y, room.polygonFt));
     const nearRoom = (x: number, y: number) => {
       if (pointInPoly(x, y, room.polygonFt)) return true;
       for (let i = 0; i < room.polygonFt.length; i++) {
@@ -261,9 +267,9 @@ export function splitCompoundRooms(
       const mx = (w.x0 + w.x1) / 2;
       const my = (w.y0 + w.y1) / 2;
       if (!nearRoom(mx, my) && !nearRoom(w.x0, w.y0) && !nearRoom(w.x1, w.y1)) return false;
-      if (labels.length < 2) return false;
+      if (points.length < 2) return false;
       const side = (p: [number, number]) => (horizontal ? p[1] - my : p[0] - mx);
-      return labels.some((p) => side(p) > 0.4) && labels.some((p) => side(p) < -0.4);
+      return points.some((p) => side(p) > 0.4) && points.some((p) => side(p) < -0.4);
     });
     if (!wall) {
       out.push(room);
@@ -285,13 +291,17 @@ export function splitCompoundRooms(
       out.push(room);
       continue;
     }
-    const sideName = (poly: [number, number][], fallback: string) => {
-      const hit = labels.find(([x, y]) => pointInPoly(x, y, poly));
-      if (!hit) return fallback;
-      return hit[1] < (labels[0]?.[1] ?? hit[1]) || hit[0] < (labels[0]?.[0] ?? hit[0]) ? room.names[0] : (room.names[1] ?? room.names[0]);
+    const sideName = (poly: [number, number][], isLeft: boolean, fallback: string) => {
+      if (anchors.length >= 2) {
+        const inside = anchors.filter((a) => pointInPoly(a.x, a.y, poly));
+        if (inside.length > 0) return inside.map((a) => a.name).join(" + ");
+        const onSide = anchors.filter((a) => ((horizontal ? a.y : a.x) <= cut) === isLeft);
+        if (onSide.length > 0) return onSide.map((a) => a.name).join(" + ");
+      }
+      return fallback;
     };
-    const leftName = sideName(left, room.names[0]);
-    const rightName = sideName(right, room.names[1] ?? room.names[0]);
+    const leftName = sideName(left, true, room.names[0]);
+    const rightName = sideName(right, false, room.names[1] ?? room.names[0]);
     out.push(roomResult(leftName, left, pageWidthFt, pageHeightFt, 0.5));
     out.push(roomResult(rightName, right, pageWidthFt, pageHeightFt, 0.5));
     notes.push(`room:${room.name} - split along the wall line between ${leftName} and ${rightName}; UNRESOLVED until a person confirms the split`);

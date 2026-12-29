@@ -51,21 +51,36 @@ function centroid(poly: [number, number][]): [number, number] {
   return [x / poly.length, y / poly.length];
 }
 
-function goldenNameForRegion(polyFt: [number, number][], rooms: GoldenRoom[], widthFt: number, heightFt: number): string {
-  const [cx, cy] = centroid(polyFt);
-  const hit = rooms.find((r) => {
-    const ring = r.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
-    const [gx, gy] = centroid(ring);
-    return pointInPoly(gx, gy, polyFt) || pointInPoly(cx, cy, ring);
-  });
-  return hit?.name ?? "";
+function sampleInterior(poly: [number, number][]): [number, number][] {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of poly) {
+    if (x < x0) x0 = x;
+    if (y < y0) y0 = y;
+    if (x > x1) x1 = x;
+    if (y > y1) y1 = y;
+  }
+  const pts: [number, number][] = [];
+  for (let i = 1; i <= 7; i++) {
+    for (let j = 1; j <= 7; j++) {
+      const x = x0 + ((x1 - x0) * i) / 8;
+      const y = y0 + ((y1 - y0) * j) / 8;
+      if (pointInPoly(x, y, poly)) pts.push([x, y]);
+    }
+  }
+  if (pts.length === 0) pts.push(centroid(poly));
+  return pts;
+}
+
+function overlapScore(a: [number, number][], b: [number, number][]): number {
+  const pa = sampleInterior(a);
+  const pb = sampleInterior(b);
+  const inB = pa.filter(([x, y]) => pointInPoly(x, y, b)).length / pa.length;
+  const inA = pb.filter(([x, y]) => pointInPoly(x, y, a)).length / pb.length;
+  return Math.max(inA, inB);
 }
 
 function overlaps(goldenFt: [number, number][], traced: [number, number][]): boolean {
-  const [gx, gy] = centroid(goldenFt);
-  if (pointInPoly(gx, gy, traced)) return true;
-  const [tx, ty] = centroid(traced);
-  return pointInPoly(tx, ty, goldenFt);
+  return overlapScore(goldenFt, traced) >= 0.35;
 }
 
 function nearestRegion(goldenFt: [number, number][], regions: TracedSheetRegion[]): TracedSheetRegion | undefined {
@@ -84,18 +99,19 @@ function nearestRegion(goldenFt: [number, number][], regions: TracedSheetRegion[
 }
 
 function matchRegion(goldenFt: [number, number][], regions: TracedSheetRegion[]): TracedSheetRegion | undefined {
-  const hits = regions.filter((r) => overlaps(goldenFt, r.polygonFt));
+  const hits = regions
+    .map((r) => ({ r, score: overlapScore(goldenFt, r.polygonFt) }))
+    .filter((h) => h.score >= 0.35);
   if (hits.length === 0) return undefined;
-  const [gx, gy] = centroid(goldenFt);
-  return hits.sort((a, b) => {
-    const [ax, ay] = centroid(a.polygonFt);
-    const [bx, by] = centroid(b.polygonFt);
-    return Math.hypot(ax - gx, ay - gy) - Math.hypot(bx - gx, by - gy);
-  })[0];
+  return hits.sort((a, b) => b.score - a.score)[0].r;
 }
 
 function matchLabeled(goldenFt: [number, number][], rooms: RasterRoomResult[]): RasterRoomResult | undefined {
-  return rooms.find((r) => overlaps(goldenFt, r.polygonFt));
+  const hits = rooms
+    .map((r) => ({ r, score: overlapScore(goldenFt, r.polygonFt) }))
+    .filter((h) => h.score >= 0.35);
+  if (hits.length === 0) return undefined;
+  return hits.sort((a, b) => b.score - a.score)[0].r;
 }
 
 const skipReason = haveFixtures()
@@ -137,13 +153,6 @@ describe("stage path vs real sheets", () => {
 
         const widthFt = geometry.parsed!.widthPt * feetPerPoint;
         const heightFt = geometry.parsed!.heightPt * feetPerPoint;
-        for (const room of geometry.rooms) {
-          const name = goldenNameForRegion(room.polygonFt, golden.rooms, widthFt, heightFt);
-          if (name) {
-            room.name = name;
-            room.names = [name];
-          }
-        }
         const traced = geometry.tracedRegions ?? [];
         const interiorGolden = golden.rooms.filter((r) => !sheet.excludeKinds.includes(r.kind));
         const matchedRegion = new Map<string, TracedSheetRegion>();

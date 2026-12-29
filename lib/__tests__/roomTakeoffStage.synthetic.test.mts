@@ -122,15 +122,23 @@ describe("stage path: interior header beside a dimension line", () => {
         names: ["Kitchen", "Dining Room"], name: "Kitchen + Dining Room",
         polygonFt: [[0, 0], [20, 0], [20, 16], [0, 16]], netAreaSqft: 320, grossAreaSqft: 320, perimeterFt: 72,
         pinNorm: [0.5, 0.5], sourceRegionLabel: 1, confidence: 0.6,
+        nameAnchors: [
+          { name: "Kitchen", xNorm: 0.3, yNorm: 0.7 },
+          { name: "Dining Room", xNorm: 0.3, yNorm: 0.25 },
+        ],
       }],
       [{ x0: -0.3, y0: 9.8, x1: 6, y1: 10.2 }],
-      [{ xNorm: 0.3, yNorm: 0.25 }, { xNorm: 0.3, yNorm: 0.75 }],
+      [{ xNorm: 0.3, yNorm: 0.7 }, { xNorm: 0.3, yNorm: 0.25 }],
       20,
       20,
       [],
     );
     expect(split).toHaveLength(2);
     expect(split.every((r) => r.confidence < 0.85)).toBe(true);
+    const dining = split.find((r) => r.name === "Dining Room");
+    const kitchen = split.find((r) => r.name === "Kitchen");
+    expect(dining?.netAreaSqft).toBeCloseTo(200, 0);
+    expect(kitchen?.netAreaSqft).toBeCloseTo(120, 0);
 
     expect(
       findMeasuredRoomMatch({
@@ -141,5 +149,24 @@ describe("stage path: interior header beside a dimension line", () => {
         sheetId: "s6",
       }),
     ).toBe(-1);
+  });
+
+  it("keeps an L-shaped room whose vertex average sits in an adjacent room intact through traceOpenPorches", () => {
+    // Outer 16x16 box divided into a 10x10 square (x: 6..16, y: 0..10) and an
+    // L-shaped hall wrapping its left and bottom sides. The L-shape's vertex
+    // average lies inside the 10x10 square, so interiorPoint must be used.
+    const m = model([
+      { x0: 0, y0: 0, x1: 16, y1: T },
+      { x0: 0, y0: 16 - T, x1: 16, y1: 16 },
+      { x0: 0, y0: T, x1: T, y1: 16 - T },
+      { x0: 16 - T, y0: T, x1: 16, y1: 16 - T },
+      { x0: 6, y0: T, x1: 6 + T, y1: 10 },
+      { x0: 6, y0: 10, x1: 16 - T, y1: 10 + T },
+    ]);
+    const enclosed = traceRooms(m, []);
+    expect(enclosed.rooms).toHaveLength(2);
+    const { rooms, porches } = traceOpenPorches(m, [], [], enclosed);
+    expect(porches).toHaveLength(0);
+    expect(rooms).toHaveLength(2);
   });
 });

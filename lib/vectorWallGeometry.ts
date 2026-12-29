@@ -708,13 +708,26 @@ function buildingBoxes(model: WallModel, openings: Opening[], rooms: TracedRoom[
   return [...model.pieces, ...openings.map((o) => o.box), ...rooms.map((r) => ringBox(r.ring))];
 }
 
-function centroid(ring: Ring): [number, number] {
+function interiorPoint(ring: Ring): [number, number] {
   let x = 0, y = 0;
   for (const p of ring) {
     x += p[0];
     y += p[1];
   }
-  return [x / ring.length, y / ring.length];
+  const cx = x / ring.length;
+  const cy = y / ring.length;
+  if (pointInRing(cx, cy, ring)) return [cx, cy];
+  const box = ringBox(ring);
+  for (const steps of [6, 12]) {
+    for (let i = 1; i < steps; i++) {
+      for (let j = 1; j < steps; j++) {
+        const gx = box.x0 + ((box.x1 - box.x0) * i) / steps;
+        const gy = box.y0 + ((box.y1 - box.y0) * j) / steps;
+        if (pointInRing(gx, gy, ring)) return [gx, gy];
+      }
+    }
+  }
+  return [cx, cy];
 }
 
 function pointInRing(x: number, y: number, ring: Ring): boolean {
@@ -858,7 +871,7 @@ export function traceOpenPorches(
   const replaced = new Set<TracedRoom>();
   for (const hole of retraced) {
     const covered = enclosed.rooms.filter((r) => {
-      const [cx, cy] = centroid(r.ring);
+      const [cx, cy] = interiorPoint(r.ring);
       return pointInRing(cx, cy, hole.ring);
     });
     if (covered.length === 0) {
@@ -884,7 +897,7 @@ export function traceOpenPorches(
   }
   for (const prior of enclosed.rooms) {
     if (replaced.has(prior)) continue;
-    const [cx, cy] = centroid(prior.ring);
+    const [cx, cy] = interiorPoint(prior.ring);
     if (!rooms.some((r) => pointInRing(cx, cy, r.ring))) rooms.push(prior);
   }
   return { rooms: dedupeRooms(rooms), porches };
@@ -926,15 +939,15 @@ function headerOnOuterPerimeter(opening: Opening, rooms: TracedRoom[]): boolean 
 }
 
 function ringsOverlap(a: Ring, b: Ring): boolean {
-  const [ax, ay] = centroid(a);
-  const [bx, by] = centroid(b);
+  const [ax, ay] = interiorPoint(a);
+  const [bx, by] = interiorPoint(b);
   return pointInRing(ax, ay, b) || pointInRing(bx, by, a);
 }
 
 function dedupeRooms(rooms: TracedRoom[]): TracedRoom[] {
   const kept: TracedRoom[] = [];
   for (const room of rooms) {
-    const [cx, cy] = centroid(room.ring);
+    const [cx, cy] = interiorPoint(room.ring);
     if (kept.some((k) => Math.abs(k.areaSqft - room.areaSqft) < 0.5 && (pointInRing(cx, cy, k.ring) || ringsOverlap(k.ring, room.ring)))) continue;
     kept.push(room);
   }

@@ -482,8 +482,9 @@ export function findOpenings(model: WallModel, strokes: FtSegment[], wallColor: 
 
         let why: OpeningEvidence | null = null;
         if (corner) {
-          if (hdr > 0.45 && hdr < 0.9 && lines === 0 && !(part > 0.3 && part < 0.7)) why = "header";
+          if (hdr > 0.45 && lines === 0 && !(part > 0.3 && part < 0.7)) why = "header";
           else if (lines >= 2) why = "glass line";
+          else if (gap <= MAX_DOOR_LEAF_OPENING_FT && hasDoorLeaf(diagonals, ax, p, q, r.c0, r.c1)) why = "door leaf";
         } else {
           if (hdr > 0.45) why = "header/window";
           else if (lines >= 2 || (lines >= 1 && gap > 2)) why = "window/door line";
@@ -829,6 +830,7 @@ export function traceOpenPorches(
     // "porch". Only an outer-perimeter header with a slab line outside
     // it may be opened.
     if (!headerOnOuterPerimeter(opening, enclosed.rooms)) continue;
+    if (!openingOnOuterWallBox(opening, model.pieces)) continue;
     const horizontal = opening.box.x1 - opening.box.x0 >= opening.box.y1 - opening.box.y0;
     const hasSlab = slabs.some((s) => {
       if (horizontal !== isHorizontal(s)) return false;
@@ -862,14 +864,16 @@ export function traceOpenPorches(
     });
     if (covered.length === 0) {
       if (!isPlausiblePorchRing(hole.ring, building)) continue;
+      if (ringFullyInsideShell(hole.ring, model.pieces)) continue;
       if (porches.some((p) => Math.abs(p.areaSqft - hole.areaSqft) < 0.5 && ringsOverlap(p.ring, hole.ring))) continue;
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
       continue;
     }
-    if (covered.length === 1 && hole.areaSqft > covered[0].areaSqft + 0.5 && isPlausiblePorchRing(hole.ring, building)) {
+    if (covered.length === 1 && hole.areaSqft > covered[0].areaSqft + 0.5 && isPlausiblePorchRing(hole.ring, building) && !ringFullyInsideShell(hole.ring, model.pieces)) {
       // Beam-line porch growing to the slab: the original hole is the
-      // only room inside the new outline.
+      // only room inside the new outline, and the grown ring reaches
+      // outside the building shell.
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
       replaced.add(covered[0]);
@@ -885,6 +889,31 @@ export function traceOpenPorches(
     if (!rooms.some((r) => pointInRing(cx, cy, r.ring))) rooms.push(prior);
   }
   return { rooms: dedupeRooms(rooms), porches };
+}
+
+function openingOnOuterWallBox(opening: Opening, pieces: Box[]): boolean {
+  if (pieces.length === 0) return false;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of pieces) {
+    x0 = Math.min(x0, p.x0);
+    y0 = Math.min(y0, p.y0);
+    x1 = Math.max(x1, p.x1);
+    y1 = Math.max(y1, p.y1);
+  }
+  const pad = 0.6;
+  return opening.box.x0 <= x0 + pad || opening.box.y0 <= y0 + pad || opening.box.x1 >= x1 - pad || opening.box.y1 >= y1 - pad;
+}
+
+function ringFullyInsideShell(ring: Ring, pieces: Box[]): boolean {
+  if (pieces.length === 0) return false;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of pieces) {
+    x0 = Math.min(x0, p.x0);
+    y0 = Math.min(y0, p.y0);
+    x1 = Math.max(x1, p.x1);
+    y1 = Math.max(y1, p.y1);
+  }
+  return ring.every(([x, y]) => x >= x0 - 0.05 && x <= x1 + 0.05 && y >= y0 - 0.05 && y <= y1 + 0.05);
 }
 
 function headerOnOuterPerimeter(opening: Opening, rooms: TracedRoom[]): boolean {

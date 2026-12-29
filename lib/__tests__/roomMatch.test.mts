@@ -7,6 +7,7 @@ describe("room matching", () => {
   it("strips floor suffixes", () => {
     expect(roomNameKey("STAIRS 1st floor")).toBe("stairs");
     expect(roomNameKey("Bedroom #2")).toBe("bedroom 2");
+    expect(roomNameKey("Stairs upper")).toBe("stairs");
   });
 
   it("does not let page-7 STAIRS overwrite page-6 STAIRS", () => {

@@ -141,8 +141,13 @@ export function mergeMeasuredRooms(
           continue;
         }
         const reason = `the plan has more than one space with this name (${areas.map((a) => `${a.toFixed(0)} sf`).join(" and ")})`;
-        rooms.forEach((r, k) => roomKeys(r).includes(key) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName) && reasons.set(k, reason));
-        if (nth > inAi) add(nth === 1 ? label : `${label} (${nth})`, {}, reason);
+        rooms.forEach((r, k) => {
+          if (roomKeys(r).includes(key) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)) {
+            rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
+            reasons.set(k, reason);
+          }
+        });
+        if (nth > inAi) add(nth === 1 ? label : `${label} (${nth})`, measuredFields(room, sheetId), reason);
       }
       continue;
     }
@@ -154,11 +159,12 @@ export function mergeMeasuredRooms(
       if (known.length) {
         for (const i of known) {
           const others = room.labels.filter((l) => !roomKeys(rooms[i]).includes(nameKey(l))).join(" and ");
+          rooms[i] = { ...rooms[i], ...measuredFields(room, sheetId) };
           reasons.set(i, `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
         }
         for (const label of room.labels.filter((l) => find(l, sheetId, sheetName) < 0)) {
           const others = room.labels.filter((l) => l !== label).join(" and ");
-          add(label, {}, `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
+          add(label, measuredFields(room, sheetId), `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
         }
         continue;
       }
@@ -169,8 +175,12 @@ export function mergeMeasuredRooms(
     const aiOnSheets = aiRooms.filter((r) => roomKeys(r).includes(nameKey(room.name)) && r.source_sheet);
     if (acrossSheets && aiOnSheets.length < 2) {
       const reason = `the plan has this name on more than one sheet`;
-      rooms.forEach((r, k) => roomKeys(r).includes(nameKey(room.name)) && reasons.set(k, reason));
-      if (!rooms.some((r) => roomKeys(r).includes(nameKey(room.name)))) add(room.name, {}, reason);
+      rooms.forEach((r, k) => {
+        if (!roomKeys(r).includes(nameKey(room.name))) return;
+        rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
+        reasons.set(k, reason);
+      });
+      if (!rooms.some((r) => roomKeys(r).includes(nameKey(room.name)))) add(room.name, measuredFields(room, sheetId), reason);
       continue;
     }
     let i = find(room.name, sheetId, sheetName);
@@ -190,8 +200,10 @@ export function mergeMeasuredRooms(
       add(room.name, fields, room.reviewReason);
     } else if (rooms.filter((r) => nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)).length > 1) {
       rooms.forEach((r, k) => {
-        if (nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName))
+        if (nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)) {
+          rooms[k] = { ...rooms[k], ...measuredFields(room, sheetId) };
           reasons.set(k, `the AI listed this name more than once, but the plan shows one space of ${room.netAreaSqft.toFixed(0)} sf`);
+        }
       });
     } else {
       rooms[i] = { ...rooms[i], ...fields };

@@ -66,6 +66,179 @@ function foldFixtureNiches(rooms: RasterRoomResult[]): RasterRoomResult[] {
   return kept;
 }
 
+function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function roomResult(name: string, polygonFt: [number, number][], pageWidthFt: number, pageHeightFt: number, confidence: number): RasterRoomResult {
+  const net = polygonArea(polygonFt);
+  let perim = 0;
+  for (let i = 0; i < polygonFt.length; i++) {
+    const a = polygonFt[i];
+    const b = polygonFt[(i + 1) % polygonFt.length];
+    perim += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  return {
+    names: [name],
+    name,
+    polygonFt,
+    netAreaSqft: net,
+    grossAreaSqft: net + perim * 0.25,
+    perimeterFt: perim,
+    pinNorm: [polygonFt[0][0] / pageWidthFt, polygonFt[0][1] / pageHeightFt],
+    sourceRegionLabel: 0,
+    confidence,
+  };
+}
+
+function sharesDoor(a: [number, number][], b: [number, number][], openings: Opening[]): boolean {
+  const nearPoly = (poly: [number, number][], x: number, y: number) => {
+    if (pointInPoly(x, y, poly)) return true;
+    for (let i = 0; i < poly.length; i++) {
+      const [x0, y0] = poly[i];
+      const [x1, y1] = poly[(i + 1) % poly.length];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len2));
+      if (Math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= 0.8) return true;
+    }
+    return false;
+  };
+  return openings.some((o) => {
+    const cx = (o.box.x0 + o.box.x1) / 2;
+    const cy = (o.box.y0 + o.box.y1) / 2;
+    return nearPoly(a, cx, cy) && nearPoly(b, cx, cy);
+  });
+}
+
+function hasStairTreads(poly: [number, number][], strokes: { x1: number; y1: number; x2: number; y2: number; color: string }[]): boolean {
+  const treads = strokes.filter((s) => {
+    if (s.color !== "#000000") return false;
+    const horiz = Math.abs(s.y2 - s.y1) < 0.15;
+    const vert = Math.abs(s.x2 - s.x1) < 0.15;
+    if (!horiz && !vert) return false;
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    if (len < 2 || len > 6) return false;
+    return pointInPoly((s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2, poly);
+  });
+  return treads.length >= 3;
+}
+
+export function nameUnlabeledRegions(params: {
+  labeled: RasterRoomResult[];
+  traced: { ring: Ring; areaSqft: number }[];
+  openings: Opening[];
+  strokes: { x1: number; y1: number; x2: number; y2: number; color: string }[];
+  pageWidthFt: number;
+  pageHeightFt: number;
+  notes: string[];
+}): RasterRoomResult[] {
+  const { labeled, traced, openings, strokes, pageWidthFt, pageHeightFt, notes } = params;
+  const rooms = [...labeled];
+  for (const region of traced) {
+    if (region.areaSqft < MIN_ROOM_SQFT) continue;
+    const poly = region.ring.map(([x, y]) => [x, y] as [number, number]);
+    const [cx, cy] = [poly.reduce((s, p) => s + p[0], 0) / poly.length, poly.reduce((s, p) => s + p[1], 0) / poly.length];
+    if (rooms.some((r) => pointInPoly(cx, cy, r.polygonFt))) continue;
+    if (hasStairTreads(poly, strokes)) {
+      rooms.push(roomResult("Stairs", poly, pageWidthFt, pageHeightFt, 0.5));
+      notes.push(`room:Stairs - stair treads found in an unlabeled region; UNRESOLVED name`);
+      continue;
+    }
+    if (region.areaSqft > 40) continue;
+    const hosts = rooms.filter((r) => r.kind !== "porch" && sharesDoor(poly, r.polygonFt, openings));
+    if (hosts.length !== 1) continue;
+    const name = `${hosts[0].name} Closet`;
+    rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
+    notes.push(`room:${name} - unlabeled closet opening into ${hosts[0].name}; UNRESOLVED name`);
+  }
+  return rooms;
+}
+
+function clipHalf(poly: [number, number][], keep: (p: [number, number]) => boolean, intersect: (a: [number, number], b: [number, number]) => [number, number]): [number, number][] {
+  const out: [number, number][] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const ain = keep(a);
+    const bin = keep(b);
+    if (ain && bin) out.push(b);
+    else if (ain && !bin) out.push(intersect(a, b));
+    else if (!ain && bin) {
+      out.push(intersect(a, b));
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+export function splitCompoundRooms(
+  rooms: RasterRoomResult[],
+  wallPieces: { x0: number; y0: number; x1: number; y1: number }[],
+  textRuns: { xNorm: number; yNorm: number }[],
+  pageWidthFt: number,
+  pageHeightFt: number,
+  notes: string[],
+): RasterRoomResult[] {
+  const out: RasterRoomResult[] = [];
+  for (const room of rooms) {
+    if (room.names.length < 2) {
+      out.push(room);
+      continue;
+    }
+    const labels = textRuns
+      .map((t) => [t.xNorm * pageWidthFt, t.yNorm * pageHeightFt] as [number, number])
+      .filter(([x, y]) => pointInPoly(x, y, room.polygonFt));
+    const wall = wallPieces.find((w) => {
+      const horizontal = w.x1 - w.x0 >= w.y1 - w.y0;
+      const mx = (w.x0 + w.x1) / 2;
+      const my = (w.y0 + w.y1) / 2;
+      if (!pointInPoly(mx, my, room.polygonFt) && !room.polygonFt.some(([x, y]) => Math.hypot(x - mx, y - my) < 0.8)) return false;
+      if (labels.length < 2) return false;
+      const side = (p: [number, number]) => (horizontal ? p[1] - my : p[0] - mx);
+      return labels.some((p) => side(p) > 0.4) && labels.some((p) => side(p) < -0.4);
+    });
+    if (!wall) {
+      out.push(room);
+      continue;
+    }
+    const horizontal = wall.x1 - wall.x0 >= wall.y1 - wall.y0;
+    const cut = horizontal ? (wall.y0 + wall.y1) / 2 : (wall.x0 + wall.x1) / 2;
+    const intersect = (a: [number, number], b: [number, number]): [number, number] => {
+      if (horizontal) {
+        const t = (cut - a[1]) / ((b[1] - a[1]) || 1e-9);
+        return [a[0] + t * (b[0] - a[0]), cut];
+      }
+      const t = (cut - a[0]) / ((b[0] - a[0]) || 1e-9);
+      return [cut, a[1] + t * (b[1] - a[1])];
+    };
+    const left = clipHalf(room.polygonFt, (p) => (horizontal ? p[1] <= cut : p[0] <= cut), intersect);
+    const right = clipHalf(room.polygonFt, (p) => (horizontal ? p[1] >= cut : p[0] >= cut), intersect);
+    if (left.length < 3 || right.length < 3) {
+      out.push(room);
+      continue;
+    }
+    const sideName = (poly: [number, number][], fallback: string) => {
+      const hit = labels.find(([x, y]) => pointInPoly(x, y, poly));
+      if (!hit) return fallback;
+      return hit[1] < (labels[0]?.[1] ?? hit[1]) || hit[0] < (labels[0]?.[0] ?? hit[0]) ? room.names[0] : (room.names[1] ?? room.names[0]);
+    };
+    const leftName = sideName(left, room.names[0]);
+    const rightName = sideName(right, room.names[1] ?? room.names[0]);
+    out.push(roomResult(leftName, left, pageWidthFt, pageHeightFt, 0.5));
+    out.push(roomResult(rightName, right, pageWidthFt, pageHeightFt, 0.5));
+    notes.push(`room:${room.name} - split along the wall line between ${leftName} and ${rightName}; UNRESOLVED until a person confirms the split`);
+  }
+  return out;
+}
+
 function ringToPoly(ring: Ring): PolyPoint[] {
   return ring.map(([x, y]) => ({ x, y }));
 }
@@ -149,9 +322,17 @@ export async function tryVectorRoomGeometry(params: {
       confidence: Math.min(r.confidence, 0.5),
     };
   });
-  const rooms = foldFixtureNiches(labeledRooms);
-
   const unresolvedNotes = [...labeled.unresolvedNotes];
+  const named = nameUnlabeledRegions({
+    labeled: foldFixtureNiches(labeledRooms),
+    traced: withPorches.rooms,
+    openings: traced.openings,
+    strokes,
+    pageWidthFt,
+    pageHeightFt,
+    notes: unresolvedNotes,
+  });
+  const rooms = splitCompoundRooms(named, traced.model.pieces, textRuns, pageWidthFt, pageHeightFt, unresolvedNotes);
   for (const r of rooms) {
     if (r.kind === "porch") {
       unresolvedNotes.push(`room:${r.name} - open-sided porch traced to the slab edge; UNRESOLVED until a person confirms the outline`);

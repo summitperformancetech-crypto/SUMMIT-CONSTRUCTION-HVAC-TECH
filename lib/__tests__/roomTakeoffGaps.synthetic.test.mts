@@ -315,6 +315,45 @@ describe("open-sided porch tracing", () => {
     expect(traceRooms(m, openings).rooms.length).toBe(2);
   });
 
+  it("does not classify a region fully inside the building shell as a porch", () => {
+    const { model: m, strokes } = porchPlan();
+    const openings = findOpenings(m, strokes, WALL);
+    const enclosed = traceRooms(m, openings);
+    const hall = enclosed.rooms[0];
+    const fake = {
+      rooms: enclosed.rooms,
+      porches: [],
+    };
+    void fake;
+    const { porches, rooms } = traceOpenPorches(m, openings, strokes, enclosed);
+    const shellInside = rooms.filter((r) => r.ring.every(([x, y]) => x >= -0.1 && x <= 20.7 && y >= -0.1 && y <= 12.7));
+    expect(shellInside.every((r) => !porches.some((p) => Math.abs(p.areaSqft - r.areaSqft) < 0.2))).toBe(true);
+    expect(porches.length).toBeGreaterThan(0);
+    void hall;
+  });
+
+  it("a hall and bedroom stay separate when the door header is dashed", () => {
+    const m = model([
+      { x0: 0, y0: 0, x1: 20 + 2 * T, y1: T },
+      { x0: 0, y0: 16 + T, x1: 20 + 2 * T, y1: 16 + 2 * T },
+      { x0: 0, y0: T, x1: T, y1: 16 + T },
+      { x0: 20 + T, y0: T, x1: 20 + 2 * T, y1: 16 + T },
+      { x0: 10, y0: T, x1: 10 + T, y1: 6 },
+      { x0: 10, y0: 9, x1: 10 + T, y1: 16 + T },
+    ]);
+    const dashes: FtSegment[] = [];
+    for (const x of [10, 10 + T]) {
+      for (let y = 6; y + 0.5 <= 9; y += 0.75) dashes.push(line(x, y, x, y + 0.5, WALL));
+    }
+    const openings = findOpenings(m, dashes, WALL);
+    const enclosed = traceRooms(m, openings);
+    expect(enclosed.rooms.length).toBe(2);
+    const dim = [line(9.2, 1, 9.2, 15)];
+    const { rooms, porches } = traceOpenPorches(m, openings, [...dashes, ...dim], enclosed);
+    expect(porches).toHaveLength(0);
+    expect(rooms.length).toBe(2);
+  });
+
   it("rotated and mirrored porch plans keep porch area within 0.5%", () => {
     const { model: m, strokes } = porchPlan();
     const run = (mm: WallModel, ss: FtSegment[]) => {

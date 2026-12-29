@@ -9,6 +9,7 @@ export function roomNameKey(name: string): string {
   return name
     .replace(/#/g, "")
     .replace(/\b(?:\d+(?:st|nd|rd|th)|first|second|third|upper|lower|main)\s*(?:floor|fl|level)\b/gi, "")
+    .replace(/\b(?:upper|lower)\b/gi, "")
     .replace(/\bfloor\s*\d+\b/gi, "")
     .replace(/[()[\],]/g, " ")
     .replace(/\s+/g, " ")

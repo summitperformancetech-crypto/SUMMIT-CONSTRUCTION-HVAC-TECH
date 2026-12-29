@@ -5,7 +5,8 @@
 import { describe, it, expect } from "vitest";
 import { findOpenings, traceRooms, traceOpenPorches, type WallModel, type Box, type FtSegment } from "../vectorWallGeometry";
 import { mergeMeasuredRooms, type MeasuredSpace } from "../roomArea";
-import { findMeasuredRoomMatch } from "../roomMatch";
+import { findMeasuredRoomMatch, roomNameKey } from "../roomMatch";
+import { nameUnlabeledRegions, splitCompoundRooms } from "../vectorRoomGeometryStage";
 import type { ExtractedRoom } from "../drawingExtraction";
 
 const T = 0.29;
@@ -69,6 +70,50 @@ describe("stage path: interior header beside a dimension line", () => {
     expect(first?.net_area_sqft).toBeCloseTo(rooms[0].areaSqft, 0);
     expect(second?.net_area_sqft).toBeCloseTo(rooms[1].areaSqft, 0);
     expect(first?.net_area_sqft).not.toBe(second?.net_area_sqft);
+
+    expect(roomNameKey("Stairs upper")).toBe("stairs");
+    const closet = nameUnlabeledRegions({
+      labeled: [{
+        names: ["Bedroom 2"], name: "Bedroom 2", polygonFt: [[0, 0], [10, 0], [10, 8], [0, 8]],
+        netAreaSqft: 80, grossAreaSqft: 80, perimeterFt: 36, pinNorm: [0.2, 0.2], sourceRegionLabel: 1, confidence: 0.9,
+      }],
+      traced: [
+        { ring: [[0, 0], [10, 0], [10, 8], [0, 8]], areaSqft: 80 },
+        { ring: [[10, 0], [13, 0], [13, 3], [10, 3]], areaSqft: 9 },
+      ],
+      openings: [{ box: { x0: 9.8, y0: 1, x1: 10.2, y1: 2.5 }, why: "door leaf", widthFt: 1.5 }],
+      strokes: [],
+      pageWidthFt: 20,
+      pageHeightFt: 20,
+      notes: [],
+    });
+    expect(closet.some((r) => r.name === "Bedroom 2 Closet" && r.confidence < 0.85)).toBe(true);
+
+    const stairs = nameUnlabeledRegions({
+      labeled: [],
+      traced: [{ ring: [[0, 0], [4, 0], [4, 10], [0, 10]], areaSqft: 40 }],
+      openings: [],
+      strokes: [2, 2.8, 3.6, 4.4].map((y) => ({ x1: 0.2, y1: y, x2: 3.8, y2: y, color: "#000000" })),
+      pageWidthFt: 20,
+      pageHeightFt: 20,
+      notes: [],
+    });
+    expect(stairs.some((r) => r.name === "Stairs")).toBe(true);
+
+    const split = splitCompoundRooms(
+      [{
+        names: ["Kitchen", "Dining Room"], name: "Kitchen + Dining Room",
+        polygonFt: [[0, 0], [20, 0], [20, 16], [0, 16]], netAreaSqft: 320, grossAreaSqft: 320, perimeterFt: 72,
+        pinNorm: [0.5, 0.5], sourceRegionLabel: 1, confidence: 0.6,
+      }],
+      [{ x0: 0, y0: 9.8, x1: 8, y1: 10.2 }],
+      [{ xNorm: 0.3, yNorm: 0.25 }, { xNorm: 0.3, yNorm: 0.75 }],
+      20,
+      20,
+      [],
+    );
+    expect(split).toHaveLength(2);
+    expect(split.every((r) => r.confidence < 0.85)).toBe(true);
 
     expect(
       findMeasuredRoomMatch({

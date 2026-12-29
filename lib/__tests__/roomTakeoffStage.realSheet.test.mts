@@ -157,12 +157,15 @@ describe("stage path vs real sheets", () => {
           if (region.kind === "porch") {
             problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf, wrong kind porch, nearest ${nearestText}`);
           }
-          if (Math.abs(region.areaSqft / g.sqft - 1) > 0.05) {
-            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf, outside 5%, nearest ${nearestText}`);
-          }
           const labeled = matchLabeled(goldenFt, geometry.rooms);
+          const measured = labeled?.netAreaSqft ?? region.areaSqft;
+          if (Math.abs(measured / g.sqft - 1) > 0.05) {
+            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${measured.toFixed(1)} sf, outside 5%, nearest ${nearestText}`);
+          }
           if (!labeled) {
             problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf unlabeled, nearest ${nearestText}`);
+          } else if (/closet/i.test(g.name) && !/closet/i.test(labeled.name)) {
+            problems.push(`${sheet.sheetName} ${g.name}: closet was not named, got ${labeled.name}`);
           }
         }
 
@@ -172,11 +175,19 @@ describe("stage path vs real sheets", () => {
         }
         for (const [region, names] of byRegion) {
           if (names.length < 2) continue;
-          const labeled = geometry.rooms.find((r) => overlaps(r.polygonFt, region.polygonFt));
-          const compound = labeled && labeled.names.length > 1 && names.every((n) => labeled.names.some((l) => l.toLowerCase() === n.toLowerCase()));
-          if (!compound) {
+          const labeled = geometry.rooms.filter((r) => names.some((n) => r.names.some((l) => l.toLowerCase() === n.toLowerCase()) || r.name.toLowerCase() === n.toLowerCase()));
+          if (labeled.length < names.length) {
             problems.push(`${sheet.sheetName} duplicate: ${names.join(" + ")} share one traced region of ${region.areaSqft.toFixed(1)} sf`);
           }
+        }
+
+        for (const region of traced) {
+          if (region.kind !== "porch") continue;
+          const inside = interiorGolden.some((g) => {
+            const goldenFt = g.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
+            return overlaps(goldenFt, region.polygonFt);
+          });
+          if (inside) problems.push(`${sheet.sheetName}: interior region of ${region.areaSqft.toFixed(1)} sf classified as a porch`);
         }
 
         const keys = traced.map((r) => `${r.areaSqft.toFixed(2)}:${centroid(r.polygonFt)[0].toFixed(2)}:${centroid(r.polygonFt)[1].toFixed(2)}`);

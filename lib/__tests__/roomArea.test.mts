@@ -60,7 +60,7 @@ describe("rule 2: a doubtful measurement waits for a person", () => {
   it("keeps every room of an open space, even one the AI missed", () => {
     const rooms = mergeMeasuredRooms([ai("Kitchen", 180)], [sheet([space(["KITCHEN", "NOOK"], 349)])], build);
     expect(rooms.map((r) => r.name)).toEqual(["Kitchen", "NOOK"]);
-    expect(rooms.every((r) => r.floor_area_check!.status === "review" && r.net_area_sqft == null)).toBe(true);
+    expect(rooms.every((r) => r.floor_area_check!.status === "review" && r.floor_area_check!.measured_sqft === 349)).toBe(true);
   });
 
   it("never loses a space when two share a name", () => {

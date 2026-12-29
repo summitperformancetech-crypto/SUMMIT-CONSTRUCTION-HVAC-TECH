@@ -125,13 +125,28 @@ function hasStairTreads(poly: [number, number][], strokes: { x1: number; y1: num
     const vert = Math.abs(s.x2 - s.x1) < 0.15;
     if (!horiz && !vert) return false;
     const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
-    if (len < 1.5 || len > 8) return false;
+    if (len < 2 || len > 6) return false;
     const mx = (s.x1 + s.x2) / 2;
     const my = (s.y1 + s.y2) / 2;
-    if (pointInPoly(mx, my, poly)) return true;
-    return poly.some(([x, y]) => Math.hypot(x - mx, y - my) < 0.6);
+    return pointInPoly(mx, my, poly);
   });
-  return treads.length >= 3;
+  const axis = (s: { x1: number; y1: number; x2: number; y2: number }) => (Math.abs(s.y2 - s.y1) < 0.15 ? (s.y1 + s.y2) / 2 : (s.x1 + s.x2) / 2);
+  const positions = [...new Set(treads.map((s) => Math.round(axis(s) * 20) / 20))].sort((a, b) => a - b);
+  if (positions.length < 6) return false;
+  let run = 1;
+  for (let i = 1; i < positions.length; i++) {
+    const gap = positions[i] - positions[i - 1];
+    if (gap >= 0.75 && gap <= 1.0) run += 1;
+    else run = 1;
+    if (run >= 6) return true;
+  }
+  return false;
+}
+
+function regionAlreadyLabeled(poly: [number, number][], rooms: RasterRoomResult[]): boolean {
+  const cx = poly.reduce((s, p) => s + p[0], 0) / poly.length;
+  const cy = poly.reduce((s, p) => s + p[1], 0) / poly.length;
+  return rooms.some((r) => pointInPoly(cx, cy, r.polygonFt) || (pointInPoly(r.polygonFt[0][0], r.polygonFt[0][1], poly) && Math.abs(r.netAreaSqft - polygonArea(poly)) < 0.5));
 }
 
 export function nameUnlabeledRegions(params: {
@@ -148,18 +163,21 @@ export function nameUnlabeledRegions(params: {
   for (const region of traced) {
     if (region.areaSqft < MIN_ROOM_SQFT) continue;
     const poly = region.ring.map(([x, y]) => [x, y] as [number, number]);
-    if (rooms.some((r) => poly.some(([x, y]) => pointInPoly(x, y, r.polygonFt)) && r.polygonFt.some(([x, y]) => pointInPoly(x, y, poly)))) continue;
+    if (regionAlreadyLabeled(poly, rooms)) continue;
+    if (region.areaSqft <= 40) {
+      const hosts = rooms.filter((r) => r.kind !== "porch" && sharesDoor(poly, r.polygonFt, openings));
+      if (hosts.length === 1) {
+        const name = `${hosts[0].name} Closet`;
+        rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
+        notes.push(`room:${name} - unlabeled closet opening into ${hosts[0].name}; UNRESOLVED name`);
+        continue;
+      }
+    }
     if (hasStairTreads(poly, strokes)) {
       rooms.push(roomResult("Stairs", poly, pageWidthFt, pageHeightFt, 0.5));
       notes.push(`room:Stairs - stair treads found in an unlabeled region; UNRESOLVED name`);
       continue;
     }
-    if (region.areaSqft > 40) continue;
-    const hosts = rooms.filter((r) => r.kind !== "porch" && sharesDoor(poly, r.polygonFt, openings));
-    if (hosts.length !== 1) continue;
-    const name = `${hosts[0].name} Closet`;
-    rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
-    notes.push(`room:${name} - unlabeled closet opening into ${hosts[0].name}; UNRESOLVED name`);
   }
   return rooms;
 }

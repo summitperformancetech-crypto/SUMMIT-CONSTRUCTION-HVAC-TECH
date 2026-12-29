@@ -57,16 +57,21 @@ function nearestGoldenName(crop: { x0: number; y0: number; x1: number; y1: numbe
   const inside = rooms.find((r) => pointInPoly(cx, cy, r.poly));
   if (inside) return inside.name;
   let best = rooms[0];
-  let bestD = Infinity;
+  let bestHits = -1;
   for (const room of rooms) {
-    const [x, y] = centroid(room.poly);
-    const d = Math.hypot(x - cx, y - cy);
-    if (d < bestD) {
-      bestD = d;
+    const hits = [
+      [crop.x0, crop.y0],
+      [crop.x1, crop.y0],
+      [crop.x1, crop.y1],
+      [crop.x0, crop.y1],
+      [cx, cy],
+    ].filter(([x, y]) => pointInPoly(x, y, room.poly)).length;
+    if (hits > bestHits) {
+      bestHits = hits;
       best = room;
     }
   }
-  return best?.name ?? "";
+  return bestHits > 0 ? best.name : "";
 }
 
 function overlaps(goldenFt: [number, number][], traced: [number, number][]): boolean {

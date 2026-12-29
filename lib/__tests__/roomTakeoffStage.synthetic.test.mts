@@ -88,12 +88,29 @@ describe("stage path: interior header beside a dimension line", () => {
       notes: [],
     });
     expect(closet.some((r) => r.name === "Bedroom 2 Closet" && r.confidence < 0.85)).toBe(true);
+    const shelved = nameUnlabeledRegions({
+      labeled: [{
+        names: ["Bedroom 4"], name: "Bedroom 4", polygonFt: [[0, 0], [10, 0], [10, 8], [0, 8]],
+        netAreaSqft: 80, grossAreaSqft: 80, perimeterFt: 36, pinNorm: [0.2, 0.2], sourceRegionLabel: 1, confidence: 0.9,
+      }],
+      traced: [
+        { ring: [[0, 0], [10, 0], [10, 8], [0, 8]], areaSqft: 80 },
+        { ring: [[10, 0], [13, 0], [13, 3], [10, 3]], areaSqft: 9 },
+      ],
+      openings: [{ box: { x0: 9.8, y0: 1, x1: 10.2, y1: 2.5 }, why: "door leaf", widthFt: 1.5 }],
+      strokes: [0.4, 0.8, 1.2, 1.6, 2.0, 2.4].map((y) => ({ x1: 10.2, y1: y, x2: 12.8, y2: y, color: "#000000" })),
+      pageWidthFt: 20,
+      pageHeightFt: 20,
+      notes: [],
+    });
+    expect(shelved.some((r) => r.name === "Bedroom 4 Closet")).toBe(true);
+    expect(shelved.some((r) => r.name === "Stairs")).toBe(false);
 
     const stairs = nameUnlabeledRegions({
       labeled: [],
       traced: [{ ring: [[0, 0], [4, 0], [4, 10], [0, 10]], areaSqft: 40 }],
       openings: [],
-      strokes: [2, 2.8, 3.6, 4.4].map((y) => ({ x1: 0.2, y1: y, x2: 3.8, y2: y, color: "#000000" })),
+      strokes: [1.2, 2.05, 2.9, 3.75, 4.6, 5.45, 6.3].map((y) => ({ x1: 0.2, y1: y, x2: 3.8, y2: y, color: "#000000" })),
       pageWidthFt: 20,
       pageHeightFt: 20,
       notes: [],

@@ -10,10 +10,12 @@ import {
 } from "@/lib/drawingExtraction";
 import {
   latestResolutions,
+  pendingDuctDefaults,
   resolutionKey,
   type FieldResolution,
 } from "@/lib/fieldResolutions";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
+import { AcceptDuctDefaults } from "@/components/accept-duct-defaults";
 import { SheetScaleReview } from "@/components/sheet-scale-review";
 import { FloorAreaReview } from "@/components/floor-area-review";
 import { FloorsReview, WallReview } from "@/components/wall-review";
@@ -74,6 +76,7 @@ export function DrawingsSection({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const resolutionMap = useMemo(() => latestResolutions(resolutions), [resolutions]);
+  const ductDefaults = useMemo(() => pendingDuctDefaults(drawings, resolutions), [drawings, resolutions]);
   const pendingAreas = useMemo(
     () =>
       new Set(
@@ -99,6 +102,15 @@ export function DrawingsSection({
   function handleResolved(resolution: FieldResolution) {
     setResolutions((prev) => [...prev, resolution]);
     onMutate?.();
+  }
+
+  async function handleBulkResolved(updated: FieldResolution[]) {
+    setResolutions((prev) => {
+      const byId = new Map(prev.map((r) => [r.id, r]));
+      for (const r of updated) byId.set(r.id, r);
+      return [...byId.values()];
+    });
+    await onMutate?.();
   }
 
   // At most one drawing per project is the floor plan (SUMMIT-REPORT-
@@ -383,6 +395,8 @@ export function DrawingsSection({
           {floorPlanError}
         </p>
       )}
+
+      <AcceptDuctDefaults projectId={projectId} pending={ductDefaults} onSaved={handleBulkResolved} />
 
       {drawings.length > 0 && (
         <ul className="mt-4 space-y-2">

@@ -202,3 +202,73 @@ export function roomHasUnresolvedWallOrientation(
   }
   return false;
 }
+
+export type FieldResolutionInsert = Omit<FieldResolution, "id" | "resolved_at">;
+
+/** One record shape for both the individual badges and bulk acceptance. */
+export function buildFieldResolutionInsert(args: {
+  projectId: string;
+  tableName: string;
+  recordId: string;
+  fieldName: string;
+  aiExtractedValue: string | null;
+  finalValue: string | null;
+  type: "accepted" | "overridden";
+  overrideReason: string;
+  userId: string;
+}): FieldResolutionInsert {
+  return {
+    project_id: args.projectId,
+    table_name: args.tableName,
+    record_id: args.recordId,
+    field_name: args.fieldName,
+    ai_extracted_value: args.aiExtractedValue,
+    final_value: args.type === "accepted" ? args.aiExtractedValue : args.finalValue,
+    resolution_type: args.type,
+    override_reason: args.type === "overridden" ? args.overrideReason.trim() : null,
+    resolved_by: args.userId,
+  };
+}
+
+export type PendingDuctDefault = {
+  drawingId: string;
+  fieldName: string;
+  value: string;
+};
+
+/** Outstanding construction-based duct defaults across every completed
+ *  drawing in the project. Already accepted or overridden fields, values
+ *  read from a drawing, and empty values (which the individual badge does
+ *  not allow accepting) are left alone. */
+export function pendingDuctDefaults(
+  drawings: Array<{
+    id: string;
+    extraction_status: string;
+    extracted_data: DrawingExtraction | null;
+  }>,
+  resolutions: FieldResolution[],
+): PendingDuctDefault[] {
+  const latest = latestResolutions(resolutions);
+  const out: PendingDuctDefault[] = [];
+  for (const drawing of drawings) {
+    if (drawing.extraction_status !== "completed" || !drawing.extracted_data) continue;
+    (drawing.extracted_data.rooms ?? []).forEach((room, index) => {
+      if (room.duct_source !== "default") return;
+      const fields: [string, string | null, boolean][] = [
+        ["duct_location", room.duct_location?.value ?? null, !!room.duct_location?.unresolved],
+        [
+          "duct_insulation_r_value",
+          room.duct_insulation_r_value?.value != null ? String(room.duct_insulation_r_value.value) : null,
+          !!room.duct_insulation_r_value?.unresolved,
+        ],
+      ];
+      for (const [field, value, unresolved] of fields) {
+        const fieldName = `room[${index}].${field}`;
+        if (!unresolved || value == null || value.trim() === "") continue;
+        if (latest.has(resolutionKey("drawings", drawing.id, fieldName))) continue;
+        out.push({ drawingId: drawing.id, fieldName, value });
+      }
+    });
+  }
+  return out;
+}

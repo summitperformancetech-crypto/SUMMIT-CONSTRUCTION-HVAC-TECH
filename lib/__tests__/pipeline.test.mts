@@ -10,6 +10,8 @@ import {
   climateExitGate,
   orientationExitGate,
   drawingsExitGate,
+  takeoffExitGate,
+  suggestedFrontFacesFromDrawings,
   fieldReviewExitGate,
   roomsEnvelopeExitGate,
   zonesExitGate,
@@ -418,11 +420,14 @@ describe("strict in-order gating - every stage gates the next", () => {
     climate: (i) => {
       i.project.climate_confirmed = false;
     },
+    drawings: (i) => {
+      i.drawings[0].extraction_status = "pending";
+    },
     orientation: (i) => {
       i.project.building_front_faces = null;
     },
-    drawings: (i) => {
-      i.drawings[0].extraction_status = "pending";
+    takeoff: (i) => {
+      i.rooms = [];
     },
     field_review: (i) => {
       i.drawings[0].extracted_data = {
@@ -535,5 +540,94 @@ describe("proposeKey helper stays aligned with resolutionKey", () => {
     expect(proposalKey(PID, PROPOSAL_NAMES.rooms)).toBe(
       resolutionKey("projects", PID, "proposal:rooms"),
     );
+  });
+});
+
+describe("14-stage takeoff-first pipeline order and existing-project compatibility", () => {
+  it("enforces the exact 14-stage order: Project -> Climate -> Drawings -> Orientation -> Takeoff -> Field Review -> Rooms & Envelope -> Zones -> ...", () => {
+    expect(PIPELINE_STAGES).toEqual([
+      "project",
+      "climate",
+      "drawings",
+      "orientation",
+      "takeoff",
+      "field_review",
+      "rooms_envelope",
+      "zones",
+      "manual_j",
+      "duct_pins",
+      "manual_d",
+      "equipment",
+      "ventilation",
+      "finalize",
+    ]);
+  });
+
+  it("takeoffExitGate requires conditioned rooms and initial zones populated", () => {
+    const noRooms = clone(fullInput());
+    noRooms.rooms = [];
+    expect(takeoffExitGate(noRooms).met).toBe(false);
+
+    const noZones = clone(fullInput());
+    noZones.rooms[0].zone_id = null;
+    expect(takeoffExitGate(noZones).met).toBe(false);
+
+    expect(takeoffExitGate(fullInput()).met).toBe(true);
+  });
+
+  it("suggestedFrontFacesFromDrawings parses orientation from completed drawings", () => {
+    expect(
+      suggestedFrontFacesFromDrawings([
+        {
+          extraction_status: "completed",
+          extracted_data: {
+            orientation: { detected: true, description: "Site plan north arrow shows front elevation faces W." },
+          } as unknown as PipelineInput["drawings"][number]["extracted_data"],
+        },
+      ]),
+    ).toMatchObject({ direction: "W" });
+
+    expect(
+      suggestedFrontFacesFromDrawings([
+        {
+          extraction_status: "completed",
+          extracted_data: {
+            orientation: { detected: false, description: "front elevation faces W" },
+          } as unknown as PipelineInput["drawings"][number]["extracted_data"],
+        },
+      ]),
+    ).toBeNull();
+  });
+
+  it("maps existing in-progress projects onto the new 14-stage order with zero data loss", () => {
+    // Case 1: Existing project where Orientation (old stage 3) was confirmed before Drawings (old stage 4).
+    const preDrawings = clone(fullInput());
+    preDrawings.project.finalized_at = null;
+    preDrawings.latestSnapshotVersion = null;
+    preDrawings.drawings = [];
+    preDrawings.rooms = [];
+    preDrawings.zones = [];
+    const s1 = computePipelineState(preDrawings);
+    expect(s1.stages.project.status).toBe("complete");
+    expect(s1.stages.climate.status).toBe("complete");
+    expect(s1.currentStage).toBe("drawings");
+    // Once drawings finish, orientation is ALREADY complete and takeoff unlocks.
+    preDrawings.drawings = clone(fullInput()).drawings;
+    const s2 = computePipelineState(preDrawings);
+    expect(s2.stages.drawings.status).toBe("complete");
+    expect(s2.stages.orientation.status).toBe("complete");
+    expect(s2.currentStage).toBe("takeoff");
+
+    // Case 2: Existing project already at Manual J keeps all prior stages complete (including Takeoff).
+    const atManualJ = clone(fullInput());
+    atManualJ.project.finalized_at = null;
+    atManualJ.latestSnapshotVersion = null;
+    atManualJ.manualJ = null;
+    const s3 = computePipelineState(atManualJ);
+    expect(s3.stages.takeoff.status).toBe("complete");
+    expect(s3.stages.field_review.status).toBe("complete");
+    expect(s3.stages.rooms_envelope.status).toBe("complete");
+    expect(s3.stages.zones.status).toBe("complete");
+    expect(s3.currentStage).toBe("manual_j");
   });
 });

@@ -27,13 +27,17 @@ import { COMPASS_8_OPTIONS, isCardinalCompass, type Compass8 } from "@/lib/const
 export function BuildingOrientationGate({
   projectId,
   initialBuildingFrontFaces,
+  suggestedFrontFaces = null,
   onConfirmed,
 }: {
   projectId: string;
   initialBuildingFrontFaces: Compass8 | null;
+  suggestedFrontFaces?: { direction: Compass8; source: string } | null;
   onConfirmed: (value: Compass8) => void;
 }) {
-  const [frontFaces, setFrontFaces] = useState<Compass8 | "">(initialBuildingFrontFaces ?? "");
+  const [frontFaces, setFrontFaces] = useState<Compass8 | "">(
+    initialBuildingFrontFaces ?? suggestedFrontFaces?.direction ?? "",
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,6 +85,11 @@ export function BuildingOrientationGate({
         SE, SW, NW) will be saved but can&apos;t be given to the extraction as a compass fact,
         since the room schema itself only supports N/E/S/W.
       </p>
+      {!initialBuildingFrontFaces && suggestedFrontFaces && (
+        <p className="mb-3 rounded-md border border-brand-gold/40 bg-brand-gold-base/10 p-2.5 text-xs text-brand-gold">
+          Pre-filled from drawings (front faces {suggestedFrontFaces.direction}): {suggestedFrontFaces.source}
+        </p>
+      )}
       <div className="flex flex-wrap items-end gap-3">
         <div>
           <label className="mb-1 block text-xs font-medium text-brand-grey-text">

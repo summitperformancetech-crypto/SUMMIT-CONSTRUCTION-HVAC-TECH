@@ -31,8 +31,9 @@ import type { ManualJResult } from "./manualJ";
 export const PIPELINE_STAGES = [
   "project",
   "climate",
-  "orientation",
   "drawings",
+  "orientation",
+  "takeoff",
   "field_review",
   "rooms_envelope",
   "zones",
@@ -48,8 +49,9 @@ export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 export const PIPELINE_STAGE_LABEL: Record<PipelineStage, string> = {
   project: "Project",
   climate: "Climate",
-  orientation: "Orientation",
   drawings: "Drawings",
+  orientation: "Orientation",
+  takeoff: "Takeoff",
   field_review: "Field Review",
   rooms_envelope: "Rooms & Envelope",
   zones: "Zones",
@@ -259,6 +261,55 @@ export function drawingsExitGate(i: PipelineInput): GateResult {
   // sheets shouldn't be stuck on this pick before it can even see its
   // rooms.
   return { met: blockers.length === 0, blockers, progressed: true };
+}
+
+const WORD_TO_COMPASS: Record<string, Compass8> = {
+  north: "N", n: "N",
+  northeast: "NE", "north-east": "NE", ne: "NE",
+  east: "E", e: "E",
+  southeast: "SE", "south-east": "SE", se: "SE",
+  south: "S", s: "S",
+  southwest: "SW", "south-west": "SW", sw: "SW",
+  west: "W", w: "W",
+  northwest: "NW", "north-west": "NW", nw: "NW",
+};
+
+/** Pre-fills Stage 4 (Orientation) from a completed drawing's detected
+ *  north arrow / site plan orientation note (e.g. "front elevation faces W").
+ *  Returns null if no drawing detected true compass orientation. */
+export function suggestedFrontFacesFromDrawings(
+  drawings: Pick<PipelineDrawingInput, "extraction_status" | "extracted_data">[],
+): { direction: Compass8; source: string } | null {
+  for (const d of drawings) {
+    if (d.extraction_status !== "completed" || !d.extracted_data?.orientation?.detected) continue;
+    const desc = d.extracted_data.orientation.description;
+    if (!desc) continue;
+    const m = desc.match(
+      /front(?:\s+(?:elevation|entry|door|facade|of\s+house))?\s+(?:faces|facing)\s+(north-?east|north-?west|south-?east|south-?west|north|south|east|west|ne|nw|se|sw|n|s|e|w)\b/i,
+    );
+    if (m) {
+      const dir = WORD_TO_COMPASS[m[1].toLowerCase()];
+      if (dir) return { direction: dir, source: desc };
+    }
+  }
+  return null;
+}
+
+/** Stage 5 (Takeoff): runs right after Drawings and Orientation, auto-populating
+ *  Rooms & Envelope and Zones from the traced floor-plan takeoff. */
+export function takeoffExitGate(i: PipelineInput): GateResult {
+  const blockers: string[] = [];
+  const cond = conditionedRooms(i);
+  if (cond.length === 0) {
+    blockers.push("Takeoff has not populated conditioned rooms from the drawings yet.");
+  }
+  const unzoned = cond.filter((r) => !r.zone_id);
+  if (cond.length > 0 && (i.zones.length === 0 || unzoned.length > 0)) {
+    blockers.push(
+      `Takeoff has not populated initial zones for ${unzoned.length || cond.length} conditioned room(s) yet.`,
+    );
+  }
+  return { met: blockers.length === 0, blockers, progressed: i.rooms.length > 0 || i.zones.length > 0 };
 }
 
 export function fieldReviewExitGate(i: PipelineInput, rk: ReadonlySet<string>): GateResult {
@@ -501,8 +552,9 @@ const STAGE_GATES: Record<
 > = {
   project: (i) => projectExitGate(i),
   climate: (i) => climateExitGate(i),
-  orientation: (i, rk) => orientationExitGate(i, rk),
   drawings: (i) => drawingsExitGate(i),
+  orientation: (i, rk) => orientationExitGate(i, rk),
+  takeoff: (i) => takeoffExitGate(i),
   field_review: (i, rk) => fieldReviewExitGate(i, rk),
   rooms_envelope: (i, rk) => roomsEnvelopeExitGate(i, rk),
   zones: (i, rk) => zonesExitGate(i, rk),

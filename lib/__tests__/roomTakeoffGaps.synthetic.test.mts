@@ -276,6 +276,45 @@ describe("open-sided porch tracing", () => {
     expect(rooms.every((r) => r.areaSqft < 130)).toBe(true);
   });
 
+  it("a closet door closed only by its leaf stays its own room through the porch step", () => {
+    const m = model([
+      { x0: 0, y0: 0, x1: 16 + 2 * T, y1: T },
+      { x0: 0, y0: 12 + T, x1: 16 + 2 * T, y1: 12 + 2 * T },
+      { x0: 0, y0: T, x1: T, y1: 12 + T },
+      { x0: 16 + T, y0: T, x1: 16 + 2 * T, y1: 12 + T },
+      { x0: 12, y0: 8, x1: 12 + T, y1: 12 + T },
+      { x0: 12 + T, y0: 8, x1: 13.5, y1: 8 + T },
+      { x0: 15.5, y0: 8, x1: 16 + T, y1: 8 + T },
+    ]);
+    const leaf = line(13.5, 8 + T, 13.5 + 1.4, 8 + T + 1.4);
+    const openings = findOpenings(m, [leaf], WALL);
+    expect(openings.some((o) => o.why === "door leaf")).toBe(true);
+    const enclosed = traceRooms(m, openings);
+    expect(enclosed.rooms.length).toBe(2);
+    expect(enclosed.rooms.some((r) => r.areaSqft > 6 && r.areaSqft < 20)).toBe(true);
+    const { rooms, porches } = traceOpenPorches(m, openings, [leaf], enclosed);
+    expect(porches).toHaveLength(0);
+    expect(rooms.length).toBe(2);
+    expect(rooms.some((r) => r.areaSqft > 6 && r.areaSqft < 20)).toBe(true);
+  });
+
+  it("a short closet-door leaf still closes the opening", () => {
+    const m = model([
+      { x0: 0, y0: 0, x1: 16 + 2 * T, y1: T },
+      { x0: 0, y0: 12 + T, x1: 16 + 2 * T, y1: 12 + 2 * T },
+      { x0: 0, y0: T, x1: T, y1: 12 + T },
+      { x0: 16 + T, y0: T, x1: 16 + 2 * T, y1: 12 + T },
+      { x0: 12, y0: 8, x1: 12 + T, y1: 12 + T },
+      { x0: 12 + T, y0: 8, x1: 13.6, y1: 8 + T },
+      { x0: 15.2, y0: 8, x1: 16 + T, y1: 8 + T },
+    ]);
+    // 0.7 ft leaf on a 1.6 ft door: below the old 0.8 ft floor, still a swing.
+    const leaf = line(13.6, 8 + T, 13.6 + 0.5, 8 + T + 0.5);
+    const openings = findOpenings(m, [leaf], WALL);
+    expect(openings.some((o) => o.why === "door leaf")).toBe(true);
+    expect(traceRooms(m, openings).rooms.length).toBe(2);
+  });
+
   it("rotated and mirrored porch plans keep porch area within 0.5%", () => {
     const { model: m, strokes } = porchPlan();
     const run = (mm: WallModel, ss: FtSegment[]) => {

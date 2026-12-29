@@ -347,7 +347,7 @@ const FREE_END_PROBE_FT = 0.1;
 const CORNER_PROBE_FT = 0.25;
 const EVIDENCE_BAND_PAD_FT = 0.15;
 const DASH_MAX_LENGTH_FT = 1;
-const LEAF_MIN_LENGTH_FT = 0.8;
+const LEAF_MIN_LENGTH_FT = 0.5;
 const LEAF_JAMB_REACH_FT = 0.6;
 // Measured on both real floors: treads 0.83-0.84ft apart.
 const STAIR_TREAD_MIN_SPACING_FT = 0.7;

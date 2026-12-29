@@ -2,11 +2,14 @@
 // labeling, merge into a recorded vision room list, measured-area rules.
 // Golden names and polygons are read at runtime from local-fixtures and
 // never committed. Skips cleanly when those files are absent.
+//
+// SUMMIT_TAKEOFF_REPORT=1 writes every golden-room problem to
+// /tmp/summit-takeoff-report.txt and does not fail the test.
 import { describe, it, expect } from "vitest";
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import path from "node:path";
 import { findTextRuns, parsePageSegments } from "../pdfRoomGeometry";
-import { tryVectorRoomGeometry } from "../vectorRoomGeometryStage";
+import { tryVectorRoomGeometry, type TracedSheetRegion } from "../vectorRoomGeometryStage";
 import { spacesFromLabeledRooms } from "../sheetTakeoff";
 import { mergeMeasuredRooms } from "../roomArea";
 import type { ExtractedRoom } from "../drawingExtraction";
@@ -14,6 +17,8 @@ import type { RasterRoomResult } from "../rasterRoomLabeling";
 
 const FIXTURES = path.join(__dirname, "local-fixtures");
 const PDF = path.join(FIXTURES, "schneider-22-13-construction-set.pdf");
+const REPORT = process.env.SUMMIT_TAKEOFF_REPORT === "1";
+const REPORT_PATH = "/tmp/summit-takeoff-report.txt";
 
 type GoldenRoom = { name: string; kind: string; sqft: number; poly: [number, number][] };
 type GoldenFile = { feet_per_point?: number; rooms: GoldenRoom[] };
@@ -64,27 +69,41 @@ function nearestGoldenName(crop: { x0: number; y0: number; x1: number; y1: numbe
   return best?.name ?? "";
 }
 
-function overlapArea(a: [number, number][], b: [number, number][]): number {
-  // Sample the golden polygon; enough to pick the traced room it sits in.
-  let hits = 0;
-  const [gx, gy] = centroid(a);
-  if (pointInPoly(gx, gy, b)) hits += 2;
-  for (const [x, y] of a) if (pointInPoly(x, y, b)) hits += 1;
-  return hits;
+function overlaps(goldenFt: [number, number][], traced: [number, number][]): boolean {
+  const [gx, gy] = centroid(goldenFt);
+  if (pointInPoly(gx, gy, traced)) return true;
+  const [tx, ty] = centroid(traced);
+  return pointInPoly(tx, ty, goldenFt);
 }
 
-function matchTraced(golden: GoldenRoom, rooms: RasterRoomResult[], widthFt: number, heightFt: number): RasterRoomResult | undefined {
-  const ring = golden.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
-  let best: RasterRoomResult | undefined;
-  let bestScore = 0;
-  for (const room of rooms) {
-    const score = overlapArea(ring, room.polygonFt);
-    if (score > bestScore) {
-      bestScore = score;
-      best = room;
+function nearestRegion(goldenFt: [number, number][], regions: TracedSheetRegion[]): TracedSheetRegion | undefined {
+  const [gx, gy] = centroid(goldenFt);
+  let best: TracedSheetRegion | undefined;
+  let bestD = Infinity;
+  for (const region of regions) {
+    const [x, y] = centroid(region.polygonFt);
+    const d = Math.hypot(x - gx, y - gy);
+    if (d < bestD) {
+      bestD = d;
+      best = region;
     }
   }
-  return bestScore > 0 ? best : undefined;
+  return best;
+}
+
+function matchRegion(goldenFt: [number, number][], regions: TracedSheetRegion[]): TracedSheetRegion | undefined {
+  const hits = regions.filter((r) => overlaps(goldenFt, r.polygonFt));
+  if (hits.length === 0) return undefined;
+  const [gx, gy] = centroid(goldenFt);
+  return hits.sort((a, b) => {
+    const [ax, ay] = centroid(a.polygonFt);
+    const [bx, by] = centroid(b.polygonFt);
+    return Math.hypot(ax - gx, ay - gy) - Math.hypot(bx - gx, by - gy);
+  })[0];
+}
+
+function matchLabeled(goldenFt: [number, number][], rooms: RasterRoomResult[]): RasterRoomResult | undefined {
+  return rooms.find((r) => overlaps(goldenFt, r.polygonFt));
 }
 
 const skipReason = haveFixtures()
@@ -96,6 +115,7 @@ describe("stage path vs real sheets", () => {
     skipReason ?? "labels from golden fixtures, keeps the master suite split, and merges measured areas on both floors",
     async () => {
       const fileBuffer = readFileSync(PDF);
+      const problems: string[] = [];
       const measuredSheets = [];
       const vision: ExtractedRoom[] = [];
 
@@ -113,65 +133,77 @@ describe("stage path vs real sheets", () => {
           ocrLabel: async (crop) => nearestGoldenName(crop, golden.rooms),
           wholeDocumentRoomNames: golden.rooms.map((r) => r.name),
         });
-        expect(geometry).not.toBeNull();
+        if (!geometry) {
+          problems.push(`${sheet.sheetName}: vector geometry returned null`);
+          continue;
+        }
 
-        const widthFt = geometry!.parsed!.widthPt * feetPerPoint;
-        const heightFt = geometry!.parsed!.heightPt * feetPerPoint;
+        const widthFt = geometry.parsed!.widthPt * feetPerPoint;
+        const heightFt = geometry.parsed!.heightPt * feetPerPoint;
+        const traced = geometry.tracedRegions ?? [];
         const interiorGolden = golden.rooms.filter((r) => !sheet.excludeKinds.includes(r.kind));
+        const matchedRegion = new Map<string, TracedSheetRegion>();
 
-        const matched = new Map<string, RasterRoomResult>();
         for (const g of interiorGolden) {
-          const room = matchTraced(g, geometry!.rooms, widthFt, heightFt);
-          expect(room, `${sheet.sheetName} ${g.name} traced`).toBeDefined();
-          expect(room!.kind === "porch", `${sheet.sheetName} ${g.name} must stay an enclosed room`).toBe(false);
-          matched.set(g.name, room!);
-        }
-
-        const master = interiorGolden.filter((r) => /master/i.test(r.name));
-        if (sheet.page === 6) {
-          expect(master.length).toBe(3);
-          const masterRooms = master.map((g) => matched.get(g.name)!);
-          expect(new Set(masterRooms).size).toBe(3);
-          for (const g of master) {
-            const got = matched.get(g.name)!.netAreaSqft;
-            expect(Math.abs(got / g.sqft - 1)).toBeLessThan(0.05);
+          const goldenFt = g.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
+          const region = matchRegion(goldenFt, traced);
+          const nearest = nearestRegion(goldenFt, traced);
+          const nearestText = nearest ? `${nearest.areaSqft.toFixed(1)} sf${nearest.kind === "porch" ? " porch" : ""}` : "none";
+          if (!region) {
+            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced missing, nearest ${nearestText}`);
+            continue;
+          }
+          matchedRegion.set(g.name, region);
+          if (region.kind === "porch") {
+            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf, wrong kind porch, nearest ${nearestText}`);
+          }
+          if (Math.abs(region.areaSqft / g.sqft - 1) > 0.05) {
+            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf, outside 5%, nearest ${nearestText}`);
+          }
+          const labeled = matchLabeled(goldenFt, geometry.rooms);
+          if (!labeled) {
+            problems.push(`${sheet.sheetName} ${g.name}: golden ${g.sqft.toFixed(1)} sf, traced ${region.areaSqft.toFixed(1)} sf unlabeled, nearest ${nearestText}`);
           }
         }
 
-        if (sheet.page === 7) {
-          const bedrooms = interiorGolden.filter((r) => /bed/i.test(r.name));
-          expect(bedrooms.length).toBeGreaterThan(0);
-          const bedroomRooms = bedrooms.map((g) => matched.get(g.name)!);
-          expect(new Set(bedroomRooms).size).toBe(bedrooms.length);
-          for (const g of bedrooms) {
-            const got = matched.get(g.name)!.netAreaSqft;
-            expect(Math.abs(got / g.sqft - 1)).toBeLessThan(0.05);
+        const byRegion = new Map<TracedSheetRegion, string[]>();
+        for (const [name, region] of matchedRegion) {
+          byRegion.set(region, [...(byRegion.get(region) ?? []), name]);
+        }
+        for (const [region, names] of byRegion) {
+          if (names.length < 2) continue;
+          const labeled = geometry.rooms.find((r) => overlaps(r.polygonFt, region.polygonFt));
+          const compound = labeled && labeled.names.length > 1 && names.every((n) => labeled.names.some((l) => l.toLowerCase() === n.toLowerCase()));
+          if (!compound) {
+            problems.push(`${sheet.sheetName} duplicate: ${names.join(" + ")} share one traced region of ${region.areaSqft.toFixed(1)} sf`);
           }
         }
 
-        const keys = geometry!.rooms.map((r) => `${r.name}:${r.netAreaSqft.toFixed(1)}:${r.pinNorm[0].toFixed(3)}`);
-        expect(new Set(keys).size).toBe(keys.length);
+        const keys = traced.map((r) => `${r.areaSqft.toFixed(2)}:${centroid(r.polygonFt)[0].toFixed(2)}:${centroid(r.polygonFt)[1].toFixed(2)}`);
+        if (new Set(keys).size !== keys.length) {
+          problems.push(`${sheet.sheetName}: duplicate traced regions`);
+        }
 
         const spaces = await spacesFromLabeledRooms({
           fileBuffer,
           pageNumber: sheet.page,
           feetPerPoint,
-          rooms: geometry!.rooms,
+          rooms: geometry.rooms,
           textRuns,
           extraction: { rooms: [], building_envelope: {} } as never,
-          openings: geometry!.openings,
-          wallPieces: geometry!.wallPieces,
-          shellRingsFt: geometry!.shellRingsFt,
-          outlineSqft: geometry!.outlineSqft,
-          pageWidthPt: geometry!.parsed?.widthPt,
-          pageHeightPt: geometry!.parsed?.heightPt,
+          openings: geometry.openings,
+          wallPieces: geometry.wallPieces,
+          shellRingsFt: geometry.shellRingsFt,
+          outlineSqft: geometry.outlineSqft,
+          pageWidthPt: geometry.parsed?.widthPt,
+          pageHeightPt: geometry.parsed?.heightPt,
         });
         measuredSheets.push({
           sheetId: sheet.sheetName,
           sheetName: sheet.sheetName,
           pageWidthFt: widthFt,
           pageHeightFt: heightFt,
-          result: { rooms: spaces, unresolvedNotes: geometry!.unresolvedNotes, shellSqft: geometry!.outlineSqft },
+          result: { rooms: spaces, unresolvedNotes: geometry.unresolvedNotes, shellSqft: geometry.outlineSqft },
         });
         for (const g of interiorGolden) {
           vision.push({
@@ -191,21 +223,21 @@ describe("stage path vs real sheets", () => {
 
       for (const sheet of SHEETS) {
         const golden = JSON.parse(readFileSync(sheet.goldenPath, "utf8")) as GoldenFile;
-        const focus = golden.rooms.filter((r) =>
-          sheet.page === 6 ? /master/i.test(r.name) : /bed/i.test(r.name),
-        );
-        for (const g of focus) {
+        for (const g of golden.rooms.filter((r) => !sheet.excludeKinds.includes(r.kind))) {
           const room = merged.find((r) => r.source_sheet === sheet.sheetName && r.name === g.name);
-          expect(room, `${sheet.sheetName} ${g.name} merged`).toBeDefined();
-          expect(room!.net_area_sqft).not.toBeNull();
-          expect(Math.abs(room!.net_area_sqft! / g.sqft - 1)).toBeLessThan(0.05);
-          expect(room!.floor_area_check?.measured_sqft).not.toBeNull();
-          if (room!.floor_area_check?.status === "measured") {
-            expect(room!.floor_area_sqft).toBe(room!.floor_area_check.measured_sqft);
+          if (!room || room.floor_area_check?.measured_sqft == null) {
+            problems.push(`${sheet.sheetName} ${g.name}: merge did not fill a measured size`);
+            continue;
+          }
+          if (room.floor_area_check.status === "measured" && room.floor_area_sqft !== room.floor_area_check.measured_sqft) {
+            problems.push(`${sheet.sheetName} ${g.name}: merge left floor_area_sqft at ${room.floor_area_sqft} instead of ${room.floor_area_check.measured_sqft}`);
           }
         }
       }
-      expect(merged.some((r) => r.floor_area_sqft != null || r.floor_area_check?.measured_sqft != null)).toBe(true);
+
+      const report = problems.length ? problems.join("\n") : "no golden-room problems";
+      if (REPORT) writeFileSync(REPORT_PATH, report + "\n");
+      if (!REPORT) expect(problems, report).toEqual([]);
     },
     180000,
   );

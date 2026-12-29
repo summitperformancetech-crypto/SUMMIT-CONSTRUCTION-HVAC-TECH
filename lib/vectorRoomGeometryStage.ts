@@ -21,6 +21,12 @@ import {
   type Ring,
 } from "./vectorWallGeometry";
 
+export type TracedSheetRegion = {
+  polygonFt: [number, number][];
+  areaSqft: number;
+  kind?: "porch";
+};
+
 export type VectorSheetGeometry = RasterLabelingResult & {
   porchCount: number;
   outlineSqft: number;
@@ -29,6 +35,8 @@ export type VectorSheetGeometry = RasterLabelingResult & {
   openings?: Opening[];
   wallPieces?: { x0: number; y0: number; x1: number; y1: number }[];
   shellRingsFt?: [number, number][][];
+  /** every region the porch step kept, including unlabeled ones. */
+  tracedRegions?: TracedSheetRegion[];
 };
 
 const FIXTURE_NICHE = /\b(FISH TANK|FIREPLACE|CHASE|NICHE|BUILT[- ]?IN)\b/i;
@@ -169,6 +177,12 @@ export async function tryVectorRoomGeometry(params: {
 
   const shellRingsFt = traced.trace.wallPolygon.map((polygon) => polygon[0] ?? []);
 
+  const tracedRegions: TracedSheetRegion[] = withPorches.rooms.map((room) => ({
+    polygonFt: room.ring.map(([x, y]) => [x, y] as [number, number]),
+    areaSqft: room.areaSqft,
+    ...(isPorch(room.areaSqft, room.ring) ? { kind: "porch" as const } : {}),
+  }));
+
   return {
     rooms: gated,
     unresolvedNotes: [...unresolvedNotes, ...notes],
@@ -179,5 +193,6 @@ export async function tryVectorRoomGeometry(params: {
     openings: traced.openings,
     wallPieces: traced.model.pieces,
     shellRingsFt,
+    tracedRegions,
   };
 }

@@ -44,7 +44,8 @@ import {
 } from "@/lib/scaleGate";
 import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewportScale";
 import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
-import { settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
+import { rereadPlanAndElevationSheets } from "@/lib/sheetVisionReread";
+import { foldFixtureNicheRooms, settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
 import type { MeasuredSheet } from "@/lib/roomArea";
 import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
 import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
@@ -712,11 +713,6 @@ export async function POST(request: Request) {
   // project.
   extraction = deriveFloorAreaFromPageDimensions(extraction);
 
-  // Section 2: most drawings don't show ductwork, so this fills a
-  // construction-based default for any room the model left blank - see
-  // applyDuctFallbackDefaults for why it's a uniform default rather than
-  // branching per room by foundation type.
-  extraction = applyDuctFallbackDefaults(extraction);
   // Phase 2 deterministic post-processing - each covers a case where
   // asking the model to get a judgment right in prose proved unreliable,
   // so code decides instead. Order doesn't matter between these three;
@@ -819,6 +815,14 @@ export async function POST(request: Request) {
     console.error("runSheetIndexAndScaleGate failed", drawingId, err);
   }
 
+  if (isPdf) {
+    try {
+      extraction = await rereadPlanAndElevationSheets({ anthropic, fileBuffer, extraction });
+    } catch (err) {
+      console.error("high-DPI plan/elevation reread failed", drawingId, err);
+    }
+  }
+
   // Takeoff-pipeline v2, Stages 3-6: wall graph, room polygons, label
   // containment - for every floor-plan sheet Stage 2 just CONFIRMED a
   // real scale for (its own hard gate: "block stages 3-8 for that
@@ -855,7 +859,7 @@ export async function POST(request: Request) {
     );
   }
 
-  extraction = settleMeasuredTakeoff({
+  extraction = foldFixtureNicheRooms(settleMeasuredTakeoff({
     extraction,
     aiRooms,
     measuredSheets,
@@ -876,7 +880,12 @@ export async function POST(request: Request) {
         },
       ),
     pageBySheetId,
-  });
+  }));
+
+  // Duct defaults run after geometry so newly traced rooms are included,
+  // and garage/porch/attic/stair spaces are left blank rather than given
+  // an attic-duct assumption.
+  extraction = applyDuctFallbackDefaults(extraction);
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).
   extraction = computeRoomVolumes(extraction);

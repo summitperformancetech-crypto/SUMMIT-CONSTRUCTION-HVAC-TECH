@@ -9,7 +9,7 @@
 import { findTextRuns } from "./pdfRoomGeometry";
 import { labelRasterRegions, type RasterLabelingResult, type RasterRoomResult } from "./rasterRoomLabeling";
 import { findPrintedAreaTotals, checkOutlineAgainstSheetTotals, applySheetTotalConfidence } from "./sheetTotalCheck";
-import type { TracedRegion, PolyPoint } from "./rasterRoomGeometry";
+import { MIN_ROOM_SQFT, type TracedRegion, type PolyPoint } from "./rasterRoomGeometry";
 import {
   parseWallGeometry,
   traceVectorRooms,
@@ -30,7 +30,33 @@ export type VectorSheetGeometry = RasterLabelingResult & {
   wallPieces?: { x0: number; y0: number; x1: number; y1: number }[];
   shellRingsFt?: [number, number][][];
 };
-import { MIN_ROOM_SQFT } from "./rasterRoomGeometry";
+
+const FIXTURE_NICHE = /\b(FISH TANK|FIREPLACE|CHASE|NICHE|BUILT[- ]?IN)\b/i;
+
+function foldFixtureNiches(rooms: RasterRoomResult[]): RasterRoomResult[] {
+  const niches = rooms.filter((r) => FIXTURE_NICHE.test(r.name) || r.names.some((n) => FIXTURE_NICHE.test(n)));
+  if (niches.length === 0) return rooms;
+  const kept = rooms.filter((r) => !niches.includes(r));
+  for (const niche of niches) {
+    let best = -1;
+    let bestDist = Infinity;
+    kept.forEach((room, i) => {
+      if (room.kind === "porch") return;
+      const d = Math.hypot(room.pinNorm[0] - niche.pinNorm[0], room.pinNorm[1] - niche.pinNorm[1]);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    });
+    if (best < 0) continue;
+    kept[best] = {
+      ...kept[best],
+      netAreaSqft: kept[best].netAreaSqft + niche.netAreaSqft,
+      grossAreaSqft: kept[best].grossAreaSqft + niche.grossAreaSqft,
+    };
+  }
+  return kept;
+}
 
 function ringToPoly(ring: Ring): PolyPoint[] {
   return ring.map(([x, y]) => ({ x, y }));
@@ -105,7 +131,7 @@ export async function tryVectorRoomGeometry(params: {
     wholeDocumentRoomNames,
   });
 
-  const rooms: RasterRoomResult[] = labeled.rooms.map((r) => {
+  const labeledRooms: RasterRoomResult[] = labeled.rooms.map((r) => {
     const ring = withPorches.rooms[r.sourceRegionLabel - 1]?.ring;
     const porch = ring ? isPorch(withPorches.rooms[r.sourceRegionLabel - 1].areaSqft, ring) : false;
     if (!porch) return r;
@@ -115,6 +141,7 @@ export async function tryVectorRoomGeometry(params: {
       confidence: Math.min(r.confidence, 0.5),
     };
   });
+  const rooms = foldFixtureNiches(labeledRooms);
 
   const unresolvedNotes = [...labeled.unresolvedNotes];
   for (const r of rooms) {

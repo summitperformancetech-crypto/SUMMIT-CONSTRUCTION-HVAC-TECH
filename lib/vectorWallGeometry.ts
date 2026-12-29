@@ -824,6 +824,11 @@ export function traceOpenPorches(
   const beamOpenings = new Set<Opening>();
   for (const opening of openings) {
     if (opening.why !== "header" && opening.why !== "header/window") continue;
+    // Interior door headers sit between two enclosed rooms. Dropping
+    // those merges master bed/bath/closet and turns stairs into a
+    // "porch". Only an outer-perimeter header with a slab line outside
+    // it may be opened.
+    if (!headerOnOuterPerimeter(opening, enclosed.rooms)) continue;
     const horizontal = opening.box.x1 - opening.box.x0 >= opening.box.y1 - opening.box.y0;
     const hasSlab = slabs.some((s) => {
       if (horizontal !== isHorizontal(s)) return false;
@@ -840,38 +845,72 @@ export function traceOpenPorches(
     });
     if (hasSlab) beamOpenings.add(opening);
   }
-  if (extraRings.length === 0) return { rooms: enclosed.rooms, porches: [] };
+  if (extraRings.length === 0) return { rooms: dedupeRooms(enclosed.rooms), porches: [] };
 
   const openingsForPorch = openings.filter((o) => !beamOpenings.has(o));
   const retraced = allHoles(model, openingsForPorch, extraRings);
+  // Interior rooms stay exactly as traced. A porch may ADD a new exterior
+  // region, or grow a beam-line porch hole out to the slab. It may never
+  // swallow, merge, or reclassify an interior room.
   const rooms: TracedRoom[] = [];
   const porches: TracedPorch[] = [];
+  const replaced = new Set<TracedRoom>();
   for (const hole of retraced) {
-    const [cx, cy] = centroid(hole.ring);
-    const prior = enclosed.rooms.find((r) => pointInRing(cx, cy, r.ring));
-    if (!prior) {
+    const covered = enclosed.rooms.filter((r) => {
+      const [cx, cy] = centroid(r.ring);
+      return pointInRing(cx, cy, hole.ring);
+    });
+    if (covered.length === 0) {
       if (!isPlausiblePorchRing(hole.ring, building)) continue;
+      if (porches.some((p) => Math.abs(p.areaSqft - hole.areaSqft) < 0.5 && ringsOverlap(p.ring, hole.ring))) continue;
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
       continue;
     }
-    if (hole.areaSqft > prior.areaSqft + 0.5) {
-      if (!isPlausiblePorchRing(hole.ring, building)) {
-        rooms.push(prior);
-        continue;
-      }
+    if (covered.length === 1 && hole.areaSqft > covered[0].areaSqft + 0.5 && isPlausiblePorchRing(hole.ring, building)) {
+      // Beam-line porch growing to the slab: the original hole is the
+      // only room inside the new outline.
       rooms.push(hole);
       porches.push({ ring: hole.ring, areaSqft: hole.areaSqft });
+      replaced.add(covered[0]);
       continue;
     }
-    rooms.push(prior);
+    for (const prior of covered) {
+      if (!replaced.has(prior) && !rooms.includes(prior)) rooms.push(prior);
+    }
   }
-  // Keep any enclosed room the retrace missed (should not happen).
   for (const prior of enclosed.rooms) {
+    if (replaced.has(prior)) continue;
     const [cx, cy] = centroid(prior.ring);
     if (!rooms.some((r) => pointInRing(cx, cy, r.ring))) rooms.push(prior);
   }
-  return { rooms, porches };
+  return { rooms: dedupeRooms(rooms), porches };
+}
+
+function headerOnOuterPerimeter(opening: Opening, rooms: TracedRoom[]): boolean {
+  const horizontal = opening.box.x1 - opening.box.x0 >= opening.box.y1 - opening.box.y0;
+  const cx = (opening.box.x0 + opening.box.x1) / 2;
+  const cy = (opening.box.y0 + opening.box.y1) / 2;
+  const pad = 0.4;
+  const sideA = horizontal ? rooms.some((r) => pointInRing(cx, opening.box.y0 - pad, r.ring)) : rooms.some((r) => pointInRing(opening.box.x0 - pad, cy, r.ring));
+  const sideB = horizontal ? rooms.some((r) => pointInRing(cx, opening.box.y1 + pad, r.ring)) : rooms.some((r) => pointInRing(opening.box.x1 + pad, cy, r.ring));
+  return sideA !== sideB;
+}
+
+function ringsOverlap(a: Ring, b: Ring): boolean {
+  const [ax, ay] = centroid(a);
+  const [bx, by] = centroid(b);
+  return pointInRing(ax, ay, b) || pointInRing(bx, by, a);
+}
+
+function dedupeRooms(rooms: TracedRoom[]): TracedRoom[] {
+  const kept: TracedRoom[] = [];
+  for (const room of rooms) {
+    const [cx, cy] = centroid(room.ring);
+    if (kept.some((k) => Math.abs(k.areaSqft - room.areaSqft) < 0.5 && (pointInRing(cx, cy, k.ring) || ringsOverlap(k.ring, room.ring)))) continue;
+    kept.push(room);
+  }
+  return kept;
 }
 
 export function clipParsedWallGeometry(parsed: ParsedWallGeometry, bboxNorm: { x0: number; y0: number; x1: number; y1: number }): ParsedWallGeometry {

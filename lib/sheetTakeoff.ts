@@ -9,6 +9,8 @@ import {
   measureExteriorWalls,
   sizesOnPlan,
   tagsFromText,
+  tagSymbols,
+  ceilingFromText,
   type ClosedOpening,
   type OpeningSchedule,
   type PlanTag,
@@ -25,6 +27,16 @@ import type { PageSide } from "./exteriorWalls";
 import type { Compass8 } from "./constants/compass";
 
 const SPACE_WITHOUT_HEAT = /\b(GARAGE|CARPORT|ATTIC|UNFINISHED|PORCH|WORKSHOP|SHOP)\b/i;
+
+function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
 
 function toPoints(ring: [number, number][], feetPerPoint: number): Pt[] {
   return ring.map(([x, y]) => [x / feetPerPoint, y / feetPerPoint]);
@@ -74,11 +86,12 @@ export async function spacesFromLabeledRooms(params: {
   pageWidthPt?: number;
   pageHeightPt?: number;
   fallbackReason?: string | null;
+  ocrCrop?: (crop: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
 }): Promise<MeasuredSpace[]> {
   const {
     fileBuffer, pageNumber, feetPerPoint, rooms, textRuns, extraction,
     openings = [], wallPieces = [], shellRingsFt = [], outlineSqft = 0,
-    pageWidthPt = 0, pageHeightPt = 0, fallbackReason = null,
+    pageWidthPt = 0, pageHeightPt = 0, fallbackReason = null, ocrCrop,
   } = params;
 
   const schedule: OpeningSchedule = buildOpeningSchedule(extraction.window_schedule ?? [], extraction.door_schedule ?? []);
@@ -93,9 +106,23 @@ export async function spacesFromLabeledRooms(params: {
   const planSizes = plan ? sizesOnPlan(plan) : { schedule: [] as OpeningSchedule, tags: [] as PlanTag[] };
   const tags = [...fromPlan.tags, ...planSizes.tags];
   void textRuns;
-  void pageWidthPt;
-  void pageHeightPt;
   const fullSchedule = [...schedule, ...planSizes.schedule];
+  if (plan && ocrCrop && tags.length === 0 && marks.size > 0 && pageWidthPt > 0 && pageHeightPt > 0 && shellRingsFt.length > 0) {
+    const shellPt = shellRingsFt.map((ring) => ring.map(([x, y]) => [x / feetPerPoint, y / feetPerPoint] as Pt));
+    for (const [x0, y0, x1, y1] of tagSymbols(plan, shellPt, feetPerPoint)) {
+      try {
+        const text = (await ocrCrop({
+          x0: Math.max(0, x0 / pageWidthPt - 0.004),
+          y0: Math.max(0, y0 / pageHeightPt - 0.004),
+          x1: Math.min(1, x1 / pageWidthPt + 0.004),
+          y1: Math.min(1, y1 / pageHeightPt + 0.004),
+        })).trim().toUpperCase();
+        if (marks.has(text)) tags.push({ text, x: (x0 + x1) / 2, y: (y0 + y1) / 2 });
+      } catch {
+        // A failed tag crop leaves that opening unsized for a person.
+      }
+    }
+  }
 
   const canMeasureWalls = rooms.length > 0 && shellRingsFt.length > 0 && openings.length >= 0 && wallPieces.length > 0;
   let wallsByIndex: ReturnType<typeof measureExteriorWalls> | null = null;
@@ -143,7 +170,15 @@ export async function spacesFromLabeledRooms(params: {
       walls: wallsByIndex?.rooms[i] ?? null,
       unheated,
       namedUnheated,
-      ceilingFt: room.kind === "porch" ? null : null,
+      ceilingFt: room.kind === "porch" || !plan ? null : ceilingFromText(
+        plan.texts
+          .filter((t) => {
+            const x = ((t.x0 + t.x1) / 2) * feetPerPoint;
+            const y = ((t.y0 + t.y1) / 2) * feetPerPoint;
+            return pointInPoly(x, y, room.polygonFt);
+          })
+          .map((t) => t.text),
+      ),
     };
   });
 }
@@ -214,6 +249,24 @@ export function measuredSheetsFromExtraction(extraction: DrawingExtraction, exce
     bySheet.set(sheetId, sheet);
   }
   return [...bySheet.values()];
+}
+
+const FIXTURE_NICHE = /\b(FISH TANK|FIREPLACE CHASE|NICHE)\b/i;
+
+/** Fixture niches are not rooms. Fold their measured area into the nearest
+ *  parent room on the same sheet and drop them from the room list. */
+export function foldFixtureNicheRooms(extraction: DrawingExtraction): DrawingExtraction {
+  const niches = extraction.rooms.filter((r) => FIXTURE_NICHE.test(r.name) || FIXTURE_NICHE.test(r.room_label_text ?? ""));
+  if (niches.length === 0) return extraction;
+  const rooms = extraction.rooms.filter((r) => !niches.includes(r)).map((r) => ({ ...r }));
+  for (const niche of niches) {
+    const parent = rooms.find((r) => r.source_sheet === niche.source_sheet && !FIXTURE_NICHE.test(r.name)) ?? rooms[0];
+    if (!parent) continue;
+    const add = niche.net_area_sqft ?? niche.floor_area_sqft ?? 0;
+    if (add > 0 && parent.net_area_sqft != null) parent.net_area_sqft += add;
+    if (add > 0 && parent.floor_area_sqft != null) parent.floor_area_sqft += add;
+  }
+  return { ...extraction, rooms };
 }
 
 /** Apply the five floor-area and wall rules after every sheet is measured. */

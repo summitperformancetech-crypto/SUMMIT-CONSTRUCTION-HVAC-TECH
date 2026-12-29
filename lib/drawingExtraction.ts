@@ -1346,11 +1346,15 @@ export function computeRoomVolumes(extraction: DrawingExtraction): DrawingExtrac
 
 const DUCT_FALLBACK_LOCATION = "Attic-Unconditioned";
 const DUCT_FALLBACK_R_VALUE = 8;
+const NO_DUCT_FALLBACK = /\b(GARAGE|CARPORT|PORCH|ATTIC|STAIR|UNFINISHED)\b/i;
 
 export function applyDuctFallbackDefaults(extraction: DrawingExtraction): DrawingExtraction {
   return {
     ...extraction,
     rooms: extraction.rooms.map((room) => {
+      if (NO_DUCT_FALLBACK.test(room.name) || NO_DUCT_FALLBACK.test(room.room_label_text ?? "") || NO_DUCT_FALLBACK.test(room.label_text_exact ?? "")) {
+        return room;
+      }
       // Safety net: even with EXTRACTION_PROMPT now listing exact enum
       // values, the model's duct_location is still free-text-derived and
       // can drift back to something like "attic" instead of

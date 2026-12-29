@@ -105,7 +105,14 @@ export function countUnresolvedFields(
 // rule applyExtractedData uses, or the two could disagree about which
 // extracted room a given rooms-table row corresponds to.
 export function normalizeRoomNameForMatch(name: string): string {
-  return name.replace(/#/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  return name
+    .replace(/#/g, "")
+    .replace(/\b(?:\d+(?:st|nd|rd|th)|first|second|third|upper|lower|main)\s*(?:floor|fl|level)\b/gi, "")
+    .replace(/\bfloor\s*\d+\b/gi, "")
+    .replace(/[()[\],]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 // Gates BuildingOrientationSection's "Save & Auto-Fill Walls" transform,

@@ -20,7 +20,7 @@ import { tryVectorRoomGeometry } from "@/lib/vectorRoomGeometryStage";
 import type { RasterRoomResult } from "@/lib/rasterRoomLabeling";
 import type { ViewportCalibration } from "@/lib/viewportScale";
 import { assignPointToViewport } from "@/lib/viewportScale";
-import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
+import { findMeasuredRoomMatch, sheetNameForPage } from "@/lib/roomMatch";
 import { spacesFromGeometryRooms, spacesFromLabeledRooms } from "@/lib/sheetTakeoff";
 import type { MeasuredSheet } from "@/lib/roomArea";
 import type { VectorSheetGeometry } from "@/lib/vectorRoomGeometryStage";
@@ -156,6 +156,7 @@ export async function measureFloorPlanSheet(params: {
 }): Promise<string[]> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, sheet, extraction, extractionRunId, extractedAt, measuredOut } = params;
   const notes: string[] = [];
+  let cropRenderer: Awaited<ReturnType<typeof openPdfPageCropRenderer>> | null = null;
   try {
     const textRuns = findTextRuns(sheet.parsed.segments);
     // One browser + one already-rendered page per sheet, reused for
@@ -163,7 +164,11 @@ export async function measureFloorPlanSheet(params: {
     // comment (lib/floorPlanRender.ts) for why a fresh browser launch
     // per crop is a real infrastructure ceiling at this call volume,
     // not just slower.
-    const cropRenderer = await openPdfPageCropRenderer(fileBuffer, sheet.pageIndex);
+    cropRenderer = await openPdfPageCropRenderer(fileBuffer, sheet.pageIndex);
+    const ocrCrop = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+      const dataUri = await cropRenderer!.renderCrop(crop);
+      return ocrCropText(anthropic, dataUri);
+    };
     type UnifiedGeomRoom = Pick<GeometryRoomResult, "name" | "netAreaSqft" | "grossAreaSqft" | "perimeterFt" | "polygonFt" | "confidence"> & {
       compoundLabelCount: number;
     };
@@ -174,12 +179,9 @@ export async function measureFloorPlanSheet(params: {
     let raster: Awaited<ReturnType<typeof tryRasterRoomGeometry>> = null;
     const viewportParts: VectorSheetGeometry[] = [];
     try {
-      const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
-        const dataUri = await cropRenderer.renderCrop(crop);
-        return ocrCropText(anthropic, dataUri);
-      };
+      const ocr = ocrCrop;
       const ocrLabel = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
-        const dataUri = await cropRenderer.renderCrop(crop);
+        const dataUri = await cropRenderer!.renderCrop(crop);
         return ocrCropText(anthropic, dataUri, "center_label");
       };
 
@@ -293,12 +295,19 @@ export async function measureFloorPlanSheet(params: {
         wallSegments = geometry.wallSegments;
       }
     } finally {
-      await cropRenderer.close();
+      // Keep the renderer open through measured-space takeoff so plan
+      // tag symbols can be cropped; closed after that block below.
     }
 
     for (const geomRoom of unifiedRooms) {
-      const key = normalizeRoomNameForMatch(geomRoom.name);
-      const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
+      const existingIndex = findMeasuredRoomMatch({
+        rooms: extraction.rooms,
+        measuredName: geomRoom.name,
+        measuredLabels: geomRoom.name.split(/\s*\+\s*/),
+        sheetName: sheetNameForPage(extraction.sheets, sheet.pageIndex),
+        sheetId: sheet.sheetId,
+        polygonFt: geomRoom.polygonFt,
+      });
       const geometryFields: Pick<
         DrawingExtraction["rooms"][number],
         "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
@@ -356,6 +365,7 @@ export async function measureFloorPlanSheet(params: {
           outlineSqft: vector.outlineSqft,
           pageWidthPt: vector.parsed?.widthPt,
           pageHeightPt: vector.parsed?.heightPt,
+          ocrCrop,
         });
       } else if (viewportParts.length > 0) {
         spaces = [];
@@ -375,6 +385,7 @@ export async function measureFloorPlanSheet(params: {
               outlineSqft: part.outlineSqft,
               pageWidthPt: part.parsed?.widthPt,
               pageHeightPt: part.parsed?.heightPt,
+              ocrCrop,
               fallbackReason: "this sheet mixes drawing scales, so confirm each room's size and walls",
             })),
           );
@@ -406,6 +417,9 @@ export async function measureFloorPlanSheet(params: {
       }
       measuredOut.push({
         sheetId: sheet.sheetId,
+        sheetName: sheetNameForPage(extraction.sheets, sheet.pageIndex),
+        pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
+        pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
         result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
       });
     }
@@ -444,6 +458,8 @@ export async function measureFloorPlanSheet(params: {
     }
   } catch (err) {
     console.error("room geometry stage failed", drawingId, sheet.pageIndex, err);
+  } finally {
+    await cropRenderer?.close();
   }
   return notes;
 }

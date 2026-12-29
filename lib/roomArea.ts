@@ -15,6 +15,7 @@
 import type { ExtractedRoom } from "./drawingExtraction";
 import type { FieldResolution } from "./fieldResolutions";
 import type { RoomWalls } from "./exteriorWalls";
+import { findMeasuredRoomMatch, roomNameKey, roomKeys } from "./roomMatch";
 
 export type FloorAreaCheck = {
   status: "measured" | "review";
@@ -35,9 +36,7 @@ export type FloorAreaDecision = {
 
 export const ROOM_AREA_FIELD = "floor_area_sqft";
 
-/** Same rule as normalizeRoomNameForMatch, which lives in a module that
- *  imports this one. */
-const nameKey = (name: string) => name.replace(/#/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+const nameKey = (name: string) => roomNameKey(name);
 const same = (a: number | null | undefined, b: number | null | undefined, tolerance = 0.5) =>
   a != null && b != null && Math.abs(a - b) <= tolerance;
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -67,6 +66,9 @@ export type MeasuredSpace = {
 
 export type MeasuredSheet = {
   sheetId: string;
+  sheetName?: string | null;
+  pageWidthFt?: number;
+  pageHeightFt?: number;
   result: {
     rooms: MeasuredSpace[];
     unresolvedNotes: string[];
@@ -95,7 +97,12 @@ export function mergeMeasuredRooms(
   const rooms = [...aiRooms];
   const aiArea = aiRooms.map((r) => r.floor_area_sqft);
   const reasons = new Map<number, string>();
-  const find = (label: string) => rooms.findIndex((r) => nameKey(r.name) === nameKey(label));
+  const find = (label: string, sheetId?: string, sheetName?: string | null) =>
+    rooms.findIndex((r) => {
+      if (sheetId && r.polygon_source_sheet_id && r.polygon_source_sheet_id !== sheetId) return false;
+      if (sheetName && r.source_sheet && r.source_sheet !== sheetName) return false;
+      return roomKeys(r).includes(nameKey(label)) || nameKey(r.name) === nameKey(label);
+    });
 
   const add = (name: string, fields: Partial<ExtractedRoom>, reason: string | null) => {
     rooms.push(buildRoom(name, fields));
@@ -104,22 +111,29 @@ export function mergeMeasuredRooms(
   };
   const added = new Map<string, number>();
 
-  const spaces = sheets.flatMap((s) => s.result.rooms.map((room) => ({ room, sheetId: s.sheetId })));
+  const spaces = sheets.flatMap((s) => s.result.rooms.map((room) => ({ room, sheetId: s.sheetId, sheetName: s.sheetName ?? null, pageWidthFt: s.pageWidthFt, pageHeightFt: s.pageHeightFt })));
   const byName = new Map<string, number[]>();
-  for (const { room } of spaces) {
-    for (const label of room.labels) byName.set(nameKey(label), [...(byName.get(nameKey(label)) ?? []), room.netAreaSqft]);
+  const sheetsByLabel = new Map<string, Set<string>>();
+  for (const { room, sheetId } of spaces) {
+    for (const label of room.labels) {
+      const key = `${sheetId}:${nameKey(label)}`;
+      byName.set(key, [...(byName.get(key) ?? []), room.netAreaSqft]);
+      const seen = sheetsByLabel.get(nameKey(label)) ?? new Set<string>();
+      seen.add(sheetId);
+      sheetsByLabel.set(nameKey(label), seen);
+    }
   }
 
-  for (const { room, sheetId } of spaces) {
+  for (const { room, sheetId, sheetName, pageWidthFt, pageHeightFt } of spaces) {
     // Two spaces, one name. If the AI listed none of them, each becomes its
     // own room. If it listed some, nobody can say which is which: flag them
     // all, and add the ones it left out so no floor area goes missing.
-    const repeated = room.labels.filter((l) => byName.get(nameKey(l))!.length > 1);
+    const repeated = room.labels.filter((l) => (byName.get(`${sheetId}:${nameKey(l)}`) ?? []).length > 1);
     if (repeated.length) {
       for (const label of repeated) {
         const key = nameKey(label);
-        const areas = byName.get(key)!;
-        const inAi = aiRooms.filter((r) => nameKey(r.name) === key).length;
+        const areas = byName.get(`${sheetId}:${key}`)!;
+        const inAi = aiRooms.filter((r) => roomKeys(r).includes(key) && (!r.source_sheet || !sheetName || r.source_sheet === sheetName)).length;
         const nth = (added.get(key) ?? 0) + 1;
         added.set(key, nth);
         if (inAi === 0 && room.labels.length === 1) {
@@ -127,7 +141,7 @@ export function mergeMeasuredRooms(
           continue;
         }
         const reason = `the plan has more than one space with this name (${areas.map((a) => `${a.toFixed(0)} sf`).join(" and ")})`;
-        rooms.forEach((r, k) => nameKey(r.name) === key && reasons.set(k, reason));
+        rooms.forEach((r, k) => roomKeys(r).includes(key) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName) && reasons.set(k, reason));
         if (nth > inAi) add(nth === 1 ? label : `${label} (${nth})`, {}, reason);
       }
       continue;
@@ -136,13 +150,13 @@ export function mergeMeasuredRooms(
     // An open space with several names holds their TOTAL. Never put that on
     // one of them, or beside them: the floor would be counted twice.
     if (room.labels.length > 1) {
-      const known = room.labels.map(find).filter((i) => i >= 0);
+      const known = room.labels.map((l) => find(l, sheetId, sheetName)).filter((i) => i >= 0);
       if (known.length) {
         for (const i of known) {
-          const others = room.labels.filter((l) => nameKey(l) !== nameKey(rooms[i].name)).join(" and ");
+          const others = room.labels.filter((l) => !roomKeys(rooms[i]).includes(nameKey(l))).join(" and ");
           reasons.set(i, `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
         }
-        for (const label of room.labels.filter((l) => find(l) < 0)) {
+        for (const label of room.labels.filter((l) => find(l, sheetId, sheetName) < 0)) {
           const others = room.labels.filter((l) => l !== label).join(" and ");
           add(label, {}, `shares one open space of ${room.netAreaSqft.toFixed(0)} sf with ${others} - enter only this room's part`);
         }
@@ -151,12 +165,32 @@ export function mergeMeasuredRooms(
     }
 
     const fields = measuredFields(room, sheetId);
-    const i = find(room.name);
+    const acrossSheets = (sheetsByLabel.get(nameKey(room.name)) ?? new Set()).size > 1;
+    const aiOnSheets = aiRooms.filter((r) => roomKeys(r).includes(nameKey(room.name)) && r.source_sheet);
+    if (acrossSheets && aiOnSheets.length < 2) {
+      const reason = `the plan has this name on more than one sheet`;
+      rooms.forEach((r, k) => roomKeys(r).includes(nameKey(room.name)) && reasons.set(k, reason));
+      if (!rooms.some((r) => roomKeys(r).includes(nameKey(room.name)))) add(room.name, {}, reason);
+      continue;
+    }
+    let i = find(room.name, sheetId, sheetName);
+    if (i < 0) {
+      i = findMeasuredRoomMatch({
+        rooms,
+        measuredName: room.name,
+        measuredLabels: room.labels,
+        sheetName,
+        sheetId,
+        polygonFt: room.polygonFt,
+        pageWidthFt,
+        pageHeightFt,
+      });
+    }
     if (i < 0) {
       add(room.name, fields, room.reviewReason);
-    } else if (rooms.filter((r) => nameKey(r.name) === nameKey(room.name)).length > 1) {
+    } else if (rooms.filter((r) => nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName)).length > 1) {
       rooms.forEach((r, k) => {
-        if (nameKey(r.name) === nameKey(room.name))
+        if (nameKey(r.name) === nameKey(room.name) && (!sheetName || !r.source_sheet || r.source_sheet === sheetName))
           reasons.set(k, `the AI listed this name more than once, but the plan shows one space of ${room.netAreaSqft.toFixed(0)} sf`);
       });
     } else {

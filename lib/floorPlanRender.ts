@@ -220,15 +220,15 @@ export async function renderPdfPageCropToPngDataUri(
   }
 }
 
-export async function renderPdfPageToPngDataUri(pdfBytes: Buffer, pageNumber: number): Promise<string> {
+export async function renderPdfPageToPngDataUri(pdfBytes: Buffer, pageNumber: number, dpi = PDF_VIEWER_DPI): Promise<string> {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pageIndex = pageNumber - 1;
   if (pageIndex < 0 || pageIndex >= pdfDoc.getPageCount()) {
     throw new Error(`Page ${pageNumber} does not exist in this PDF (it has ${pdfDoc.getPageCount()} pages).`);
   }
   const { width, height } = getEffectivePageSize(pdfDoc.getPage(pageIndex));
-  const viewportWidth = Math.min(Math.round((width / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
-  const viewportHeight = Math.min(Math.round((height / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
+  const viewportWidth = Math.min(Math.round((width / 72) * dpi), MAX_VIEWPORT_DIMENSION);
+  const viewportHeight = Math.min(Math.round((height / 72) * dpi), MAX_VIEWPORT_DIMENSION);
 
   const tmpDir = await mkdtemp(join(tmpdir(), "summit-floorplan-"));
   const tmpPdfPath = join(tmpDir, "drawing.pdf");

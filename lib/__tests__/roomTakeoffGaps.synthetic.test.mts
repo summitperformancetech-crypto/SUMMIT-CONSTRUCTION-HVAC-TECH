@@ -253,6 +253,29 @@ describe("open-sided porch tracing", () => {
     expect(porchLabels.size).toBe(0);
   });
 
+  it("an interior door header beside a parallel dimension line does not merge rooms or create a porch", () => {
+    // Two rooms sharing an interior wall with a door header. A dimension
+    // line runs parallel to that wall. The old porch step dropped any
+    // header next to a parallel line, which merged the rooms.
+    const m = model([
+      { x0: 0, y0: 0, x1: 20, y1: T },
+      { x0: 0, y0: 12, x1: 20, y1: 12 + T },
+      { x0: 0, y0: T, x1: T, y1: 12 },
+      { x0: 20 - T, y0: T, x1: 20, y1: 12 },
+      { x0: 10, y0: T, x1: 10 + T, y1: 5 },
+      { x0: 10, y0: 8, x1: 10 + T, y1: 12 },
+    ]);
+    const header = { x0: 10, y0: 5, x1: 10 + T, y1: 8 };
+    const openings = [{ box: header, why: "header" as const, widthFt: 3 }];
+    const dim = [line(9.2, 1, 9.2, 11)];
+    const enclosed = traceRooms(m, openings);
+    expect(enclosed.rooms.length).toBe(2);
+    const { rooms, porches } = traceOpenPorches(m, openings, dim, enclosed);
+    expect(porches).toHaveLength(0);
+    expect(rooms.length).toBe(2);
+    expect(rooms.every((r) => r.areaSqft < 130)).toBe(true);
+  });
+
   it("rotated and mirrored porch plans keep porch area within 0.5%", () => {
     const { model: m, strokes } = porchPlan();
     const run = (mm: WallModel, ss: FtSegment[]) => {

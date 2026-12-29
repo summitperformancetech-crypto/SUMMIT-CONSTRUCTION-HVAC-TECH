@@ -29,7 +29,7 @@ const line = (x1: number, y1: number, x2: number, y2: number): FtSegment => ({
 });
 
 describe("stage path: interior header beside a dimension line", () => {
-  it("keeps the two rooms separate and applies measured areas by sheet", () => {
+  it("keeps the two rooms separate and applies measured areas by sheet", async () => {
     const m = model([
       { x0: 0, y0: 0, x1: 20, y1: T },
       { x0: 0, y0: 12, x1: 20, y1: 12 + T },
@@ -72,7 +72,7 @@ describe("stage path: interior header beside a dimension line", () => {
     expect(first?.net_area_sqft).not.toBe(second?.net_area_sqft);
 
     expect(roomNameKey("Stairs upper")).toBe("stairs");
-    const closet = nameUnlabeledRegions({
+    const closet = await nameUnlabeledRegions({
       labeled: [{
         names: ["Bedroom 2"], name: "Bedroom 2", polygonFt: [[0, 0], [10, 0], [10, 8], [0, 8]],
         netAreaSqft: 80, grossAreaSqft: 80, perimeterFt: 36, pinNorm: [0.2, 0.2], sourceRegionLabel: 1, confidence: 0.9,
@@ -88,7 +88,7 @@ describe("stage path: interior header beside a dimension line", () => {
       notes: [],
     });
     expect(closet.some((r) => r.name === "Bedroom 2 Closet" && r.confidence < 0.85)).toBe(true);
-    const shelved = nameUnlabeledRegions({
+    const shelved = await nameUnlabeledRegions({
       labeled: [{
         names: ["Bedroom 4"], name: "Bedroom 4", polygonFt: [[0, 0], [10, 0], [10, 8], [0, 8]],
         netAreaSqft: 80, grossAreaSqft: 80, perimeterFt: 36, pinNorm: [0.2, 0.2], sourceRegionLabel: 1, confidence: 0.9,
@@ -106,11 +106,11 @@ describe("stage path: interior header beside a dimension line", () => {
     expect(shelved.some((r) => r.name === "Bedroom 4 Closet")).toBe(true);
     expect(shelved.some((r) => r.name === "Stairs")).toBe(false);
 
-    const stairs = nameUnlabeledRegions({
+    const stairs = await nameUnlabeledRegions({
       labeled: [],
       traced: [{ ring: [[0, 0], [4, 0], [4, 10], [0, 10]], areaSqft: 40 }],
       openings: [],
-      strokes: [1.2, 2.05, 2.9, 3.75, 4.6, 5.45, 6.3].map((y) => ({ x1: 0.2, y1: y, x2: 3.8, y2: y, color: "#000000" })),
+      strokes: [1.2, 2.05, 2.9, 3.75].map((y) => ({ x1: 0.2, y1: y, x2: 3.8, y2: y, color: "#000000" })),
       pageWidthFt: 20,
       pageHeightFt: 20,
       notes: [],

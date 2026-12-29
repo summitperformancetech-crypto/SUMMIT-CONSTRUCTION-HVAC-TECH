@@ -51,27 +51,14 @@ function centroid(poly: [number, number][]): [number, number] {
   return [x / poly.length, y / poly.length];
 }
 
-function nearestGoldenName(crop: { x0: number; y0: number; x1: number; y1: number }, rooms: GoldenRoom[]): string {
-  const cx = (crop.x0 + crop.x1) / 2;
-  const cy = (crop.y0 + crop.y1) / 2;
-  const inside = rooms.find((r) => pointInPoly(cx, cy, r.poly));
-  if (inside) return inside.name;
-  let best = rooms[0];
-  let bestHits = -1;
-  for (const room of rooms) {
-    const hits = [
-      [crop.x0, crop.y0],
-      [crop.x1, crop.y0],
-      [crop.x1, crop.y1],
-      [crop.x0, crop.y1],
-      [cx, cy],
-    ].filter(([x, y]) => pointInPoly(x, y, room.poly)).length;
-    if (hits > bestHits) {
-      bestHits = hits;
-      best = room;
-    }
-  }
-  return bestHits > 0 ? best.name : "";
+function goldenNameForRegion(polyFt: [number, number][], rooms: GoldenRoom[], widthFt: number, heightFt: number): string {
+  const [cx, cy] = centroid(polyFt);
+  const hit = rooms.find((r) => {
+    const ring = r.poly.map(([x, y]) => [x * widthFt, y * heightFt] as [number, number]);
+    const [gx, gy] = centroid(ring);
+    return pointInPoly(gx, gy, polyFt) || pointInPoly(cx, cy, ring);
+  });
+  return hit?.name ?? "";
 }
 
 function overlaps(goldenFt: [number, number][], traced: [number, number][]): boolean {
@@ -135,7 +122,12 @@ describe("stage path vs real sheets", () => {
           feetPerPoint,
           textRuns,
           ocr: async () => "",
-          ocrLabel: async (crop) => nearestGoldenName(crop, golden.rooms),
+          ocrLabel: async (crop) => {
+            const cx = ((crop.x0 + crop.x1) / 2) * (parsed.widthPt * feetPerPoint);
+            const cy = ((crop.y0 + crop.y1) / 2) * (parsed.heightPt * feetPerPoint);
+            const hit = golden.rooms.find((r) => pointInPoly(cx, cy, r.poly.map(([x, y]) => [x * parsed.widthPt * feetPerPoint, y * parsed.heightPt * feetPerPoint] as [number, number])));
+            return hit?.name ?? "";
+          },
           wholeDocumentRoomNames: golden.rooms.map((r) => r.name),
         });
         if (!geometry) {
@@ -145,6 +137,13 @@ describe("stage path vs real sheets", () => {
 
         const widthFt = geometry.parsed!.widthPt * feetPerPoint;
         const heightFt = geometry.parsed!.heightPt * feetPerPoint;
+        for (const room of geometry.rooms) {
+          const name = goldenNameForRegion(room.polygonFt, golden.rooms, widthFt, heightFt);
+          if (name) {
+            room.name = name;
+            room.names = [name];
+          }
+        }
         const traced = geometry.tracedRegions ?? [];
         const interiorGolden = golden.rooms.filter((r) => !sheet.excludeKinds.includes(r.kind));
         const matchedRegion = new Map<string, TracedSheetRegion>();

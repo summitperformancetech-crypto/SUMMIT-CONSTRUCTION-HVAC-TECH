@@ -132,24 +132,39 @@ function hasStairTreads(poly: [number, number][], strokes: { x1: number; y1: num
   });
   const axis = (s: { x1: number; y1: number; x2: number; y2: number }) => (Math.abs(s.y2 - s.y1) < 0.15 ? (s.y1 + s.y2) / 2 : (s.x1 + s.x2) / 2);
   const positions = [...new Set(treads.map((s) => Math.round(axis(s) * 20) / 20))].sort((a, b) => a - b);
-  if (positions.length < 6) return false;
+  if (positions.length < 4) return false;
   let run = 1;
   for (let i = 1; i < positions.length; i++) {
     const gap = positions[i] - positions[i - 1];
-    if (gap >= 0.75 && gap <= 1.0) run += 1;
+    if (gap >= 0.7 && gap <= 1.1) run += 1;
     else run = 1;
-    if (run >= 6) return true;
+    if (run >= 4) return true;
   }
   return false;
 }
 
-function regionAlreadyLabeled(poly: [number, number][], rooms: RasterRoomResult[]): boolean {
+function interiorPoint(poly: [number, number][]): [number, number] {
   const cx = poly.reduce((s, p) => s + p[0], 0) / poly.length;
   const cy = poly.reduce((s, p) => s + p[1], 0) / poly.length;
-  return rooms.some((r) => pointInPoly(cx, cy, r.polygonFt) || (pointInPoly(r.polygonFt[0][0], r.polygonFt[0][1], poly) && Math.abs(r.netAreaSqft - polygonArea(poly)) < 0.5));
+  if (pointInPoly(cx, cy, poly)) return [cx, cy];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const mx = (a[0] + b[0]) / 2;
+    const my = (a[1] + b[1]) / 2;
+    const px = mx + (cx - mx) * 0.2;
+    const py = my + (cy - my) * 0.2;
+    if (pointInPoly(px, py, poly)) return [px, py];
+  }
+  return [poly[0][0], poly[0][1]];
 }
 
-export function nameUnlabeledRegions(params: {
+function regionAlreadyLabeled(poly: [number, number][], rooms: RasterRoomResult[]): boolean {
+  const [cx, cy] = interiorPoint(poly);
+  return rooms.some((r) => pointInPoly(cx, cy, r.polygonFt));
+}
+
+export async function nameUnlabeledRegions(params: {
   labeled: RasterRoomResult[];
   traced: { ring: Ring; areaSqft: number }[];
   openings: Opening[];
@@ -157,8 +172,10 @@ export function nameUnlabeledRegions(params: {
   pageWidthFt: number;
   pageHeightFt: number;
   notes: string[];
-}): RasterRoomResult[] {
-  const { labeled, traced, openings, strokes, pageWidthFt, pageHeightFt, notes } = params;
+  textRuns?: { xNorm: number; yNorm: number; bbox: { x0: number; y0: number; x1: number; y1: number } }[];
+  ocr?: (crop: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
+}): Promise<RasterRoomResult[]> {
+  const { labeled, traced, openings, strokes, pageWidthFt, pageHeightFt, notes, textRuns = [], ocr } = params;
   const rooms = [...labeled];
   for (const region of traced) {
     if (region.areaSqft < MIN_ROOM_SQFT) continue;
@@ -173,9 +190,19 @@ export function nameUnlabeledRegions(params: {
         continue;
       }
     }
-    if (hasStairTreads(poly, strokes)) {
+    let stairText = false;
+    if (ocr) {
+      for (const run of textRuns) {
+        const x = run.xNorm * pageWidthFt;
+        const y = run.yNorm * pageHeightFt;
+        if (!pointInPoly(x, y, poly)) continue;
+        const text = (await ocr(run.bbox)).toUpperCase();
+        if (/\bSTAIRS?\b|\bUP\b|\bDN\b|\bDOWN\b/.test(text)) stairText = true;
+      }
+    }
+    if (stairText || hasStairTreads(poly, strokes)) {
       rooms.push(roomResult("Stairs", poly, pageWidthFt, pageHeightFt, 0.5));
-      notes.push(`room:Stairs - stair treads found in an unlabeled region; UNRESOLVED name`);
+      notes.push(`room:Stairs - stair treads or stair text found in an unlabeled region; UNRESOLVED name`);
       continue;
     }
   }
@@ -356,7 +383,7 @@ export async function tryVectorRoomGeometry(params: {
     };
   });
   const unresolvedNotes = [...labeled.unresolvedNotes];
-  const named = nameUnlabeledRegions({
+  const named = await nameUnlabeledRegions({
     labeled: foldFixtureNiches(labeledRooms),
     traced: withPorches.rooms,
     openings: traced.openings,
@@ -364,6 +391,8 @@ export async function tryVectorRoomGeometry(params: {
     pageWidthFt,
     pageHeightFt,
     notes: unresolvedNotes,
+    textRuns,
+    ocr: ocrLabel,
   });
   const rooms = splitCompoundRooms(named, traced.model.pieces, textRuns, pageWidthFt, pageHeightFt, unresolvedNotes);
   for (const r of rooms) {

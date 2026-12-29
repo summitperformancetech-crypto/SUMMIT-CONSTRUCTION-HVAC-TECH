@@ -37,7 +37,7 @@ import { DuctRoutingCanvas } from "@/components/duct-routing-canvas";
 import type { CorridorGraph } from "@/lib/ductCorridorGraph";
 import { normalizeDuctLocation, buildCodeMinimumsByLocation } from "@/lib/constants/ductLocations";
 import {
-  normalizeRoomNameForMatch,
+  matchRoomByName,
   latestResolutions,
   resolutionKey,
   FIELD_RESOLUTION_COLUMNS,
@@ -1236,12 +1236,6 @@ export const ManualJWorkflow = forwardRef<
         const wallRecords = roomRecords(areaRows ?? [], ROOM_WALLS_FIELD);
         setWallsSetBy(wallRecords);
         setAreaSetBy(setByPerson);
-        const nameCounts = new Map<string, number>();
-        for (const existing of rooms) {
-          const key = normalizeRoomNameForMatch(existing.name);
-          nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-        }
-
         // Small rounding differences between two independent extraction
         // passes reading the same drawing are expected and not a sign of
         // a mismatched room; anything beyond this is treated as "probably
@@ -1252,8 +1246,10 @@ export const ManualJWorkflow = forwardRef<
         const createdRooms: RoomRow[] = [];
         const updateErrors: string[] = [];
         for (const extractedRoom of extractedRooms) {
-          const key = extractedRoom.name ? normalizeRoomNameForMatch(extractedRoom.name) : "";
-          const matchCount = key ? (nameCounts.get(key) ?? 0) : 0;
+          // Rooms that differ only by floor ("Stairs (1st Floor)" /
+          // "Stairs (2nd Floor)") share a loose key; an exact name match
+          // tells them apart.
+          const { key, matchCount, target } = matchRoomByName(extractedRoom.name, rooms);
 
           // Diagnosed 2026-08-23 against real data (Kinsela): a room this
           // pass' extraction shows that matches NO existing room by name
@@ -1322,15 +1318,9 @@ export const ManualJWorkflow = forwardRef<
           // extraction pass didn't produce one.
           const hasGeometryData = extractedRoom.polygon != null;
 
-          // key/matchCount already computed above (needed there to decide
-          // whether this room is a new-room-create case before reaching
-          // this point at all). matchCount === 0 already `continue`d, so
-          // by construction this is either a real single match (1) or a
-          // genuinely ambiguous/nameless one (0 with no key, or 2+).
-          const target =
-            key && matchCount === 1
-              ? rooms.find((r) => normalizeRoomNameForMatch(r.name) === key)
-              : undefined;
+          // key/matchCount/target already computed above (needed there to
+          // decide whether this room is a new-room-create case before
+          // reaching this point at all).
 
           // Only ever a fill-if-empty default (see the INSERT branch's
           // comment on ceiling_height_ft) - never overwrites a room's

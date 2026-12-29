@@ -116,6 +116,37 @@ export function normalizeRoomNameForMatch(name: string): string {
     .toLowerCase();
 }
 
+/** Formatting-only normalization that keeps the floor qualifier. */
+export function exactRoomNameForMatch(name: string): string {
+  return name.replace(/#/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function hasFloorQualifier(name: string): boolean {
+  return exactRoomNameForMatch(name).replace(/[()[\],]/g, " ").replace(/\s+/g, " ").trim() !== normalizeRoomNameForMatch(name);
+}
+
+/** Two rooms can share a loose key ("Stairs (1st Floor)" and
+ *  "Stairs (2nd Floor)" both normalize to "stairs"). A unique exact name
+ *  match (ignoring case, "#" and spacing) identifies the room; otherwise
+ *  the rooms remain ambiguous. */
+export function matchRoomByName<T extends { name: string }>(
+  name: string | null | undefined,
+  rooms: readonly T[],
+): { key: string; matchCount: number; target: T | undefined } {
+  const key = name ? normalizeRoomNameForMatch(name) : "";
+  const candidates = key ? rooms.filter((r) => normalizeRoomNameForMatch(r.name) === key) : [];
+  if (candidates.length > 1 && name) {
+    const exactName = exactRoomNameForMatch(name);
+    const exact = candidates.filter((r) => exactRoomNameForMatch(r.name) === exactName);
+    if (exact.length === 1) return { key, matchCount: 1, target: exact[0] };
+  }
+  return {
+    key,
+    matchCount: candidates.length,
+    target: candidates.length === 1 ? candidates[0] : undefined,
+  };
+}
+
 // Gates BuildingOrientationSection's "Save & Auto-Fill Walls" transform,
 // per room: a room's front/rear/left/right data must not be rotated into
 // the compass fields Manual J reads until a human has confirmed (via the
@@ -143,10 +174,26 @@ export function roomHasUnresolvedWallOrientation(
   resolvedKeys: Set<string>,
 ): boolean {
   const key = normalizeRoomNameForMatch(roomName);
+  const exactName = exactRoomNameForMatch(roomName);
   for (const drawing of drawings) {
     if (drawing.extraction_status !== "completed" || !drawing.extracted_data) continue;
-    for (const [index, room] of drawing.extracted_data.rooms.entries()) {
-      if (normalizeRoomNameForMatch(room.name) !== key) continue;
+    const candidates = drawing.extracted_data.rooms
+      .map((room, index) => ({ room, index }))
+      .filter(({ room }) => normalizeRoomNameForMatch(room.name) === key);
+    const hasExact = candidates.some(({ room }) => exactRoomNameForMatch(room.name) === exactName);
+    for (const { room, index } of candidates) {
+      // Same rule as Re-Apply: when several rooms share a loose name, the
+      // exact name identifies this floor's room. A generic name without a
+      // floor could still refer to it, so that one continues to block.
+      if (
+        candidates.length > 1 &&
+        hasExact &&
+        hasFloorQualifier(roomName) &&
+        hasFloorQualifier(room.name) &&
+        exactRoomNameForMatch(room.name) !== exactName
+      ) {
+        continue;
+      }
       if (!room.unresolved || !room.reason?.includes(WALL_ORIENTATION_UNRESOLVED_REASON)) continue;
       if (!resolvedKeys.has(resolutionKey("drawings", drawing.id, `room[${index}]`))) {
         return true;

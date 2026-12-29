@@ -19,7 +19,7 @@
 // Pure except for the injected `ocr` callback, same contract as
 // runRoomGeometryStage's own `ocr` param.
 import { looksLikeRealRoomName, dedupeByText, DEFAULT_WALL_THICKNESS_FT } from "./roomGeometryPipeline";
-import { normalizeRoomNameForMatch } from "./fieldResolutions";
+import { exactRoomNameForMatch, normalizeRoomNameForMatch } from "./fieldResolutions";
 import type { TextRun } from "./pdfRoomGeometry";
 import { flagUnmatchedRegions, MIN_ROOM_SQFT, type TracedRegion, type PolyPoint } from "./rasterRoomGeometry";
 
@@ -131,7 +131,25 @@ function preferExactWholeDocumentMatch<T extends { text: string }>(items: T[], w
   const knownExact = new Set(wholeDocumentRoomNames.map((n) => n.trim().toLowerCase()));
   const groups = new Map<string, T[]>();
   for (const item of items) {
-    const key = normalizeRoomNameForMatch(item.text);
+    let key = normalizeRoomNameForMatch(item.text);
+    // Two different, explicitly named floors are different rooms. Keep
+    // them separate when the whole-document pass knows both; formatting
+    // variants ("BEDROOM #2" / "Bedroom 2") still collapse together.
+    const qualified = (n: string) => {
+      const plain = exactRoomNameForMatch(n).replace(/[()[\],]/g, " ").replace(/\s+/g, " ").trim();
+      return plain !== normalizeRoomNameForMatch(n);
+    };
+    const exactKey = exactRoomNameForMatch(item.text);
+    if (qualified(item.text)) {
+      const knownFloors = new Set(
+        wholeDocumentRoomNames
+          .filter((n) => normalizeRoomNameForMatch(n) === key && qualified(n))
+          .map(exactRoomNameForMatch),
+      );
+      if (knownFloors.size > 1 && knownFloors.has(exactKey)) {
+        key = JSON.stringify([key, exactKey]);
+      }
+    }
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(item);
   }

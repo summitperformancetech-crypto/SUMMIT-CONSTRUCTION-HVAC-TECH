@@ -172,27 +172,89 @@ export function attachRoomWalls(rooms: ExtractedRoom[], sheets: SheetWalls[], fr
       };
     }
     const { space } = found;
-    const reasons = [...(space.walls?.problems ?? [])];
-    if (room.floor_area_check?.status !== "measured") reasons.push(room.floor_area_check?.reason ?? "the room outline did not pass every check");
-    // "garage" is certain; a storage room behind the garage is a judgment
-    // a two-story stair or foyer window can be drawn on both floor plans
+    const measured = toHouse(found);
+    const marks = [...(space.walls?.marks ?? [])];
+    // A two-story stair window (e.g. Window D) is often tagged on both the
+    // 1st-floor and 2nd-floor stair plans. Count it once on the first floor
+    // and zero out the duplicate glass on the upper-floor stair.
     const twice = /STAIR|BELOW|VOID|LOFT/i.test(space.name)
       ? spaces.slice(0, spaces.indexOf(found)).find(
-          (o) => o.map !== found.map && /STAIR|HALL|FOYER|ENTRY/i.test(o.space.name) && o.space.walls?.marks.some((m) => space.walls?.marks.includes(m)),
+          (o) => o.map !== found.map && /STAIR|HALL|FOYER|ENTRY/i.test(o.space.name) && o.space.walls?.marks.some((m) => marks.includes(m)),
         )
       : undefined;
-    if (twice) reasons.push(`its window may be the same one already counted in ${twice.space.name} on the other floor plan, so count it once`);
-    if (space.unheated && !space.namedUnheated) reasons.push("it looks unheated, since no door joins it to the house");
-    const measured = toHouse(found);
+    if (twice) {
+      for (const s of HOUSE_SIDES) {
+        measured.sides[s] = { ...measured.sides[s], glass_sqft: 0 };
+      }
+    }
+
+    const problems = [...(space.walls?.problems ?? [])];
+    const widthNoteOnly = (p: string) => /Used the width drawn/i.test(p);
+    const hardReasons = problems.filter((p) => !widthNoteOnly(p));
+    const infoReasons = problems.filter((p) => widthNoteOnly(p));
+    if (room.floor_area_check?.status !== "measured") {
+      hardReasons.push(room.floor_area_check?.reason ?? "the room outline did not pass every check");
+    }
+    if (space.unheated && !space.namedUnheated) {
+      hardReasons.push("it looks unheated, since no door joins it to the house");
+    }
+    const allReasons = [...hardReasons, ...infoReasons];
+    const wallMeasured = hardReasons.length === 0;
+    const totalGlass = HOUSE_SIDES.reduce((s, side) => s + measured.sides[side].glass_sqft, 0);
+    const cols = wallColumns(measured, front);
+    const fullyResolved = room.floor_area_check?.status === "measured" && wallMeasured;
+
+    const wallFields: Partial<ExtractedRoom> = {
+      wall_front_len_ft: measured.sides.front.outside_ft,
+      wall_rear_len_ft: measured.sides.rear.outside_ft,
+      wall_left_len_ft: measured.sides.left.outside_ft,
+      wall_right_len_ft: measured.sides.right.outside_ft,
+      window_front_area_sqft: measured.sides.front.glass_sqft,
+      window_rear_area_sqft: measured.sides.rear.glass_sqft,
+      window_left_area_sqft: measured.sides.left.glass_sqft,
+      window_right_area_sqft: measured.sides.right.glass_sqft,
+      ...(front && isCardinalCompass(front)
+        ? {
+            wall_north_len_ft: cols.wall_north_len_ft,
+            wall_south_len_ft: cols.wall_south_len_ft,
+            wall_east_len_ft: cols.wall_east_len_ft,
+            wall_west_len_ft: cols.wall_west_len_ft,
+            window_north_area_sqft: cols.window_north_area_sqft,
+            window_south_area_sqft: cols.window_south_area_sqft,
+            window_east_area_sqft: cols.window_east_area_sqft,
+            window_west_area_sqft: cols.window_west_area_sqft,
+          }
+        : {}),
+      window_count: twice ? 0 : marks.filter((m) => /^[A-Z]/i.test(m)).length,
+      door_count: measured.doors + marks.filter((m) => /^\d+$/.test(m)).length - measured.doors > 0
+        ? marks.filter((m) => /^\d+$/.test(m)).length
+        : measured.doors,
+      ...(!space.walls?.unsized
+        ? { windows: { value: totalGlass > 0, unresolved: false, reason: null } }
+        : {}),
+    };
+
     return {
       ...room,
-      ceiling_height_ft: space.ceilingFt ?? room.ceiling_height_ft,
+      ...wallFields,
+      ceiling_height_ft: space.ceilingFt != null
+        ? Math.round(space.ceilingFt * 100) / 100
+        : /\bSTAIR/i.test(room.name)
+          ? null
+          : room.ceiling_height_ft,
+      ...(fullyResolved
+        ? {
+            unresolved: false,
+            reason: null,
+            ...(room.room_position ? { room_position: { ...room.room_position, unresolved: false, reason: null } } : {}),
+          }
+        : {}),
       wall_check: {
-        status: reasons.length ? "review" : "measured",
+        status: wallMeasured ? "measured" : "review",
         measured, ai,
-        reason: reasons.length ? reasons.join("; ") : null,
+        reason: allReasons.length ? allReasons.join("; ") : null,
         ...(space.walls?.unsized ? { incomplete: true } : {}),
-        marks: space.walls?.marks ?? [],
+        marks: twice ? [] : marks,
       },
     };
   });

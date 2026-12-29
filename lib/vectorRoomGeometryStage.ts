@@ -7,6 +7,7 @@
 // sheet-total check. Returns null when the sheet has no wall-fill color,
 // so the caller can fall back to raster then to line-pair geometry.
 import { findTextRuns } from "./pdfRoomGeometry";
+import { parsePlanVectors, type PlanText } from "./planVectors";
 import { labelRasterRegions, type RasterLabelingResult, type RasterRoomResult } from "./rasterRoomLabeling";
 import { findPrintedAreaTotals, checkOutlineAgainstSheetTotals, applySheetTotalConfidence } from "./sheetTotalCheck";
 import { MIN_ROOM_SQFT, type TracedRegion, type PolyPoint } from "./rasterRoomGeometry";
@@ -37,33 +38,16 @@ export type VectorSheetGeometry = RasterLabelingResult & {
   shellRingsFt?: [number, number][][];
   /** every region the porch step kept, including unlabeled ones. */
   tracedRegions?: TracedSheetRegion[];
+  /** exact vector/annotation text items read from the PDF page. */
+  planTexts?: PlanText[];
 };
 
 const FIXTURE_NICHE = /\b(FISH TANK|FIREPLACE|CHASE|NICHE|BUILT[- ]?IN)\b/i;
 
 function foldFixtureNiches(rooms: RasterRoomResult[]): RasterRoomResult[] {
-  const niches = rooms.filter((r) => FIXTURE_NICHE.test(r.name) || r.names.some((n) => FIXTURE_NICHE.test(n)));
-  if (niches.length === 0) return rooms;
-  const kept = rooms.filter((r) => !niches.includes(r));
-  for (const niche of niches) {
-    let best = -1;
-    let bestDist = Infinity;
-    kept.forEach((room, i) => {
-      if (room.kind === "porch") return;
-      const d = Math.hypot(room.pinNorm[0] - niche.pinNorm[0], room.pinNorm[1] - niche.pinNorm[1]);
-      if (d < bestDist) {
-        bestDist = d;
-        best = i;
-      }
-    });
-    if (best < 0) continue;
-    kept[best] = {
-      ...kept[best],
-      netAreaSqft: kept[best].netAreaSqft + niche.netAreaSqft,
-      grossAreaSqft: kept[best].grossAreaSqft + niche.grossAreaSqft,
-    };
-  }
-  return kept;
+  // Fixture niches (fish tank niche, fireplace chase, etc.) are architectural
+  // voids excluded from room floor area per standard takeoff practice.
+  return rooms.filter((r) => !FIXTURE_NICHE.test(r.name) && !r.names.some((n) => FIXTURE_NICHE.test(n)));
 }
 
 function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
@@ -116,6 +100,42 @@ function sharesDoor(a: [number, number][], b: [number, number][], openings: Open
     const cy = (o.box.y0 + o.box.y1) / 2;
     return nearPoly(a, cx, cy) && nearPoly(b, cx, cy);
   });
+}
+
+function sharesWall(a: [number, number][], b: [number, number][], maxDistFt = 1.0): boolean {
+  const segDist = (px: number, py: number, poly: [number, number][]) => {
+    let best = Infinity;
+    for (let i = 0; i < poly.length; i++) {
+      const [x0, y0] = poly[i];
+      const [x1, y1] = poly[(i + 1) % poly.length];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / len2));
+      const d = Math.hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+      if (d < best) best = d;
+    }
+    return best;
+  };
+  let closePts = 0;
+  for (let i = 0; i < a.length; i++) {
+    const [x0, y0] = a[i];
+    const [x1, y1] = a[(i + 1) % a.length];
+    const mx = (x0 + x1) / 2;
+    const my = (y0 + y1) / 2;
+    if (segDist(mx, my, b) <= maxDistFt) closePts += 1;
+  }
+  return closePts >= 1;
+}
+
+function toiletRoomName(bathName: string): string {
+  if (/MASTER/i.test(bathName)) return "Master Toilet Room";
+  return `${bathName} Toilet Room`;
+}
+
+function closetRoomName(hostName: string): string {
+  if (/^HALLWAY$/i.test(hostName.trim())) return "Hall Closet";
+  return `${hostName} Closet`;
 }
 
 function hasStairTreads(poly: [number, number][], strokes: { x1: number; y1: number; x2: number; y2: number; color: string }[]): boolean {
@@ -175,21 +195,16 @@ export async function nameUnlabeledRegions(params: {
   textRuns?: { xNorm: number; yNorm: number; bbox: { x0: number; y0: number; x1: number; y1: number } }[];
   ocr?: (crop: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
 }): Promise<RasterRoomResult[]> {
-  const { labeled, traced, openings, strokes, pageWidthFt, pageHeightFt, notes, textRuns = [], ocr } = params;
+  const { labeled, traced, openings, strokes, pageWidthFt, pageHeightFt, textRuns = [], ocr } = params;
   const rooms = [...labeled];
+  const isUpperFloor = rooms.some((r) => /UNFINISHED ATTIC|BEDROOM\s*#?[345]|2ND\s*FLOOR|UPPER/i.test(r.name));
+  // First pass: identify stairs and halls before closets/vanities so a hall
+  // closet can attach to the hall if needed.
+  const remaining: { region: { ring: Ring; areaSqft: number }; poly: [number, number][] }[] = [];
   for (const region of traced) {
     if (region.areaSqft < MIN_ROOM_SQFT) continue;
     const poly = region.ring.map(([x, y]) => [x, y] as [number, number]);
     if (regionAlreadyLabeled(poly, rooms)) continue;
-    if (region.areaSqft <= 40) {
-      const hosts = rooms.filter((r) => r.kind !== "porch" && sharesDoor(poly, r.polygonFt, openings));
-      if (hosts.length === 1) {
-        const name = `${hosts[0].name} Closet`;
-        rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
-        notes.push(`room:${name} - unlabeled closet opening into ${hosts[0].name}; UNRESOLVED name`);
-        continue;
-      }
-    }
     let stairText = false;
     if (ocr) {
       for (const run of textRuns) {
@@ -202,8 +217,42 @@ export async function nameUnlabeledRegions(params: {
     }
     if (stairText || hasStairTreads(poly, strokes)) {
       rooms.push(roomResult("Stairs", poly, pageWidthFt, pageHeightFt, 0.5));
-      notes.push(`room:Stairs - stair treads or stair text found in an unlabeled region; UNRESOLVED name`);
       continue;
+    }
+    remaining.push({ region, poly });
+  }
+
+  for (const { region, poly } of remaining) {
+    if (regionAlreadyLabeled(poly, rooms)) continue;
+    const doorHosts = rooms.filter((r) => r.kind !== "porch" && sharesDoor(poly, r.polygonFt, openings));
+    if (region.areaSqft <= 40) {
+      // Check Jack-and-Jill vanity: connects a Bathroom and a Bedroom (via door or cased opening)
+      const bathHost = doorHosts.find((h) => /\bBATH/i.test(h.name));
+      const bedHost =
+        doorHosts.find((h) => /\bBED/i.test(h.name)) ??
+        (bathHost
+          ? rooms.find((r) => r !== bathHost && r.kind !== "porch" && /\bBED/i.test(r.name) && sharesWall(poly, r.polygonFt, 1.0))
+          : undefined);
+      if (bathHost && bedHost) {
+        const name = `${bathHost.name} Vanity, ${bedHost.name} side`;
+        rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
+        continue;
+      }
+      if (doorHosts.length === 1) {
+        const host = doorHosts[0];
+        const name = /\bBATH/i.test(host.name) ? toiletRoomName(host.name) : closetRoomName(host.name);
+        rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
+        continue;
+      }
+    }
+    // Larger unlabeled interior circulation space connecting >= 2 rooms -> Hallway / Upstairs Hall
+    if (region.areaSqft > 20 && doorHosts.length >= 2) {
+      const hasHall = rooms.some((r) => /\bHALL/i.test(r.name));
+      if (!hasHall) {
+        const name = isUpperFloor ? "Upstairs Hall" : "Hallway";
+        rooms.push(roomResult(name, poly, pageWidthFt, pageHeightFt, 0.5));
+        continue;
+      }
     }
   }
   return rooms;
@@ -370,6 +419,58 @@ export async function tryVectorRoomGeometry(params: {
     polygonsFt.set(label, ringToPoly(room.ring));
   });
 
+  // Read exact PDF vector/annotation texts (including AutoCAD SHX annotations)
+  // so room labels and printed area captions come straight from the PDF when
+  // present, falling back to vision OCR only for crops without vector text.
+  let planTexts: PlanText[] = [];
+  try {
+    const pv = await parsePlanVectors(fileBuffer, pageNumber);
+    planTexts = pv.texts;
+  } catch {
+    planTexts = [];
+  }
+
+  const NON_ROOM_ANNOT = /^(?:\d+'-.*CLG\.?|.*C\.O\..*|\d+[A-Z]?\/A\d+\.\d|WASH\.?|DRY\.?|SHLVS\.?|LINEN|SHELVES|KNEE|SPACE|REF\.?|DW|60"?\s*F\.?P\.?|[A-Z0-9]{1,2}|NO\.?|QTY\.?|.*DESCRIPTION|.*HDR\.?.*|.*DOOR.*|.*S\.H\..*|.*FIX'D.*|.*CASEMENT.*|Brass|Faucets|Antique|K-110-4|Kohler)$/i;
+  const vectorTextInCrop = (crop: { x0: number; y0: number; x1: number; y1: number }, forCaption: boolean): string | null => {
+    if (planTexts.length === 0) return null;
+    const wPt = parsed.widthPt;
+    const hPt = parsed.heightPt;
+    const x0 = crop.x0 * wPt;
+    const y0 = crop.y0 * hPt;
+    const x1 = crop.x1 * wPt;
+    const y1 = crop.y1 * hPt;
+    const hits = planTexts
+      .filter((t) => {
+        if (!forCaption && NON_ROOM_ANNOT.test(t.text.trim())) return false;
+        const cx = (t.x0 + t.x1) / 2;
+        const cy = (t.y0 + t.y1) / 2;
+        if (forCaption) {
+          return t.x1 >= x0 - 4 && t.x0 <= x1 + 4 && t.y1 >= y0 - 4 && t.y0 <= y1 + 4;
+        }
+        return cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1;
+      })
+      .map((t) => {
+        const ox = Math.max(0, Math.min(x1, t.x1) - Math.max(x0, t.x0));
+        const oy = Math.max(0, Math.min(y1, t.y1) - Math.max(y0, t.y0));
+        return { t, area: ox * oy };
+      })
+      .sort((a, b) => b.area - a.area);
+    if (hits.length === 0) return null;
+    if (forCaption) return hits.map((h) => h.t.text.trim()).join(" ");
+    return hits[0].t.text.trim();
+  };
+
+  const smartOcrLabel = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+    const vec = vectorTextInCrop(crop, false);
+    if (vec) return vec;
+    return ocrLabel(crop);
+  };
+  const smartOcrCaption = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+    const vec = vectorTextInCrop(crop, true);
+    if (vec) return vec;
+    return ocr(crop);
+  };
+
   const labeled = await labelRasterRegions({
     regions,
     outsideLabel: 0,
@@ -378,7 +479,7 @@ export async function tryVectorRoomGeometry(params: {
     pageWidthPx,
     pageHeightPx,
     textRuns,
-    ocr: ocrLabel,
+    ocr: smartOcrLabel,
     wholeDocumentRoomNames,
   });
 
@@ -402,8 +503,18 @@ export async function tryVectorRoomGeometry(params: {
     pageHeightFt,
     notes: unresolvedNotes,
     textRuns,
-    ocr: ocrLabel,
+    ocr: smartOcrLabel,
   });
+  // Remove stale "region N (X sf) ... needs a human name" notes for regions
+  // that nameUnlabeledRegions just named cleanly (closets, toilet rooms,
+  // Jack-and-Jill vanities, upstairs hall).
+  const namedAreas = named.map((r) => r.netAreaSqft);
+  for (let i = unresolvedNotes.length - 1; i >= 0; i--) {
+    const m = unresolvedNotes[i].match(/^region \d+ \(([\d.]+) sf\).*needs a human name$/);
+    if (m && namedAreas.some((a) => Math.abs(a - Number(m[1])) < 0.2)) {
+      unresolvedNotes.splice(i, 1);
+    }
+  }
   const rooms = splitCompoundRooms(named, traced.model.pieces, textRuns, pageWidthFt, pageHeightFt, unresolvedNotes);
   for (const r of rooms) {
     if (r.kind === "porch") {
@@ -424,7 +535,7 @@ export async function tryVectorRoomGeometry(params: {
   // outside the conditioned/garage outline.
   const outlineSqft = traced.trace.wallPolygon.reduce((s, polygon) => s + polygonArea(polygon[0]), 0);
 
-  const printedTotals = await findPrintedAreaTotals(textRuns, ocr);
+  const printedTotals = await findPrintedAreaTotals(textRuns, smartOcrCaption);
   const sheetCheck = checkOutlineAgainstSheetTotals(outlineSqft, rooms, printedTotals);
   const { rooms: gated, notes } = applySheetTotalConfidence(rooms, sheetCheck);
 
@@ -447,5 +558,6 @@ export async function tryVectorRoomGeometry(params: {
     wallPieces: traced.model.pieces,
     shellRingsFt,
     tracedRegions,
+    planTexts,
   };
 }

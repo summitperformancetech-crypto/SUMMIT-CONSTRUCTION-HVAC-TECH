@@ -1338,7 +1338,7 @@ export const ManualJWorkflow = forwardRef<
           // vaulted or dropped ceiling is exactly the kind of per-room
           // exception a tech is likely to have hand-corrected.
           const hasCeilingHeightFill =
-            extractedEnvelope.ceiling_height_ft != null &&
+            (extractedRoom.ceiling_height_ft != null || extractedEnvelope.ceiling_height_ft != null) &&
             target != null &&
             target.ceiling_height_ft == null;
 

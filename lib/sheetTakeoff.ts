@@ -17,6 +17,7 @@ import {
   type TraceResult,
 } from "./exteriorWalls";
 import { parsePlanVectors, type PlanVectors, type Pt } from "./planVectors";
+import { extractSchedulesFromTexts } from "./scheduleFromVectors";
 import type { MeasuredSpace } from "./roomArea";
 import type { RasterRoomResult } from "./rasterRoomLabeling";
 import type { Opening } from "./vectorWallGeometry";
@@ -96,14 +97,17 @@ export async function spacesFromLabeledRooms(params: {
     pageWidthPt = 0, pageHeightPt = 0, fallbackReason = null, ocrCrop,
   } = params;
 
-  const schedule: OpeningSchedule = buildOpeningSchedule(extraction.window_schedule ?? [], extraction.door_schedule ?? []);
-  const marks = new Set(schedule.map((s) => s.mark));
   let plan: PlanVectors | null = null;
   try {
     plan = await parsePlanVectors(fileBuffer, pageNumber);
   } catch {
     plan = null;
   }
+  const vecSched = plan ? extractSchedulesFromTexts(plan.texts) : { windows: [], doors: [] };
+  if (vecSched.windows.length > 0) extraction.window_schedule = vecSched.windows;
+  if (vecSched.doors.length > 0) extraction.door_schedule = vecSched.doors;
+  const schedule: OpeningSchedule = buildOpeningSchedule(extraction.window_schedule ?? [], extraction.door_schedule ?? []);
+  const marks = new Set(schedule.map((s) => s.mark));
   const fromPlan = plan ? tagsFromText(plan, marks) : { tags: [] as PlanTag[], high: [] as PlanTag[] };
   const planSizes = plan ? sizesOnPlan(plan) : { schedule: [] as OpeningSchedule, tags: [] as PlanTag[] };
   const tags = [...fromPlan.tags, ...planSizes.tags];
@@ -147,7 +151,7 @@ export async function spacesFromLabeledRooms(params: {
     fitOpenings(wallsByIndex.rooms, wallsByIndex.openings, fullSchedule, tags, feetPerPoint, traced);
   }
 
-  return rooms.map((room, i) => {
+  const spaces: MeasuredSpace[] = rooms.map((room, i) => {
     const labels = room.names.length ? room.names : room.name ? [room.name] : [];
     const porch = room.kind === "porch";
     const namedUnheated = labels.some((l) => SPACE_WITHOUT_HEAT.test(l));
@@ -172,7 +176,7 @@ export async function spacesFromLabeledRooms(params: {
       walls: wallsByIndex?.rooms[i] ?? null,
       unheated,
       namedUnheated,
-      ceilingFt: room.kind === "porch" || !plan ? null : ceilingFromText(
+      ceilingFt: !plan ? null : ceilingFromText(
         plan.texts
           .filter((t) => {
             const x = ((t.x0 + t.x1) / 2) * feetPerPoint;
@@ -183,6 +187,51 @@ export async function spacesFromLabeledRooms(params: {
       ),
     };
   });
+
+  // Carry adjoining room ceiling height into unlabeled closets, toilet rooms,
+  // vanities, and halls that have no printed ceiling callout. Stairs stay null
+  // when no ceiling height is printed on the plan.
+  const nearPoly = (poly: [number, number][], x: number, y: number, tol = 1.0) => {
+    if (pointInPoly(x, y, poly)) return true;
+    for (let k = 0; k < poly.length; k++) {
+      const [x0, y0] = poly[k];
+      const [x1, y1] = poly[(k + 1) % poly.length];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len2));
+      if (Math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= tol) return true;
+    }
+    return false;
+  };
+  const sharesDoor = (a: [number, number][], b: [number, number][]) =>
+    openings.some((o) => {
+      const cx = (o.box.x0 + o.box.x1) / 2;
+      const cy = (o.box.y0 + o.box.y1) / 2;
+      return nearPoly(a, cx, cy, 0.9) && nearPoly(b, cx, cy, 0.9);
+    });
+  const sharesEdge = (a: [number, number][], b: [number, number][]) => {
+    for (let k = 0; k < a.length; k++) {
+      const [x0, y0] = a[k];
+      const [x1, y1] = a[(k + 1) % a.length];
+      if (nearPoly(b, (x0 + x1) / 2, (y0 + y1) / 2, 1.0)) return true;
+    }
+    return false;
+  };
+  for (const sp of spaces) {
+    if (sp.ceilingFt != null || /\bSTAIR/i.test(sp.name)) continue;
+    const doorNeighbors = spaces.filter((o) => o !== sp && o.ceilingFt != null && !o.unheated && sharesDoor(sp.polygonFt, o.polygonFt));
+    const edgeNeighbors =
+      doorNeighbors.length > 0
+        ? doorNeighbors
+        : spaces.filter((o) => o !== sp && o.ceilingFt != null && !o.unheated && sharesEdge(sp.polygonFt, o.polygonFt));
+    if (edgeNeighbors.length > 0) {
+      // Pick the most common (or minimum flat) ceiling height among adjoining conditioned rooms
+      sp.ceilingFt = Math.min(...edgeNeighbors.map((n) => n.ceilingFt!));
+    }
+  }
+
+  return spaces;
 }
 
 export function spacesFromGeometryRooms(
@@ -261,13 +310,6 @@ export function foldFixtureNicheRooms(extraction: DrawingExtraction): DrawingExt
   const niches = extraction.rooms.filter((r) => FIXTURE_NICHE.test(r.name) || FIXTURE_NICHE.test(r.room_label_text ?? ""));
   if (niches.length === 0) return extraction;
   const rooms = extraction.rooms.filter((r) => !niches.includes(r)).map((r) => ({ ...r }));
-  for (const niche of niches) {
-    const parent = rooms.find((r) => r.source_sheet === niche.source_sheet && !FIXTURE_NICHE.test(r.name)) ?? rooms[0];
-    if (!parent) continue;
-    const add = niche.net_area_sqft ?? niche.floor_area_sqft ?? 0;
-    if (add > 0 && parent.net_area_sqft != null) parent.net_area_sqft += add;
-    if (add > 0 && parent.floor_area_sqft != null) parent.floor_area_sqft += add;
-  }
   return { ...extraction, rooms };
 }
 
@@ -322,8 +364,25 @@ export function settleMeasuredTakeoff(params: {
           ? computeFloorStacking(stackingSheets)
           : ({ status: "ask" } as const);
 
+  // Surface plan-vs-schedule opening width discrepancies (e.g. Door 3 drawn 5'-0" vs 6'-0" schedule)
+  // on the schedule rows themselves so they appear once as human confirmation items.
+  const doorSched = (extraction.door_schedule ?? []).map((d) => ({ ...d }));
+  for (const r of withWalls) {
+    const reason = r.wall_check?.reason ?? "";
+    const m = reason.match(/tagged (\w+), but the schedule says ([^.]+)\. Used the width drawn/);
+    if (m) {
+      const mark = m[1].toUpperCase();
+      const row = doorSched.find((d) => d.mark.toUpperCase() === mark);
+      if (row && !row.unresolved) {
+        row.unresolved = true;
+        row.reason = `schedule says ${m[2]}, but plan opening is drawn narrower (${reason.split(":")[0].trim()}); used drawn width — confirm before pricing`;
+      }
+    }
+  }
+
   return {
     ...extraction,
+    door_schedule: doorSched.length > 0 ? doorSched : extraction.door_schedule,
     rooms: withWalls,
     floors_check: floorsCheck,
   };

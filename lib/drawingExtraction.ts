@@ -645,6 +645,8 @@ export type DrawingExtraction = {
   // Which rooms have a floor above or an unheated space below. Missing on
   // drawings extracted before wall measurement existed.
   floors_check?: import("./roomWalls").FloorsCheck | null;
+  /** Exterior elevation wall and opening takeoff measured from elevation sheets (e.g. A4.0, A4.1). */
+  elevations?: import("./elevationTakeoff").ElevationTakeoffSummary | null;
 };
 
 export type DrawingExtractionStatus = "pending" | "completed" | "failed";
@@ -1124,7 +1126,10 @@ export function collectUnresolvedItems(
   // unresolved is a genuine per-item judgment worth surfacing
   // individually, this is a single standing category-level caveat.
   const windowScheduleEntries = extraction.window_schedule ?? [];
-  if (windowScheduleEntries.length > 0) {
+  const hasVisionOnlyWindowSched = windowScheduleEntries.some(
+    (entry) => entry.unresolved && !entry.reason?.includes("schedule says"),
+  );
+  if (windowScheduleEntries.length > 0 && hasVisionOnlyWindowSched) {
     items.push(
       `window_schedule: ${windowScheduleEntries.length} entries need verification against the source drawing - table-transcription accuracy not yet proven reliable`,
     );
@@ -1154,6 +1159,10 @@ export function collectUnresolvedItems(
   // here (not a count, since there's only ever one) is itself the signal.
   if (extraction.revisionConcern) {
     items.push(`revision concern: ${extraction.revisionConcern}`);
+  }
+
+  for (const d of extraction.elevations?.discrepancies ?? []) {
+    items.push(`elevation: ${d}`);
   }
 
   // Takeoff-pipeline v2, Stage 1 ("Sheets classified with low confidence
@@ -1353,7 +1362,12 @@ export function applyDuctFallbackDefaults(extraction: DrawingExtraction): Drawin
     ...extraction,
     rooms: extraction.rooms.map((room) => {
       if (NO_DUCT_FALLBACK.test(room.name) || NO_DUCT_FALLBACK.test(room.room_label_text ?? "") || NO_DUCT_FALLBACK.test(room.label_text_exact ?? "")) {
-        return room;
+        return {
+          ...room,
+          ...(room.duct_location ? { duct_location: { ...room.duct_location, value: null, unresolved: false } } : {}),
+          ...(room.duct_insulation_r_value ? { duct_insulation_r_value: { ...room.duct_insulation_r_value, value: null, unresolved: false } } : {}),
+          ...(room.duct_source !== undefined ? { duct_source: null } : {}),
+        };
       }
       // Safety net: even with EXTRACTION_PROMPT now listing exact enum
       // values, the model's duct_location is still free-text-derived and

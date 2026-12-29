@@ -424,6 +424,7 @@ export async function measureFloorPlanSheet(params: {
         pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
         pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
         shellRingsFt: vector?.shellRingsFt,
+        planTexts: vector?.planTexts,
         result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
       });
     }

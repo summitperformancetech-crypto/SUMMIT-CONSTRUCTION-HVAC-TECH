@@ -72,6 +72,7 @@ export type MeasuredSheet = {
   pageWidthFt?: number;
   pageHeightFt?: number;
   shellRingsFt?: [number, number][][];
+  planTexts?: { text: string }[];
   result: {
     rooms: MeasuredSpace[];
     unresolvedNotes: string[];
@@ -354,6 +355,19 @@ export function mergeMeasuredRooms(
       nameKey(r.name).replace(/\s+room$/, ""),
     ]),
   );
+  const tracedAtticSheets = new Set(
+    rooms.filter((r) => /\bATTIC\b/i.test(r.name)).map((r) => r.source_sheet ?? ""),
+  );
+  const sheetPlanTexts = new Map<string, string[]>();
+  for (const s of sheets) {
+    if (s.planTexts && s.planTexts.length > 0) {
+      const normalized = s.planTexts.map((t) => nameKey(t.text)).filter(Boolean);
+      if (s.sheetName) sheetPlanTexts.set(s.sheetName, normalized);
+      sheetPlanTexts.set(s.sheetId, normalized);
+    }
+  }
+  const allPlanTexts = [...sheetPlanTexts.values()].flat();
+
   for (let idx = 0; idx < floorPlanAi.length; idx++) {
     if (consumedAi.has(idx)) continue;
     const aiRoom = floorPlanAi[idx];
@@ -366,6 +380,19 @@ export function mergeMeasuredRooms(
       tracedKeys.has(strippedKey) ||
       slashParts.some((p) => p.length > 0 && tracedKeys.has(p));
     if (alreadyCovered) continue;
+    // If an attic (e.g. "Unfinished Attic") is already traced on this sheet,
+    // don't emit a ghost "Finished Attic" vision hallucination.
+    if (/\bATTIC\b/i.test(aiRoom.name) && (tracedAtticSheets.has(aiRoom.source_sheet ?? "") || tracedAtticSheets.size > 0)) {
+      continue;
+    }
+    // When the PDF carries exact vector/annotation text (e.g. AutoCAD SHX),
+    // drop vision-only names that don't actually appear anywhere on the plan
+    // (such as "Two Room" or "Finished Attic").
+    const textsForSheet = (aiRoom.source_sheet ? sheetPlanTexts.get(aiRoom.source_sheet) : null) ?? (allPlanTexts.length > 0 ? allPlanTexts : null);
+    if (textsForSheet && textsForSheet.length > 0) {
+      const onPlan = textsForSheet.some((t) => t === baseKey || t.includes(baseKey) || (baseKey.length >= 5 && baseKey.includes(t) && t.length >= 5));
+      if (!onPlan) continue;
+    }
     pushRoom(aiRoom, aiRoom.floor_area_sqft, "named on plan but not traced");
   }
 

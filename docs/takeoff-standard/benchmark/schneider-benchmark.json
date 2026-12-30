@@ -1,0 +1,32 @@
+{
+  "plan_set": "schneider-22-13-construction-set.pdf",
+  "status": "AI-measured on 2026-12-27. NOT verified by hand. Not a golden set.",
+  "how_to_use": "If the engine gets a different number, find out which one is right. Never tune code to match this file.",
+  "scale": "1/4 in = 1 ft, 18 points per foot",
+  "independent_checks": {
+    "overall_size_ft": { "measured": [85.00, 58.83], "printed": "85'-0\" x 58'-10\"" },
+    "conditioned_slab_sf": { "measured": 2341, "printed": 2350 },
+    "window_tags": { "measured": 32, "schedule": 32 },
+    "door_tags": { "measured": 30, "schedule": 30 }
+  },
+  "quantities": {
+    "roof": { "planes": 37, "flat_sf": 3917, "surface_sf": 4701, "ridge_lf": 151, "hip_lf": 132, "valley_lf": 234, "rake_lf": 263, "eave_lf": 264, "drip_edge_lf": 528 },
+    "framing": { "rafters": 441, "joists_a6_0": 232, "joists_a6_1": 95, "wall_lf": 854, "studs": 1027, "board_feet": 23485, "sheathing_sf": 4890, "sheathing_sheets": 168 },
+    "drywall": { "gross_wall_sf": 11489, "openings_sf": 2638, "net_wall_sf": 8851, "ceiling_sf": 2763, "total_board_sf": 12332, "sheets_4x12": 285 },
+    "insulation": { "r13_net_sf": 2669, "r13_by_elevation_sf": { "front": 582, "right": 509, "left": 725, "rear": 665, "house_to_garage": 187 }, "attic_wall_sf": 198, "r19_net_sf": 2166 },
+    "air_sealing": { "window_lf": 473, "door_lf": 136, "threshold_lf": 27, "sill_plate_lf": 213, "bottom_plate_2nd_lf": 135, "top_plate_lf": 374, "top_plate_to_drywall_lf": 838, "band_lf": 138, "band_sf": 145, "ganged_studs_lf": 2064, "headers_lf": 241, "recessed_lights_under_attic": 32, "bath_fans": 5, "boxes_in_outside_walls": 27 },
+    "exterior": { "stone_net_sf": { "front": 701, "right": 122, "left": 213, "rear": 193, "total": 1230 }, "siding_net_sf": { "front": 238, "right": 384, "left": 594, "rear": 552, "total": 1767 } },
+    "electrical": { "standard_outlets": 60, "all_outlets": 66, "switches": 65, "recessed": 49, "lights_and_fans": 85, "exhaust_fans": 5, "smoke_co": 10, "data": 5 },
+    "plumbing": { "fixtures_and_appliances": 19, "hose_bibs": 3, "gas_stubs": 2 },
+    "hvac": { "net_conditioned_sf": 2862, "volume_cf": 28273 }
+  },
+  "known_rounding": "4,701 sf x 1.15 = 54.06 squares. The sample packet prints 54. The engine rounds orders UP, so it prints 55. Rounding up is the standard.",
+  "must_be_unresolved_without_a_user_decision": [
+    "Living room ceiling: A3.0 and A8.0 print 12 ft, A6.0 prints 10 ft",
+    "Window D: tagged on two floors, scheduled once",
+    "Roof material: elevations show shingles, wall section says standing-seam metal",
+    "Siding profile: elevations show board-and-batten, wall section says 6 in lap",
+    "Roof pitch text '6\\:12': the text layer dropped the fraction",
+    "Rim band insulation: not on the plans"
+  ]
+}

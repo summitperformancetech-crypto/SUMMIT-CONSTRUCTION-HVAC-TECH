@@ -40,9 +40,25 @@
 //   the sheet-title text run).
 //
 //   RESULT (build 3, Schneider A3.0): 17 of ~18 rooms come back with a
-//   correct polygon AND a correct name - all clean solo rooms plus the
-//   central open-plan space split into Kitchen / Pantry / Mud Room /
-//   Hallway / Foyer. Names all correct incl. "BEDROOM #2" / "BATHROOM
+//   correct NAME. CORRECTION (2026-12-27, FIX-ROOM-TAKEOFF workstream):
+//   "correct polygon" above overstated what was actually checked at the
+//   time - this was a names-only verification (each region's label
+//   OCR'd correctly); no one had yet compared a single polygon's AREA
+//   against hand-measured ground truth. When that comparison was
+//   finally done (golden-rooms.json, a real hand-measured ground truth
+//   for this same sheet), this module's own double-line-pair wall
+//   detection turned out to be architecturally wrong for this sheet:
+//   walls here are solid gray FILL, not a stroke pair, and 2 aggregate
+//   "rooms" undercounted real heating load by 37%. The actual
+//   area-verified geometry now lives in lib/rasterRoomGeometry.ts (the
+//   primary path in production - see app/api/drawings/extract/route.ts),
+//   which passes a real per-room area check against golden data on two
+//   real sheets (rasterRoomGeometry.realSheet.test.mts). This module
+//   remains the fallback for a sheet with no solid wall-fill tone - see
+//   lib/rasterRoomGeometryStage.ts's own comment - and nothing below
+//   this correction should be read as a verified area claim; it was
+//   never checked against anything but room names.
+//   Names all correct incl. "BEDROOM #2" / "BATHROOM
 //   #2" (the whole-sheet extraction stored "Bedroom 3" / "Bathroom 3").
 //   Only "STAIRS" is missed (open to the hallway, its label run OCRs
 //   empty) - a tech nudge adds it.

@@ -1,4 +1,6 @@
-import { WALL_ORIENTATION_UNRESOLVED_REASON, type DrawingExtraction } from "@/lib/drawingExtraction";
+import { pendingFloorAreas } from "./roomArea";
+import { pendingFloors, pendingWalls } from "./roomWalls";
+import { WALL_ORIENTATION_UNRESOLVED_REASON, isDesignChoiceEnvelopeField, type DrawingExtraction } from "@/lib/drawingExtraction";
 
 export type FieldResolution = {
   id: string;
@@ -48,12 +50,20 @@ export function countUnresolvedFields(
   resolvedKeys: Set<string>,
   projectId: string,
 ): number {
-  let count = 0;
+  // Floor areas and walls the plan could not settle (lib/roomArea.ts,
+  // lib/roomWalls.ts), and which rooms have a floor above.
+  const answered = (id: string, field: string) => resolvedKeys.has(resolutionKey("drawings", id, field));
+  let count = pendingFloorAreas(drawings, answered).length + pendingWalls(drawings, answered).length + pendingFloors(drawings, answered).length;
   for (const drawing of drawings) {
     if (drawing.extraction_status !== "completed" || !drawing.extracted_data) continue;
 
     const envelope = drawing.extracted_data.building_envelope;
     (Object.keys(envelope) as (keyof typeof envelope)[]).forEach((key) => {
+      // Duct insulation spec, minimum duct diameter and equipment location
+      // are design choices, confirmed at Manual D (stage 11) and Equipment
+      // (stage 12) - never Field Review items, even when an older stored
+      // extraction has them flagged.
+      if (isDesignChoiceEnvelopeField(key)) return;
       if (envelope[key]?.unresolved && !resolvedKeys.has(resolutionKey("projects", projectId, key))) {
         count += 1;
       }
@@ -66,20 +76,10 @@ export function countUnresolvedFields(
       ) {
         count += 1;
       }
-      if (
-        room.duct_location?.unresolved &&
-        !resolvedKeys.has(resolutionKey("drawings", drawing.id, `room[${index}].duct_location`))
-      ) {
-        count += 1;
-      }
-      if (
-        room.duct_insulation_r_value?.unresolved &&
-        !resolvedKeys.has(
-          resolutionKey("drawings", drawing.id, `room[${index}].duct_insulation_r_value`),
-        )
-      ) {
-        count += 1;
-      }
+      // Per-room duct_location / duct_insulation_r_value are deliberately
+      // NOT counted: duct location and insulation are a project-level
+      // design input confirmed once in Rooms & Envelope (stage 7), not a
+      // drawing-extraction item for Field Review (stage 6).
     });
   }
   return count;
@@ -100,7 +100,46 @@ export function countUnresolvedFields(
 // rule applyExtractedData uses, or the two could disagree about which
 // extracted room a given rooms-table row corresponds to.
 export function normalizeRoomNameForMatch(name: string): string {
+  return name
+    .replace(/#/g, "")
+    .replace(/\b(?:\d+(?:st|nd|rd|th)|first|second|third|upper|lower|main)\s*(?:floor|fl|level)\b/gi, "")
+    .replace(/\b(?:upper|lower)\b/gi, "")
+    .replace(/\bfloor\s*\d+\b/gi, "")
+    .replace(/[()[\],]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/** Formatting-only normalization that keeps the floor qualifier. */
+export function exactRoomNameForMatch(name: string): string {
   return name.replace(/#/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function hasFloorQualifier(name: string): boolean {
+  return exactRoomNameForMatch(name).replace(/[()[\],]/g, " ").replace(/\s+/g, " ").trim() !== normalizeRoomNameForMatch(name);
+}
+
+/** Two rooms can share a loose key ("Stairs (1st Floor)" and
+ *  "Stairs (2nd Floor)" both normalize to "stairs"). A unique exact name
+ *  match (ignoring case, "#" and spacing) identifies the room; otherwise
+ *  the rooms remain ambiguous. */
+export function matchRoomByName<T extends { name: string }>(
+  name: string | null | undefined,
+  rooms: readonly T[],
+): { key: string; matchCount: number; target: T | undefined } {
+  const key = name ? normalizeRoomNameForMatch(name) : "";
+  const candidates = key ? rooms.filter((r) => normalizeRoomNameForMatch(r.name) === key) : [];
+  if (candidates.length > 1 && name) {
+    const exactName = exactRoomNameForMatch(name);
+    const exact = candidates.filter((r) => exactRoomNameForMatch(r.name) === exactName);
+    if (exact.length === 1) return { key, matchCount: 1, target: exact[0] };
+  }
+  return {
+    key,
+    matchCount: candidates.length,
+    target: candidates.length === 1 ? candidates[0] : undefined,
+  };
 }
 
 // Gates BuildingOrientationSection's "Save & Auto-Fill Walls" transform,
@@ -130,10 +169,26 @@ export function roomHasUnresolvedWallOrientation(
   resolvedKeys: Set<string>,
 ): boolean {
   const key = normalizeRoomNameForMatch(roomName);
+  const exactName = exactRoomNameForMatch(roomName);
   for (const drawing of drawings) {
     if (drawing.extraction_status !== "completed" || !drawing.extracted_data) continue;
-    for (const [index, room] of drawing.extracted_data.rooms.entries()) {
-      if (normalizeRoomNameForMatch(room.name) !== key) continue;
+    const candidates = drawing.extracted_data.rooms
+      .map((room, index) => ({ room, index }))
+      .filter(({ room }) => normalizeRoomNameForMatch(room.name) === key);
+    const hasExact = candidates.some(({ room }) => exactRoomNameForMatch(room.name) === exactName);
+    for (const { room, index } of candidates) {
+      // Same rule as Re-Apply: when several rooms share a loose name, the
+      // exact name identifies this floor's room. A generic name without a
+      // floor could still refer to it, so that one continues to block.
+      if (
+        candidates.length > 1 &&
+        hasExact &&
+        hasFloorQualifier(roomName) &&
+        hasFloorQualifier(room.name) &&
+        exactRoomNameForMatch(room.name) !== exactName
+      ) {
+        continue;
+      }
       if (!room.unresolved || !room.reason?.includes(WALL_ORIENTATION_UNRESOLVED_REASON)) continue;
       if (!resolvedKeys.has(resolutionKey("drawings", drawing.id, `room[${index}]`))) {
         return true;
@@ -141,4 +196,31 @@ export function roomHasUnresolvedWallOrientation(
     }
   }
   return false;
+}
+
+export type FieldResolutionInsert = Omit<FieldResolution, "id" | "resolved_at">;
+
+/** One record shape for both the individual badges and bulk acceptance. */
+export function buildFieldResolutionInsert(args: {
+  projectId: string;
+  tableName: string;
+  recordId: string;
+  fieldName: string;
+  aiExtractedValue: string | null;
+  finalValue: string | null;
+  type: "accepted" | "overridden";
+  overrideReason: string;
+  userId: string;
+}): FieldResolutionInsert {
+  return {
+    project_id: args.projectId,
+    table_name: args.tableName,
+    record_id: args.recordId,
+    field_name: args.fieldName,
+    ai_extracted_value: args.aiExtractedValue,
+    final_value: args.type === "accepted" ? args.aiExtractedValue : args.finalValue,
+    resolution_type: args.type,
+    override_reason: args.type === "overridden" ? args.overrideReason.trim() : null,
+    resolved_by: args.userId,
+  };
 }

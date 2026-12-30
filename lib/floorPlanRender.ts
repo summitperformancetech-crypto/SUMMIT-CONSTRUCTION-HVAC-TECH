@@ -168,9 +168,18 @@ export async function openPdfPageCropRenderer(
         const clipY1 = Math.min(viewportHeight, (bboxNorm.y1 + pad) * viewportHeight);
         const clipWidth = Math.max(1, clipX1 - clipX0);
         const clipHeight = Math.max(1, clipY1 - clipY0);
+        // captureBeyondViewport: false - Puppeteer's default (true) briefly
+        // resizes the page for a clipped capture, which makes Chrome's PDF
+        // viewer throw away its painted tiles and repaint. Diagnosed
+        // 2026-12-27 on Schneider A3.0: the SAME crop alternated between
+        // drawn and solid gray (sd 48 -> 0 -> 0 -> 48 -> 0) at every zoom
+        // and any wait, so most room-label crops OCR'd as blank and rooms
+        // went unnamed in the live test. Every clip here is already inside
+        // the viewport, so nothing beyond it is ever needed.
         const screenshotBase64 = await page.screenshot({
           encoding: "base64",
           clip: { x: clipX0, y: clipY0, width: clipWidth, height: clipHeight },
+          captureBeyondViewport: false,
         });
         return `data:image/png;base64,${screenshotBase64}`;
       });
@@ -183,6 +192,18 @@ export async function openPdfPageCropRenderer(
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     },
   };
+}
+
+// Vertical dimension strings are printed turned on their side, and OCR
+// reads sideways text as junk ("R / ' / - / Ø" on Schneider A3.0,
+// 2026-12-28). Turning the crop upright first lets it read. Architectural
+// convention reads vertical dimensions from the right, so the text runs
+// bottom to top and a quarter turn clockwise makes it level.
+export async function rotatePngDataUri(pngDataUri: string, degrees: 90 | 180 | 270): Promise<string> {
+  const { default: sharp } = await import("sharp");
+  const input = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
+  const out = await sharp(input).rotate(degrees).png().toBuffer();
+  return `data:image/png;base64,${out.toString("base64")}`;
 }
 
 export async function renderPdfPageCropToPngDataUri(
@@ -199,15 +220,15 @@ export async function renderPdfPageCropToPngDataUri(
   }
 }
 
-export async function renderPdfPageToPngDataUri(pdfBytes: Buffer, pageNumber: number): Promise<string> {
+export async function renderPdfPageToPngDataUri(pdfBytes: Buffer, pageNumber: number, dpi = PDF_VIEWER_DPI): Promise<string> {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pageIndex = pageNumber - 1;
   if (pageIndex < 0 || pageIndex >= pdfDoc.getPageCount()) {
     throw new Error(`Page ${pageNumber} does not exist in this PDF (it has ${pdfDoc.getPageCount()} pages).`);
   }
   const { width, height } = getEffectivePageSize(pdfDoc.getPage(pageIndex));
-  const viewportWidth = Math.min(Math.round((width / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
-  const viewportHeight = Math.min(Math.round((height / 72) * PDF_VIEWER_DPI), MAX_VIEWPORT_DIMENSION);
+  const viewportWidth = Math.min(Math.round((width / 72) * dpi), MAX_VIEWPORT_DIMENSION);
+  const viewportHeight = Math.min(Math.round((height / 72) * dpi), MAX_VIEWPORT_DIMENSION);
 
   const tmpDir = await mkdtemp(join(tmpdir(), "summit-floorplan-"));
   const tmpPdfPath = join(tmpDir, "drawing.pdf");

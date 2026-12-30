@@ -1,0 +1,7 @@
+pikepdf>=9
+pypdf>=5
+shapely>=2.0
+reportlab>=4.2
+pdfrw>=0.4
+pillow>=10
+pytest>=8

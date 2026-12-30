@@ -141,20 +141,40 @@ export function pageScaleFromArchitecturalScale(
 // numerator form (`1" = 1'-0"`) and the fraction form (`1/4" = 1'-0"`);
 // the RHS foot value can carry inches too (`1'-6"`) though every real
 // architectural scale in practice is a whole number of feet.
+const SCALE_VULGAR_FRACTIONS: Record<string, string> = {
+  "½": "1/2",
+  "¼": "1/4",
+  "¾": "3/4",
+  "⅛": "1/8",
+  "⅜": "3/8",
+  "⅝": "5/8",
+  "⅞": "7/8",
+  "⅓": "1/3",
+  "⅔": "2/3",
+};
+
 export function parseArchitecturalScaleText(
   text: string,
 ): { numeratorInches: number; denominatorFeet: number } | null {
-  const normalized = text.replace(/[′’']/g, "'").replace(/[″”]/g, '"');
+  const normalized = text
+    .replace(/[′’']/g, "'")
+    .replace(/[″”]/g, '"')
+    .replace(/[½¼¾⅛⅜⅝⅞⅓⅔]/g, (g) => ` ${SCALE_VULGAR_FRACTIONS[g]}`)
+    .replace(/\s+/g, " ")
+    .trim();
   const match = normalized.match(
-    /(\d+)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+)\s*'-?\s*(\d+)?\s*"?/,
+    // optional whole inches before a fraction: "1-1/2" = 1'-0"",
+    // "1 1/2" = 1'-0"", or "1½" = 1'-0"" -> 1.5 in; also supports decimals like "1.5" = 1'-0"".
+    /(?:(\d+)[\s-]+(?=\d+\s*\/))?(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)\s*"?)?/,
   );
   if (!match) return null;
-  const numeratorWhole = Number(match[1]);
-  const numeratorDenominator = match[2] ? Number(match[2]) : 1;
+  const leadingWhole = match[1] ? Number(match[1]) : 0;
+  const numeratorWhole = Number(match[2]);
+  const numeratorDenominator = match[3] ? Number(match[3]) : 1;
   if (numeratorDenominator === 0) return null;
-  const numeratorInches = numeratorWhole / numeratorDenominator;
-  const feet = Number(match[3]);
-  const extraInches = match[4] ? Number(match[4]) : 0;
+  const numeratorInches = leadingWhole + numeratorWhole / numeratorDenominator;
+  const feet = Number(match[4]);
+  const extraInches = match[5] ? Number(match[5]) : 0;
   const denominatorFeet = feet + extraInches / 12;
   if (numeratorInches <= 0 || denominatorFeet <= 0) return null;
   return { numeratorInches, denominatorFeet };

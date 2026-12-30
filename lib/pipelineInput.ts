@@ -15,6 +15,7 @@ import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "./fieldResolutio
 import type { DrawingExtraction } from "./drawingExtraction";
 import type { Compass8 } from "./constants/compass";
 import type { PipelineInput } from "./pipeline";
+import { WALL_COLUMN_NAMES } from "./roomWalls";
 
 export async function buildPipelineInput(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -27,7 +28,7 @@ export async function buildPipelineInput(
   const { data: proj } = await supabase
     .from("projects")
     .select(
-      "id, project_type, climate_confirmed, building_front_faces, hvac_system_configuration, finalized_at",
+      "id, project_type, climate_confirmed, building_front_faces, hvac_system_configuration, finalized_at, supply_duct_location, supply_duct_insulation_r_value, supply_duct_confirmed_at, attic_construction_type",
     )
     .eq("id", projectId)
     .maybeSingle<{
@@ -37,8 +38,30 @@ export async function buildPipelineInput(
       building_front_faces: Compass8 | null;
       hvac_system_configuration: string;
       finalized_at: string | null;
+      supply_duct_location: string | null;
+      supply_duct_insulation_r_value: number | null;
+      supply_duct_confirmed_at: string | null;
+      attic_construction_type: string | null;
     }>();
   if (!proj) return null;
+
+  // Manual D / Equipment design choices (migration
+  // 20261229020000). Read separately so a database that has not had the
+  // migration applied yet still loads: the choices simply read as not
+  // confirmed.
+  const { data: design } = await supabase
+    .from("projects")
+    .select(
+      "duct_insulation_spec, duct_minimum_diameter_in, manual_d_design_confirmed_at, hvac_equipment_location, hvac_equipment_location_confirmed_at",
+    )
+    .eq("id", projectId)
+    .maybeSingle<{
+      duct_insulation_spec: string | null;
+      duct_minimum_diameter_in: number | null;
+      manual_d_design_confirmed_at: string | null;
+      hvac_equipment_location: string | null;
+      hvac_equipment_location_confirmed_at: string | null;
+    }>();
 
   const [
     { data: drawings },
@@ -96,6 +119,15 @@ export async function buildPipelineInput(
       building_front_faces: proj.building_front_faces,
       hvac_system_configuration: proj.hvac_system_configuration,
       finalized_at: proj.finalized_at ?? null,
+      supply_duct_location: proj.supply_duct_location ?? null,
+      supply_duct_insulation_r_value: proj.supply_duct_insulation_r_value ?? null,
+      supply_duct_confirmed_at: proj.supply_duct_confirmed_at ?? null,
+      attic_construction_type: proj.attic_construction_type ?? null,
+      duct_insulation_spec: design?.duct_insulation_spec ?? null,
+      duct_minimum_diameter_in: design?.duct_minimum_diameter_in ?? null,
+      manual_d_design_confirmed_at: design?.manual_d_design_confirmed_at ?? null,
+      hvac_equipment_location: design?.hvac_equipment_location ?? null,
+      hvac_equipment_location_confirmed_at: design?.hvac_equipment_location_confirmed_at ?? null,
     },
     climateZone: data.climateZone
       ? {
@@ -109,6 +141,7 @@ export async function buildPipelineInput(
       name: r.name,
       is_conditioned: r.is_conditioned,
       floor_area_sqft: r.floor_area_sqft,
+      net_area_sqft: r.net_area_sqft,
       zone_id: r.zone_id,
       position_x_norm: r.position_x_norm,
       position_y_norm: r.position_y_norm,
@@ -120,7 +153,10 @@ export async function buildPipelineInput(
       window_south_area_sqft: r.window_south_area_sqft,
       window_east_area_sqft: r.window_east_area_sqft,
       window_west_area_sqft: r.window_west_area_sqft,
-    })),
+      ceiling_exposed: r.ceiling_exposed,
+      ceiling_height_ft: r.ceiling_height_ft,
+      ...Object.fromEntries(WALL_COLUMN_NAMES.map((k) => [k, (r as Record<string, unknown>)[k] ?? null])),
+    }) as PipelineInput["rooms"][number]),
     zones: (res?.zones ?? []).map((z) => ({
       id: z.id,
       name: z.name,

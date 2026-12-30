@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@/lib/supabase/server";
 import {
-  buildExtractionPrompt,
   collectUnresolvedItems,
   computeCompassWallLengthsFromPageAxes,
   deriveFloorAreaFromPageDimensions,
@@ -20,6 +19,8 @@ import {
   buildFollowUpPrompt,
   mergeFollowUpResponse,
   detectUnambiguousFloorPlanPage,
+  isWholeBuildingFloorPlanSheet,
+  isInteriorElevationSheet,
   type DrawingExtraction,
   type FollowUpResponse,
   type KnownBuildingOrientation,
@@ -27,19 +28,35 @@ import {
 import { resolveOrientation } from "@/lib/orientation";
 import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
+import { extractDrawingWithChunking, EXTRACTION_MAX_TOKENS } from "@/lib/chunkedExtraction";
 import { PDFDocument } from "pdf-lib";
 import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
-import { renderPdfPageCropToPngDataUri, openPdfPageCropRenderer } from "@/lib/floorPlanRender";
+import { openPdfPageCropRenderer, rotatePngDataUri } from "@/lib/floorPlanRender";
 import {
   ratioFromStatedScaleText,
   detectScaleBarCandidate,
   ratioFromScaleBarCandidate,
-  detectDimensionCheckCandidate,
-  ratioFromDimensionCheckCandidate,
+  detectDimensionLineCandidates,
+  computeMultiDimensionRatio,
+  MIN_DIMENSION_LINE_CANDIDATES,
   computeScaleGate,
+  isNtsScaleText,
+  mixedScaleBlockers,
+  matchEmbeddedDimensionReads,
+  detectFloorPlanViewportsFromTexts,
+  type DetectedFloorPlanViewport,
+  type DimensionLineCandidate,
 } from "@/lib/scaleGate";
-import { runRoomGeometryStage, type GeometryRoomResult } from "@/lib/roomGeometryPipeline";
-import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
+import { parsePlanVectors } from "@/lib/planVectors";
+import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewportScale";
+import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
+import { rereadPlanAndElevationSheets } from "@/lib/sheetVisionReread";
+import { foldFixtureNicheRooms, settleMeasuredTakeoff } from "@/lib/sheetTakeoff";
+import { computeElevationTakeoff } from "@/lib/elevationTakeoff";
+import { fillEnvelopeFromPdf } from "@/lib/envelopeFromVectors";
+import type { MeasuredSheet } from "@/lib/roomArea";
+import { latestScaleDecisions, SCALE_DECISION_TABLE } from "@/lib/scaleDecision";
+import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
 
 // Real, measured: a full extraction call against a dense 13-sheet set
 // took 222.5s (diagnosed 2026-08-14 verifying the switch to streaming
@@ -61,7 +78,7 @@ import { normalizeRoomNameForMatch } from "@/lib/fieldResolutions";
 // 600s gives ~2.7x margin over the measured 222.5s call (room for a
 // larger/denser drawing set or slower generation) while staying 200s
 // under the 800s ceiling itself - not pinned against either number.
-export const maxDuration = 600;
+export const maxDuration = 800;
 
 type SupportedImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
 
@@ -92,42 +109,17 @@ function imageMediaTypeFromFileName(fileName: string): SupportedImageMediaType |
 // two close real populations.
 const VECTOR_CONTENT_SEGMENT_THRESHOLD = 50;
 
-// A tiny, isolated OCR read of one cropped page region (far more
-// reliable than reading the whole dense sheet - see
-// lib/pdfRoomGeometry.ts's file header and this task's own Stage 1/2/6
-// "OCR one generous crop" steps). Uses the Anthropic vision API itself
-// as the OCR engine, matching this app's existing practice of never
-// depending on a separate OCR library/binary. Returns "" (never throws)
-// on any failure - every caller treats a blank/unreadable OCR result as
-// "this candidate didn't pan out," not a fatal error, same standard as
-// every other best-effort block in this file.
-async function ocrCropText(anthropic: Anthropic, pngDataUri: string): Promise<string> {
-  try {
-    const base64 = pngDataUri.slice(pngDataUri.indexOf(",") + 1);
-    const message = await anthropic.messages.create({
-      model: "claude-sonnet-4-6",
-      max_tokens: 200,
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
-            {
-              type: "text",
-              text: "This is a small, isolated crop from one architectural drawing sheet. Reply with ONLY the exact text visible in this image, verbatim, character for character - no commentary, no markdown. If no legible text is visible, reply with exactly: NONE",
-            },
-          ],
-        },
-      ],
-    });
-    const textBlock = message.content.find((block) => block.type === "text");
-    const text = textBlock && "text" in textBlock ? textBlock.text.trim() : "";
-    return text === "NONE" ? "" : text;
-  } catch (err) {
-    console.error("ocrCropText failed", err);
-    return "";
-  }
-}
+// Scale gate Method 3 (lib/scaleGate.ts's computeMultiDimensionRatio):
+// a real sheet's geometry alone (free) often turns up dozens of
+// tick-validated dimension-line candidates - OCR-ing (paid) every one
+// would be wasteful. This caps how many of the longest candidates get
+// read per floor-plan sheet; comfortably above MIN_DIMENSION_LINE_CANDIDATES
+// (8) so a handful of unreadable/junk reads can't by themselves prevent
+// reaching the required >=3-agreeing-with->=1-per-axis consensus.
+// Raised from 12 to 20 (2026-12-28) with the tick-to-tick rewrite: a real
+// sheet has plenty of candidates, some still go to labels that are not
+// dimensions, and the reads are small crops off one rendered page.
+const DIMENSION_CHECK_OCR_READ_CAP = 20;
 
 // Takeoff-pipeline v2, Stages 1-2: classify every page into
 // drawing_sheets, and run the scale gate for every floor-plan sheet.
@@ -155,16 +147,30 @@ async function runSheetIndexAndScaleGate(params: {
    *  caller (Stage 3-6) filters to vector + confirmed itself; pageCount
    *  is included so a raster sheet with no `parsed` can still be
    *  identified as "not eligible" rather than silently absent. */
-  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[];
+  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[]; planViewports?: DetectedFloorPlanViewport[]; detailExclusionYMin?: number | null }[];
 }> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
   const sheetIds: string[] = [];
   let floorPlanCount = 0;
   let confirmedScaleCount = 0;
   let unresolvedScaleCount = 0;
-  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null }[] = [];
+  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[]; planViewports?: DetectedFloorPlanViewport[]; detailExclusionYMin?: number | null }[] = [];
 
   const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
+
+  // A person's earlier scale decision for any page of this drawing
+  // (lib/scaleDecision.ts). Keyed on drawing + page, so it survives the
+  // fresh drawing_sheets rows this run inserts. A read failure means no
+  // decisions are applied - the sheet stays blocked, never wrongly passed.
+  const { data: decisionRows, error: decisionError } = await supabase
+    .from("field_resolutions")
+    .select(FIELD_RESOLUTION_COLUMNS)
+    .eq("table_name", SCALE_DECISION_TABLE)
+    .eq("record_id", drawingId)
+    .like("field_name", "scale:page[%")
+    .returns<FieldResolution[]>();
+  if (decisionError) console.error("scale decisions read failed", drawingId, decisionError.message);
+  const scaleDecisions = latestScaleDecisions(decisionRows ?? [], drawingId);
   const sheetsByPage = new Map<number, (typeof extraction.sheets extends (infer U)[] | undefined ? U : never)>();
   for (const sheet of extraction.sheets ?? []) {
     // A single-image upload's sheet entry has page_number null by
@@ -188,9 +194,15 @@ async function runSheetIndexAndScaleGate(params: {
       }
     }
 
+    // One row per drawing page (unique file_id + page_index), refreshed
+    // by every run. A plain insert failed with a duplicate key on any
+    // re-extraction (found 2026-12-28), so a re-run silently skipped the
+    // sheet index, scale gate and room tracing for every page and kept
+    // showing the first run's results. Updating in place also keeps the
+    // row's id, which rooms.polygon_source_sheet_id points to.
     const { data: sheetRow, error: sheetInsertError } = await supabase
       .from("drawing_sheets")
-      .insert({
+      .upsert({
         project_id: projectId,
         file_id: drawingId,
         page_index: pageIndex,
@@ -210,7 +222,7 @@ async function runSheetIndexAndScaleGate(params: {
         extraction_method: "vision",
         extraction_run_id: extractionRunId,
         extracted_at: extractedAt,
-      })
+      }, { onConflict: "file_id,page_index" })
       .select("id")
       .single();
 
@@ -220,16 +232,18 @@ async function runSheetIndexAndScaleGate(params: {
     }
     sheetIds.push(sheetRow.id);
 
-    if (sheet?.classification !== "floor_plan") continue;
+    if (!sheet || !isWholeBuildingFloorPlanSheet(sheet)) continue;
     floorPlanCount += 1;
 
     const statedScaleText = sheet.printed_scale_text ?? null;
-    const statedTextIsNts = statedScaleText != null && /\bN\.?T\.?S\.?\b|not to scale/i.test(statedScaleText);
+    const statedTextIsNts = isNtsScaleText(statedScaleText);
     const statedRatio = ratioFromStatedScaleText(statedScaleText);
 
     let scaleBarRatio: number | null = null;
     let dimensionCheckRatio: number | null = null;
-    let dimensionCheckBbox: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    let secondaryDimensionRatios: number[] = [];
+    let dimensionCheckDetail: { totalCandidates: number; readCandidates: number; agreeingCandidates: number; blockers: string[] } | null = null;
+    let dimensionReads: { candidate: DimensionLineCandidate; ocrText: string }[] = [];
 
     // Methods 2/3 both need real vector line geometry to locate a
     // candidate - not attempted on a raster-only sheet (no geometric
@@ -239,116 +253,249 @@ async function runSheetIndexAndScaleGate(params: {
     // (computeScaleGate requires >=2 independent methods) until a
     // raster-specific second method exists - a known, honest gap, not
     // a silent pass.
+    let detailExclusionYMin: number | null = null;
+    let planViewports: DetectedFloorPlanViewport[] = [];
     if (parsed) {
-      const textRuns = findTextRuns(parsed.segments);
-
-      const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
-      if (scaleBarCandidate) {
+      let pvTexts: Awaited<ReturnType<typeof parsePlanVectors>>["texts"] = [];
+      let pvLines: Awaited<ReturnType<typeof parsePlanVectors>>["lines"] = [];
+      if (isPdf) {
         try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, scaleBarCandidate.endLabelCropNorm);
-          const ocrText = await ocrCropText(anthropic, crop);
-          if (ocrText) {
-            scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
-          }
-        } catch (err) {
-          console.error("scale-bar crop/OCR failed", drawingId, pageIndex, err);
+          const pv = await parsePlanVectors(fileBuffer, pageIndex);
+          pvTexts = pv.texts;
+          pvLines = pv.lines;
+          const vpInfo = detectFloorPlanViewportsFromTexts(pv.texts, parsed.widthPt, parsed.heightPt, statedRatio);
+          detailExclusionYMin = vpInfo.detailExclusionYMin;
+          planViewports = vpInfo.floorViewports;
+        } catch {
+          pvTexts = [];
+          pvLines = [];
         }
       }
+      const embeddedDimReads = (() => {
+        if (pvTexts.length === 0) return [];
+        const fromParsed = matchEmbeddedDimensionReads(parsed.segments, pvTexts, parsed.widthPt, parsed.heightPt);
+        if (pvLines.length === 0) return fromParsed;
+        const pvSegs = pvLines.map((l) => ({
+          x1: l.x1 / parsed.widthPt,
+          y1: l.y1 / parsed.heightPt,
+          x2: l.x2 / parsed.widthPt,
+          y2: l.y2 / parsed.heightPt,
+          widthPx: 1,
+          gray: l.tone,
+        }));
+        const fromPv = matchEmbeddedDimensionReads(pvSegs, pvTexts, parsed.widthPt, parsed.heightPt);
+        return fromPv.length >= fromParsed.length ? fromPv : fromParsed;
+      })();
+      const embeddedMulti =
+        embeddedDimReads.length >= MIN_DIMENSION_LINE_CANDIDATES
+          ? computeMultiDimensionRatio(embeddedDimReads, parsed.widthPt, parsed.heightPt)
+          : null;
 
-      const dimensionCandidate = detectDimensionCheckCandidate(parsed.segments, textRuns);
-      if (dimensionCandidate) {
-        dimensionCheckBbox = dimensionCandidate.labelCropNorm;
-        try {
-          const crop = await renderPdfPageCropToPngDataUri(fileBuffer, pageIndex, dimensionCandidate.labelCropNorm);
-          const ocrText = await ocrCropText(anthropic, crop);
-          if (ocrText) {
-            dimensionCheckRatio = ratioFromDimensionCheckCandidate(dimensionCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+      const textRuns = findTextRuns(parsed.segments);
+      const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
+      const dimensionCandidates = detectDimensionLineCandidates(parsed.segments, textRuns);
+      const embeddedAlreadyConfirmed = embeddedMulti?.ratio != null;
+      const needsCrops =
+        scaleBarCandidate != null ||
+        (!embeddedAlreadyConfirmed && dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES);
+
+      // One rendered page for every crop on this sheet (the renderer's own
+      // comment has why a browser per crop does not scale).
+      let renderer: Awaited<ReturnType<typeof openPdfPageCropRenderer>> | null = null;
+      try {
+        if (needsCrops) renderer = await openPdfPageCropRenderer(fileBuffer, pageIndex);
+      } catch (err) {
+        console.error("scale-gate crop renderer failed", drawingId, pageIndex, err);
+      }
+      try {
+        if (scaleBarCandidate && renderer) {
+          try {
+            const crop = await renderer.renderCrop(scaleBarCandidate.endLabelCropNorm);
+            const ocrText = await ocrCropText(anthropic, crop);
+            if (ocrText) {
+              scaleBarRatio = ratioFromScaleBarCandidate(scaleBarCandidate, ocrText, parsed.widthPt, parsed.heightPt);
+            }
+          } catch (err) {
+            console.error("scale-bar crop/OCR failed", drawingId, pageIndex, err);
           }
-        } catch (err) {
-          console.error("dimension-check crop/OCR failed", drawingId, pageIndex, err);
         }
+
+        // Method 3: many tick-to-tick dimension spans cross-checked against
+        // each other (lib/scaleGate.ts's computeMultiDimensionRatio and
+        // detectDimensionLineCandidates have the full reasoning). Each label
+        // crop carries its own margin, so the renderer adds almost none,
+        // vertical labels are turned upright before reading, and only the
+        // label at the center of the crop is read.
+        if (embeddedAlreadyConfirmed && embeddedMulti) {
+          dimensionReads = embeddedDimReads;
+          dimensionCheckRatio = embeddedMulti.ratio;
+          secondaryDimensionRatios = embeddedMulti.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: Math.max(dimensionCandidates.length, embeddedDimReads.length),
+            readCandidates: embeddedDimReads.length,
+            agreeingCandidates: embeddedMulti.agreeingCount,
+            blockers: embeddedMulti.blockers,
+          };
+        } else if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES && renderer) {
+          // If embedded text already covered one axis (e.g. horizontal), prioritize OCR
+          // candidates on the missing axis first so both axes confirm quickly.
+          const hasEmbeddedH = embeddedDimReads.some((r) => r.candidate.axis === "h");
+          const hasEmbeddedV = embeddedDimReads.some((r) => r.candidate.axis === "v");
+          const prioritized =
+            hasEmbeddedH !== hasEmbeddedV
+              ? [
+                  ...dimensionCandidates.filter((c) => c.axis === (hasEmbeddedH ? "v" : "h")),
+                  ...dimensionCandidates.filter((c) => c.axis === (hasEmbeddedH ? "h" : "v")),
+                ]
+              : dimensionCandidates;
+          const toRead = prioritized.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
+          const ocrReads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
+          for (const candidate of toRead) {
+            try {
+              const raw = await renderer.renderCrop(candidate.labelCropNorm, { padNorm: 0.002 });
+              const crop = candidate.axis === "v" ? await rotatePngDataUri(raw, 90) : raw;
+              const ocrText = await ocrCropText(anthropic, crop, "center_label");
+              if (ocrText) ocrReads.push({ candidate, ocrText });
+            } catch (err) {
+              console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
+            }
+          }
+          const reads = [...embeddedDimReads, ...ocrReads];
+          dimensionReads = reads;
+          const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
+          dimensionCheckRatio = multi.ratio;
+          secondaryDimensionRatios = multi.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: Math.max(dimensionCandidates.length, reads.length),
+            readCandidates: reads.length,
+            agreeingCandidates: multi.agreeingCount,
+            blockers: multi.blockers,
+          };
+        } else if (embeddedDimReads.length >= MIN_DIMENSION_LINE_CANDIDATES && embeddedMulti) {
+          dimensionReads = embeddedDimReads;
+          dimensionCheckRatio = embeddedMulti.ratio;
+          secondaryDimensionRatios = embeddedMulti.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: embeddedDimReads.length,
+            readCandidates: embeddedDimReads.length,
+            agreeingCandidates: embeddedMulti.agreeingCount,
+            blockers: embeddedMulti.blockers,
+          };
+        } else {
+          dimensionCheckDetail = {
+            totalCandidates: dimensionCandidates.length,
+            readCandidates: 0,
+            agreeingCandidates: 0,
+            blockers: [`Only ${dimensionCandidates.length} tick-validated dimension-line candidate(s) found - need at least ${MIN_DIMENSION_LINE_CANDIDATES}.`],
+          };
+        }
+      } finally {
+        await renderer?.close();
       }
     }
 
-    const gate = computeScaleGate({ stated: statedRatio, scaleBar: scaleBarRatio, dimensionCheck: dimensionCheckRatio, statedTextIsNts });
+    // Takeoff standard v4 (2B): the gate runs per viewport, not only per
+    // sheet. A sheet showing a second scale - in its printed notations or
+    // in its own dimension strings - is blocked rather than measured at
+    // its main scale (lib/scaleGate.ts's mixedScaleBlockers).
+    const allScaleNotations = sheet.all_printed_scale_texts ?? null;
+    const viewportPlan = parsed ? planViewportMeasurement(dimensionReads, parsed.widthPt, parsed.heightPt) : null;
+    const mixedBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios, ignoreDetailScales: true });
+    // NTS / unreadable notations still block the whole sheet. A mixed
+    // scale that spatially separated into independently confirmed
+    // viewports is measured per viewport instead of blocked.
+    const ntsOrUnreadable = mixedBlockers.filter((b) => /NTS|could not be read/i.test(b));
+    const viewportBlockers =
+      ntsOrUnreadable.length > 0
+        ? mixedBlockers
+        : viewportPlan?.canMeasurePerViewport
+          ? []
+          : mixedBlockers;
+    const gate = computeScaleGate({
+      stated: statedRatio,
+      scaleBar: scaleBarRatio,
+      dimensionCheck: dimensionCheckRatio,
+      statedTextIsNts,
+      mixedScaleBlockers: viewportBlockers,
+      personDecision: scaleDecisions.get(pageIndex) ?? null,
+    });
+    const decision = scaleDecisions.get(pageIndex);
     if (gate.status === "confirmed") confirmedScaleCount += 1;
     else unresolvedScaleCount += 1;
 
-    const { error: calibrationError } = await supabase.from("sheet_scale_calibrations").insert({
+    // One calibration per sheet (unique sheet_id), refreshed each run.
+    // A person's decision lives in field_resolutions and is re-applied
+    // above, so refreshing this row never loses it.
+    const { error: calibrationError } = await retrySupabaseOp(() => supabase.from("sheet_scale_calibrations").upsert({
       project_id: projectId,
       sheet_id: sheetRow.id,
       stated_scale_text: statedScaleText,
       stated_ratio: statedRatio,
       scale_bar_ratio: scaleBarRatio,
       dimension_check_ratio: dimensionCheckRatio,
-      dimension_check_source_bbox: dimensionCheckBbox,
+      // jsonb detail blob (column name predates its use): the dimension
+      // check's counts plus the per-viewport check and the gate's own
+      // blockers, so a blocked sheet records why.
+      dimension_check_source_bbox: {
+        ...(dimensionCheckDetail ?? {}),
+        viewportCheck: {
+          scaleNotations: allScaleNotations,
+          notationsRead: allScaleNotations != null,
+          secondaryDimensionRatios,
+          blockers: viewportBlockers,
+          plan: viewportPlan,
+        },
+        gateBlockers: gate.blockers,
+        decidedBy: gate.decidedBy,
+        overriddenBlockers: gate.overriddenBlockers,
+        personDecision: decision ? { kind: decision.kind, reason: decision.reason, at: decision.decidedAt } : null,
+      },
+      confirmed_by: decision?.kind === "confirmed" ? decision.decidedBy : null,
+      confirmed_at: decision?.kind === "confirmed" ? decision.decidedAt : null,
       agreed_ratio: gate.agreedRatio,
       max_disagreement_pct: gate.maxDisagreementPct,
       status: gate.status,
       extraction_run_id: extractionRunId,
       extracted_at: extractedAt,
-    });
+    }, { onConflict: "sheet_id" }));
     if (calibrationError) {
       console.error("sheet_scale_calibrations insert failed", drawingId, pageIndex, calibrationError.message);
     }
 
-    floorPlanSheets.push({ sheetId: sheetRow.id, pageIndex, parsed, agreedRatio: gate.agreedRatio });
+    floorPlanSheets.push({
+      sheetId: sheetRow.id,
+      pageIndex,
+      parsed,
+      agreedRatio: gate.agreedRatio,
+      viewports: viewportPlan?.canMeasurePerViewport ? viewportPlan.viewports : undefined,
+      planViewports: planViewports.length > 0 ? planViewports : undefined,
+      detailExclusionYMin,
+    });
   }
 
   return { sheetIds, floorPlanCount, confirmedScaleCount, unresolvedScaleCount, floorPlanSheets };
 }
 
-// Takeoff-pipeline v2, Stages 3-6: a room the geometry pass discovered
-// that didn't match any existing extraction.rooms[] entry by normalized
-// name - real new information (the exact "Wet Bar"/"STAIRS" case
-// buildRoomInsertPayload's own comment already treats this way for
-// re-extraction), not discarded. Everything this geometry stage doesn't
-// determine (windows, ducts, compass wall lengths) is left null/
-// unresolved, the same as any other genuine information gap - never
-// guessed to fill out the shape.
-function buildMinimalRoomFromGeometry(
-  geomRoom: GeometryRoomResult,
-  geometryFields: Pick<
-    DrawingExtraction["rooms"][number],
-    "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
-  >,
-): DrawingExtraction["rooms"][number] {
-  return {
-    name: geomRoom.name,
-    floor_area_sqft: geomRoom.netAreaSqft,
-    wall_north_len_ft: null,
-    wall_south_len_ft: null,
-    wall_east_len_ft: null,
-    wall_west_len_ft: null,
-    wall_front_len_ft: null,
-    wall_rear_len_ft: null,
-    wall_left_len_ft: null,
-    wall_right_len_ft: null,
-    wall_page_horizontal_len_ft: null,
-    wall_page_vertical_len_ft: null,
-    window_north_area_sqft: null,
-    window_south_area_sqft: null,
-    window_east_area_sqft: null,
-    window_west_area_sqft: null,
-    window_front_area_sqft: null,
-    window_rear_area_sqft: null,
-    window_left_area_sqft: null,
-    window_right_area_sqft: null,
-    window_count: null,
-    windows: { value: null, unresolved: true, reason: "discovered by geometric wall-tracing, not read by the vision pass - window data not determined" },
-    door_count: null,
-    unresolved: true,
-    reason: "room discovered by geometric wall-tracing (Stage 3-6) with no matching entry in the whole-sheet vision read - confirm this is a real room",
-    duct_location: { value: null, unresolved: false },
-    duct_insulation_r_value: { value: null, unresolved: false },
-    duct_source: null,
-    duct_confidence: null,
-    ceiling_height_ft: null,
-    ceiling_height_ft_elevation_derived: null,
-    room_label_text: geomRoom.name,
-    source_sheet: null,
-    ...geometryFields,
-  };
+async function retrySupabaseOp<T extends { error: { message: string } | null }>(
+  op: () => PromiseLike<T>,
+  attempts = 3,
+): Promise<T> {
+  let last!: T;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      last = await op();
+      if (!last.error || !/fetch failed|timeout|ECONNRESET|ETIMEDOUT/i.test(last.error.message)) {
+        return last;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      last = { error: { message: msg } } as T;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, 300 * Math.pow(3, i)));
+    }
+  }
+  return last;
 }
 
 function stripJsonFences(text: string): string {
@@ -459,6 +606,18 @@ export async function POST(request: Request) {
     console.error("extraction_runs insert failed", drawingId, err);
   }
 
+  // Every exit that ends this extraction early must close its run, or the
+  // run stays "running" forever (seen 2026-12-28: a dropped connection
+  // mid-request left a run open with no record of what happened).
+  async function closeRunAsFailed(reason: string) {
+    if (!extractionRunId) return;
+    const { error } = await supabase
+      .from("extraction_runs")
+      .update({ status: "failed", finished_at: new Date().toISOString(), summary: { failure: reason } })
+      .eq("id", extractionRunId);
+    if (error) console.error("extraction_runs failure update failed", drawingId, error.message);
+  }
+
   const isPdf = drawing.file_type === "pdf";
   const imageMediaType = isPdf ? null : imageMediaTypeFromFileName(drawing.file_name);
 
@@ -467,6 +626,7 @@ export async function POST(request: Request) {
       .from("drawings")
       .update({ extraction_status: "failed" })
       .eq("id", drawingId);
+    await closeRunAsFailed("unsupported file type");
     return NextResponse.json(
       {
         error:
@@ -481,11 +641,13 @@ export async function POST(request: Request) {
     .download(drawing.file_path);
 
   if (downloadError || !fileBlob) {
+    await closeRunAsFailed("could not download the file");
     return NextResponse.json({ error: "Could not download the file" }, { status: 500 });
   }
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
+    await closeRunAsFailed("ANTHROPIC_API_KEY is not configured");
     return NextResponse.json(
       { error: "ANTHROPIC_API_KEY is not configured on the server" },
       { status: 500 },
@@ -505,11 +667,14 @@ export async function POST(request: Request) {
   // entirely), and a parse failure or a scanned/textless PDF both
   // resolve to null here, which just means proceeding vision-only -
   // exactly the behavior that existed before this existed.
-  const pdfTextBlock = isPdf ? formatPdfTextForPrompt(await extractPdfPageTexts(fileBuffer)) : null;
+  const pdfPageTexts = isPdf ? await extractPdfPageTexts(fileBuffer) : [];
+  const pdfTextBlock = isPdf ? formatPdfTextForPrompt(pdfPageTexts) : null;
+  const pageCount = isPdf
+    ? (await PDFDocument.load(fileBuffer, { ignoreEncryption: true })).getPageCount()
+    : 1;
 
-  // Built once, reused for both the main extraction call and the
-  // conditional follow-up call below - both need the same document/image
-  // attached, just a different text prompt alongside it.
+  // Built once for the full document, reused for the conditional follow-up call
+  // below (and for image uploads in the main extraction call).
   const documentContentBlock = isPdf
     ? ({
         type: "document" as const,
@@ -524,94 +689,117 @@ export async function POST(request: Request) {
         },
       });
 
-  let rawText: string;
-  let stopReason: string | null;
-  let outputTokens: number | undefined;
-  try {
-    // History of this max_tokens value, kept for context on why streaming
-    // was the eventual fix rather than another number bump: 4096 -> 8192
-    // (26-room set truncated, diagnosed 2026-08-12) -> 16000 (Kinsela
-    // truncated again at room 22/25, diagnosed 2026-08-13) -> 20000 then
-    // 21000 (Phase 3's sourceAuthority/revision fields pushed real need to
-    // 19935 measured tokens, diagnosed 2026-08-14) - each bump chased the
-    // schema's growth against a shrinking margin under the Anthropic SDK's
-    // non-streaming hard ceiling (refuses `max_tokens` above 21333 per
-    // `(60min * maxTokens) / 128000 <= 10min`, see
-    // node_modules/@anthropic-ai/sdk/src/client.ts's
-    // calculateNonstreamingTimeout - a client-side error before the
-    // request is even sent). That ceiling is specific to non-streaming
-    // requests; it does not apply here. Streaming was the SDK's own
-    // suggested fix all along (flagged, not silently deferred, across
-    // three prior diagnoses) - item 3 (uncertainty classification,
-    // touching all 15 building_envelope fields) was the point where
-    // deferring it further stopped being viable. 32000 is a generously
-    // safe value well above the ~40%-headroom philosophy over the
-    // ~20000-token real need measured so far - not the model's hard
-    // output ceiling, just no longer worth tuning tightly now that
-    // hitting it fails soft (a real max_tokens stop_reason, handled below
-    // as before) rather than a client-side throw before the request is
-    // even sent.
-    const stream = anthropic.messages.stream({
-      model: "claude-sonnet-4-6",
-      max_tokens: 32000,
-      messages: [
-        {
-          role: "user",
-          content: [
-            documentContentBlock,
-            ...(pdfTextBlock ? [{ type: "text" as const, text: pdfTextBlock }] : []),
-            { type: "text", text: buildExtractionPrompt(knownOrientation) },
-          ],
-        },
-      ],
-    });
-
-    const message = await stream.finalMessage();
-    const textBlock = message.content.find((block) => block.type === "text");
-    rawText = textBlock && "text" in textBlock ? textBlock.text : "";
-    stopReason = message.stop_reason;
-    outputTokens = message.usage?.output_tokens;
-  } catch (err) {
-    await supabase
-      .from("drawings")
-      .update({ extraction_status: "failed" })
-      .eq("id", drawingId);
-    const message = err instanceof Error ? err.message : "Anthropic API request failed";
-    return NextResponse.json({ error: message }, { status: 502 });
-  }
-
   let extraction: DrawingExtraction;
   try {
-    extraction = JSON.parse(stripJsonFences(rawText));
-  } catch {
-    // Persist what actually happened (this used to be discarded entirely,
-    // making a real failure - a drawing hitting the max_tokens ceiling -
-    // undiagnosable without manually reproducing the exact API call
-    // outside the app). stop_reason distinguishes "ran out of output
-    // budget mid-response" (max_tokens) from a genuinely malformed
-    // response (any other stop_reason) - these need different fixes and
-    // shouldn't share one generic message.
-    const truncated = stopReason === "max_tokens";
+    const outcome = await extractDrawingWithChunking({
+      fileBuffer,
+      isPdf,
+      pageCount,
+      pdfPageTexts,
+      knownOrientation,
+      maxTokens: EXTRACTION_MAX_TOKENS,
+      callModel: async ({ pdfBase64, pdfTextBlock: chunkTextBlock, prompt, maxTokens }) => {
+        const mediaBlock = isPdf
+          ? ({
+              type: "document" as const,
+              source: {
+                type: "base64" as const,
+                media_type: "application/pdf" as const,
+                data: pdfBase64 ?? base64,
+              },
+            })
+          : documentContentBlock;
+
+        const maxAttempts = 3;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            const stream = anthropic.messages.stream({
+              model: "claude-sonnet-4-6",
+              max_tokens: maxTokens,
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    mediaBlock,
+                    ...(chunkTextBlock ? [{ type: "text" as const, text: chunkTextBlock }] : []),
+                    { type: "text", text: prompt },
+                  ],
+                },
+              ],
+            });
+            const message = await stream.finalMessage();
+            const textBlock = message.content.find((block) => block.type === "text");
+            return {
+              rawText: textBlock && "text" in textBlock ? textBlock.text : "",
+              stopReason: message.stop_reason,
+              outputTokens: message.usage?.output_tokens,
+            };
+          } catch (err) {
+            lastErr = err;
+            const status = (err as { status?: number })?.status;
+            const retryable = status === 429 || status === 529 || status === 503 || status === 502;
+            if (!retryable || attempt === maxAttempts) throw err;
+            await new Promise((r) => setTimeout(r, 2000 * attempt));
+          }
+        }
+        throw lastErr;
+      },
+    });
+
+    if (!outcome.ok) {
+      const truncated = outcome.stopReason === "max_tokens";
+      const missingSheets = outcome.stopReason === "missing_sheets";
+      await supabase
+        .from("drawings")
+        .update({
+          extraction_status: "failed",
+          extraction_error: {
+            stop_reason: outcome.stopReason,
+            output_tokens: outcome.outputTokens,
+            raw_response: outcome.rawResponse,
+            diagnosed_at: new Date().toISOString(),
+            ...(outcome.errorMessage ? { error_message: outcome.errorMessage } : {}),
+          },
+        })
+        .eq("id", drawingId);
+      await closeRunAsFailed(
+        outcome.errorMessage ??
+          (truncated ? "AI response hit max_tokens" : "AI response was not valid JSON"),
+      );
+      return NextResponse.json(
+        {
+          error:
+            outcome.errorMessage ??
+            (missingSheets
+              ? "Extraction did not classify every page in the PDF."
+              : truncated
+                ? "This drawing has too much content for the model to fully describe in one response - contact support, this needs a larger output limit or a smaller upload."
+                : "The model did not return valid JSON"),
+        },
+        { status: 502 },
+      );
+    }
+
+    extraction = outcome.extraction;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Anthropic API request failed";
+    console.error("extraction request failed", drawingId, err);
     await supabase
       .from("drawings")
       .update({
         extraction_status: "failed",
         extraction_error: {
-          stop_reason: stopReason,
-          output_tokens: outputTokens ?? null,
-          raw_response: rawText,
+          stop_reason: null,
+          output_tokens: null,
+          raw_response: "",
           diagnosed_at: new Date().toISOString(),
+          error_message: message,
         },
       })
       .eq("id", drawingId);
-    return NextResponse.json(
-      {
-        error: truncated
-          ? "This drawing has too much content for the model to fully describe in one response - contact support, this needs a larger output limit or a smaller upload."
-          : "The model did not return valid JSON",
-      },
-      { status: 502 },
-    );
+    await closeRunAsFailed(`AI request failed: ${message}`);
+    return NextResponse.json({ error: message }, { status: 502 });
   }
 
   // Diagnosed 2026-08-16: the known-orientation case's wall_north/south/
@@ -639,11 +827,6 @@ export async function POST(request: Request) {
   // project.
   extraction = deriveFloorAreaFromPageDimensions(extraction);
 
-  // Section 2: most drawings don't show ductwork, so this fills a
-  // construction-based default for any room the model left blank - see
-  // applyDuctFallbackDefaults for why it's a uniform default rather than
-  // branching per room by foundation type.
-  extraction = applyDuctFallbackDefaults(extraction);
   // Phase 2 deterministic post-processing - each covers a case where
   // asking the model to get a judgment right in prose proved unreliable,
   // so code decides instead. Order doesn't matter between these three;
@@ -746,6 +929,14 @@ export async function POST(request: Request) {
     console.error("runSheetIndexAndScaleGate failed", drawingId, err);
   }
 
+  if (isPdf) {
+    try {
+      extraction = await rereadPlanAndElevationSheets({ anthropic, fileBuffer, extraction });
+    } catch (err) {
+      console.error("high-DPI plan/elevation reread failed", drawingId, err);
+    }
+  }
+
   // Takeoff-pipeline v2, Stages 3-6: wall graph, room polygons, label
   // containment - for every floor-plan sheet Stage 2 just CONFIRMED a
   // real scale for (its own hard gate: "block stages 3-8 for that
@@ -760,102 +951,75 @@ export async function POST(request: Request) {
   // stage applies this same extracted_data) - and persists
   // wall_segments rows directly (not part of the extraction JSON).
   const stage36Notes: string[] = [];
+  const aiRooms = extraction.rooms.map((room) => ({ ...room }));
+  const measuredSheets: MeasuredSheet[] = [];
+  const pageBySheetId = new Map<string, number>();
   for (const fp of stageOneTwoSummary?.floorPlanSheets ?? []) {
     if (!fp.parsed || fp.agreedRatio == null) continue;
-    try {
-      const textRuns = findTextRuns(fp.parsed.segments);
-      // One browser + one already-rendered page per sheet, reused for
-      // every label candidate's crop - see openPdfPageCropRenderer's own
-      // comment (lib/floorPlanRender.ts) for why a fresh browser launch
-      // per crop is a real infrastructure ceiling at this call volume,
-      // not just slower.
-      const cropRenderer = await openPdfPageCropRenderer(fileBuffer, fp.pageIndex);
-      let geometry;
-      try {
-        const ocr = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
-          const dataUri = await cropRenderer.renderCrop(crop);
-          return ocrCropText(anthropic, dataUri);
-        };
-        geometry = await runRoomGeometryStage({
-          parsed: fp.parsed,
-          textRuns,
-          agreedRatioFeetPerPoint: fp.agreedRatio,
-          ocr,
-        });
-      } finally {
-        await cropRenderer.close();
-      }
-
-      for (const geomRoom of geometry.rooms) {
-        const key = normalizeRoomNameForMatch(geomRoom.name);
-        const existingIndex = extraction.rooms.findIndex((r) => normalizeRoomNameForMatch(r.name) === key);
-        const geometryFields: Pick<
-          DrawingExtraction["rooms"][number],
-          "polygon" | "net_area_sqft" | "gross_area_sqft" | "perimeter_ft" | "label_text_exact" | "polygon_confidence" | "polygon_source_sheet_id"
-        > = {
-          polygon: geomRoom.polygonFt,
-          net_area_sqft: geomRoom.netAreaSqft,
-          gross_area_sqft: geomRoom.grossAreaSqft,
-          perimeter_ft: geomRoom.perimeterFt,
-          label_text_exact: geomRoom.name,
-          polygon_confidence: geomRoom.confidence,
-          polygon_source_sheet_id: fp.sheetId,
-        };
-        if (existingIndex >= 0) {
-          extraction.rooms[existingIndex] = { ...extraction.rooms[existingIndex], ...geometryFields };
-        } else {
-          // A genuinely new room this geometry pass revealed that the
-          // whole-sheet vision read either missed or named differently
-          // enough that normalized matching didn't connect them - real
-          // information, not discarded (the exact "Wet Bar"/"STAIRS"
-          // case buildRoomInsertPayload's own comment already treats
-          // this way for other sources). Everything this geometry stage
-          // doesn't determine (windows, ducts, wall lengths) stays
-          // null/unresolved, same as any other information gap.
-          extraction.rooms.push(buildMinimalRoomFromGeometry(geomRoom, geometryFields));
-        }
-        if (geomRoom.sourceRegionLabelCount > 1) {
-          stage36Notes.push(
-            `room:${geomRoom.name} - came from a compound open-plan region with ${geomRoom.sourceRegionLabelCount} labels (Stage 6: possible merge, confirm the split)`,
-          );
-        }
-      }
-      stage36Notes.push(...geometry.unresolvedNotes);
-
-      if (geometry.wallSegments.length > 0) {
-        const { error: wallInsertError } = await supabase.from("wall_segments").insert(
-          geometry.wallSegments.map((w) => ({
-            project_id: drawing.project_id,
-            sheet_id: fp.sheetId,
-            start_x_norm: w.startXNorm,
-            start_y_norm: w.startYNorm,
-            end_x_norm: w.endXNorm,
-            end_y_norm: w.endYNorm,
-            start_x_ft: w.startXFt,
-            start_y_ft: w.startYFt,
-            end_x_ft: w.endXFt,
-            end_y_ft: w.endYFt,
-            thickness_in: w.thicknessIn,
-            wall_type: w.wallType,
-            orientation_deg: w.orientationDeg,
-            detection_method: "vector",
-            confidence: 0.8,
-            bbox: w.bbox,
-            extraction_run_id: extractionRunId,
-            extracted_at: extractionCompletedAt,
-          })),
-        );
-        if (wallInsertError) {
-          console.error("wall_segments insert failed", drawingId, fp.pageIndex, wallInsertError.message);
-        }
-      }
-    } catch (err) {
-      console.error("runRoomGeometryStage failed", drawingId, fp.pageIndex, err);
-    }
+    pageBySheetId.set(fp.sheetId, fp.pageIndex);
+    stage36Notes.push(
+      ...(await measureFloorPlanSheet({
+        supabase,
+        anthropic,
+        drawingId,
+        projectId: drawing.project_id,
+        fileBuffer,
+        sheet: { sheetId: fp.sheetId, pageIndex: fp.pageIndex, parsed: fp.parsed, agreedRatio: fp.agreedRatio, viewports: fp.viewports, planViewports: fp.planViewports, detailExclusionYMin: fp.detailExclusionYMin },
+        extraction,
+        extractionRunId,
+        extractedAt: extractionCompletedAt,
+        measuredOut: measuredSheets,
+      })),
+    );
   }
+
+  extraction = foldFixtureNicheRooms(settleMeasuredTakeoff({
+    extraction,
+    aiRooms,
+    measuredSheets,
+    frontFaces: buildingFrontFaces,
+    floorPlanCount: stageOneTwoSummary?.floorPlanSheets.length ?? 0,
+    notMeasuredReason: stage36Notes[0]?.replace(/^page \d+: /, "") ?? "no floor plan with a confirmed scale was found",
+    buildRoom: (name, fields) =>
+      buildMinimalRoomFromGeometry(
+        { name, netAreaSqft: fields.net_area_sqft ?? 0 },
+        {
+          polygon: fields.polygon ?? null,
+          net_area_sqft: fields.net_area_sqft ?? null,
+          gross_area_sqft: fields.gross_area_sqft ?? null,
+          perimeter_ft: fields.perimeter_ft ?? null,
+          label_text_exact: fields.label_text_exact ?? name,
+          polygon_confidence: fields.polygon_confidence ?? null,
+          polygon_source_sheet_id: fields.polygon_source_sheet_id ?? null,
+          source_sheet: fields.source_sheet ?? null,
+        },
+      ),
+    pageBySheetId,
+  }));
+
+  // Duct defaults run after geometry so newly traced rooms are included,
+  // and garage/porch/attic/stair spaces are left blank rather than given
+  // an attic-duct assumption.
+  extraction = applyDuctFallbackDefaults(extraction);
 
   // Takeoff-pipeline v2, Stage 8 (heights/volume).
   extraction = computeRoomVolumes(extraction);
+
+  // Elevation takeoff: measure exterior wall areas (heated, garage, attic/gable,
+  // porch faces) and openings directly from elevation sheet vectors (A4.0/A4.1).
+  if (isPdf) {
+    try {
+      const elevationPages = (extraction.sheets ?? [])
+        .filter((s) => s.classification === "elevation" && s.page_number != null && !isInteriorElevationSheet(s))
+        .map((s) => ({ pageNumber: s.page_number!, sheetName: s.name, sheetTitle: s.sheetTitle }));
+      if (elevationPages.length > 0) {
+        const elevations = await computeElevationTakeoff({ fileBuffer, elevationPages, extraction });
+        if (elevations) extraction = { ...extraction, elevations };
+      }
+    } catch (err) {
+      console.error("computeElevationTakeoff failed", drawingId, err);
+    }
+  }
 
   // Takeoff-pipeline v2, Stage 7 (openings + schedule reconciliation):
   // persist opening_detections from the window/door schedule tables
@@ -906,11 +1070,25 @@ export async function POST(request: Request) {
         extracted_at: extractionCompletedAt,
       });
     }
+    // Rebuilt from the schedules on every run: clear the previous run's
+    // rows for this drawing's sheets first, or a re-extraction doubles them.
+    const { error: openingClearError } = await retrySupabaseOp(() => supabase.from("opening_detections").delete().in("sheet_id", stageOneTwoSummary?.sheetIds ?? []));
+    if (openingClearError) console.error("opening_detections clear failed", drawingId, openingClearError.message);
     if (openingRows.length > 0) {
-      const { error: openingInsertError } = await supabase.from("opening_detections").insert(openingRows);
+      const { error: openingInsertError } = await retrySupabaseOp(() => supabase.from("opening_detections").insert(openingRows));
       if (openingInsertError) {
         console.error("opening_detections insert failed", drawingId, openingInsertError.message);
       }
+    }
+  }
+
+  // Building envelope from the PDF's own vector text (insulation callouts,
+  // window schedule quantities vs. tags, slab foundation, vents, finishes).
+  if (isPdf) {
+    try {
+      extraction = await fillEnvelopeFromPdf(fileBuffer, extraction);
+    } catch (err) {
+      console.error("fillEnvelopeFromPdf failed", drawingId, err);
     }
   }
 
@@ -931,6 +1109,7 @@ export async function POST(request: Request) {
     .eq("id", drawingId);
 
   if (updateError) {
+    await closeRunAsFailed(`saving the extraction failed: ${updateError.message}`);
     return NextResponse.json({ error: updateError.message }, { status: 500 });
   }
 

@@ -30,10 +30,17 @@ import { ReportSignOffSection, type ReportSignOffRow } from "@/components/report
 import { StalenessBanner } from "@/components/staleness-banner";
 import type { StaleItem } from "@/lib/staleness";
 import { PipelineProvider, usePipeline } from "@/components/pipeline/pipeline-provider";
+import type { ProjectDuctSettingRow } from "@/lib/ductSystem";
+import type { EquipmentLocationRow, ManualDDesignRow } from "@/lib/designChoices";
 import { PipelineRail } from "@/components/pipeline/pipeline-rail";
 import { ProposalPanel } from "@/components/pipeline/proposal-panel";
 import { FinalizePanel } from "@/components/pipeline/finalize-panel";
-import { PIPELINE_STAGES, type PipelineStage, type PipelineState } from "@/lib/pipeline";
+import {
+  PIPELINE_STAGES,
+  suggestedFrontFacesFromDrawings,
+  type PipelineStage,
+  type PipelineState,
+} from "@/lib/pipeline";
 import { isCardinalCompass } from "@/lib/constants/compass";
 import type { DuctRunRow } from "@/components/duct-design-section";
 import type { DuctDiffuserRow, AhuInstallationDetailRow, DuctTerminationRow } from "@/lib/ductRouting";
@@ -58,6 +65,8 @@ type ProjectWorkspaceProps = {
   initialWindowType: string | null;
   initialWindowCount: number | null;
   initialNoVentedAtticOrCrawlspace: boolean;
+  initialSupplyDuctSetting?: ProjectDuctSettingRow;
+  initialDesignChoices?: ManualDDesignRow & EquipmentLocationRow;
   initialRooms: RoomRow[];
   initialDrawings: DrawingRow[];
   initialFieldResolutions: FieldResolution[];
@@ -125,15 +134,15 @@ function StepperShell(props: ProjectWorkspaceProps) {
   // rooms/zones state survives navigating back to an earlier stage - even
   // if an earlier gate is briefly re-opened (e.g. a drawing is deleted).
   const [manualJMounted, setManualJMounted] = useState(
-    props.initialPipelineState.stages.rooms_envelope.entryGateMet,
+    props.initialPipelineState.stages.takeoff.entryGateMet,
   );
   useEffect(() => {
     // Deliberate one-time monotonic latch: flips false->true exactly once,
     // the first time Rooms & Envelope unlocks, and never fires again. This
     // is not the cascading-render pattern the rule targets.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (state.stages.rooms_envelope.entryGateMet && !manualJMounted) setManualJMounted(true);
-  }, [state.stages.rooms_envelope.entryGateMet, manualJMounted]);
+    if (state.stages.takeoff.entryGateMet && !manualJMounted) setManualJMounted(true);
+  }, [state.stages.takeoff.entryGateMet, manualJMounted]);
 
   const stageIdx = PIPELINE_STAGES.indexOf(viewStage);
   const prevStage = stageIdx > 0 ? PIPELINE_STAGES[stageIdx - 1] : null;
@@ -166,13 +175,22 @@ function StepperShell(props: ProjectWorkspaceProps) {
   // Auto-propose on entry. `status === "available"` means the stage has
   // been unlocked but no work has happened yet - the moment to run the AI.
   useEffect(() => {
+    if (viewStage === "takeoff" && (current.status === "available" || current.status === "in_progress") && !autoRan.current.takeoff) {
+      autoRan.current.takeoff = true;
+      runAuto("takeoff", "Auto-populating Rooms, Envelope, and Zones from takeoff…", async () => {
+        const applyRes = await manualJRef.current?.autoApplyExtraction();
+        if (applyRes?.error) return applyRes;
+        const zoneRes = await manualJRef.current?.autoProposeZoning();
+        return zoneRes ?? { error: null };
+      });
+    }
     if (viewStage === "rooms_envelope" && current.status === "available" && !autoRan.current.rooms_envelope) {
       autoRan.current.rooms_envelope = true;
-      runAuto("rooms_envelope", "Applying the AI extraction…", () => manualJRef.current?.autoApplyExtraction());
+      runAuto("rooms_envelope", "Applying Field Review updates…", () => manualJRef.current?.autoApplyExtraction());
     }
     if (viewStage === "zones" && current.status === "available" && !autoRan.current.zones) {
       autoRan.current.zones = true;
-      runAuto("zones", "Proposing zoning…", () => manualJRef.current?.autoProposeZoning());
+      runAuto("zones", "Refreshing zoning proposal…", () => manualJRef.current?.autoProposeZoning());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewStage, current.status]);
@@ -185,6 +203,8 @@ function StepperShell(props: ProjectWorkspaceProps) {
     initialWindowType: props.initialWindowType,
     initialWindowCount: props.initialWindowCount,
     initialNoVentedAtticOrCrawlspace: props.initialNoVentedAtticOrCrawlspace,
+    initialSupplyDuctSetting: props.initialSupplyDuctSetting,
+    initialDesignChoices: props.initialDesignChoices,
     initialRooms: props.initialRooms,
     winterDesignTempF: props.winterDesignTempF,
     summerDesignTempF: props.summerDesignTempF,
@@ -209,6 +229,7 @@ function StepperShell(props: ProjectWorkspaceProps) {
     ductInsulationCodeMinimums: props.ductInsulationCodeMinimums,
     initialBuildingFrontFaces: buildingFrontFaces,
     initialDrawings: props.initialDrawings,
+    initialFieldResolutions: props.initialFieldResolutions,
     initialPreferredManufacturer: props.initialPreferredManufacturer,
     initialSystemConfiguration: props.initialSystemConfiguration,
     userRole: props.userRole,
@@ -253,6 +274,7 @@ function StepperShell(props: ProjectWorkspaceProps) {
             <BuildingOrientationGate
               projectId={projectId}
               initialBuildingFrontFaces={buildingFrontFaces}
+              suggestedFrontFaces={suggestedFrontFacesFromDrawings(props.initialDrawings)}
               onConfirmed={(v) => {
                 setBuildingFrontFaces(v);
                 void refreshPipeline();
@@ -262,6 +284,37 @@ function StepperShell(props: ProjectWorkspaceProps) {
               <IntercardinalAck projectId={projectId} facing={buildingFrontFaces} />
             )}
           </>
+        )}
+
+        {viewStage === "takeoff" && (
+          <section className="rounded-lg border border-brand-gold/50 bg-brand-bg p-6">
+            <h2 className="mb-2 text-lg font-semibold text-brand-gold">Plan Takeoff Auto-Fill</h2>
+            <p className="mb-4 text-sm text-brand-grey-text">
+              Traced floor-plan rooms, exterior walls, floor stacking, and initial zones are
+              auto-populated from your drawings here. Next, Field Review will show only genuine
+              exceptions that need your confirmation.
+            </p>
+            {autoBusy && <p className="mb-3 text-sm text-brand-grey-text">{autoBusy}</p>}
+            {autoError && (
+              <p className="mb-3 text-sm text-red-400" role="alert">
+                {autoError}
+              </p>
+            )}
+            <button
+              onClick={() =>
+                runAuto("takeoff", "Auto-populating Rooms, Envelope, and Zones from takeoff…", async () => {
+                  const applyRes = await manualJRef.current?.autoApplyExtraction();
+                  if (applyRes?.error) return applyRes;
+                  const zoneRes = await manualJRef.current?.autoProposeZoning();
+                  return zoneRes ?? { error: null };
+                })
+              }
+              disabled={!!autoBusy}
+              className="rounded-md bg-brand-gold px-4 py-2 text-sm font-semibold text-black transition hover:bg-brand-gold-hover disabled:opacity-50"
+            >
+              {autoBusy ? "Running takeoff…" : "Re-run Takeoff Auto-Fill"}
+            </button>
+          </section>
         )}
 
         {(viewStage === "drawings" || viewStage === "field_review") && (

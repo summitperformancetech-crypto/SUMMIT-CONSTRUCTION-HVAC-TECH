@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResolutions";
+import { FIELD_RESOLUTION_COLUMNS, buildFieldResolutionInsert, type FieldResolution } from "@/lib/fieldResolutions";
 
 export function FieldResolutionBadge({
   projectId,
@@ -74,17 +74,19 @@ export function FieldResolutionBadge({
     }
     const { data, error: insertError } = await supabase
       .from("field_resolutions")
-      .insert({
-        project_id: projectId,
-        table_name: tableName,
-        record_id: recordId,
-        field_name: fieldName,
-        ai_extracted_value: aiExtractedValue,
-        final_value: type === "accepted" ? aiExtractedValue : draftValue,
-        resolution_type: type,
-        override_reason: type === "overridden" ? overrideReason.trim() : null,
-        resolved_by: user.id,
-      })
+      .insert(
+        buildFieldResolutionInsert({
+          projectId,
+          tableName,
+          recordId,
+          fieldName,
+          aiExtractedValue,
+          finalValue: draftValue,
+          type,
+          overrideReason,
+          userId: user.id,
+        }),
+      )
       .select(FIELD_RESOLUTION_COLUMNS)
       .single<FieldResolution>();
     setSaving(false);

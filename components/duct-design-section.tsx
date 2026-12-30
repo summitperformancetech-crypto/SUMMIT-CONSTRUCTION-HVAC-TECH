@@ -233,6 +233,7 @@ export function DuctDesignSection({
   initialDuctTerminations,
   ductSizingTable,
   ductInsulationCodeMinimums,
+  minimumDuctDiameterIn = null,
 }: {
   projectId: string;
   rooms: RoomRow[];
@@ -257,6 +258,9 @@ export function DuctDesignSection({
   // since props cross a server/client boundary that only survives plain
   // JSON-shaped values.
   ductInsulationCodeMinimums: { duct_location: string; min_r_value: number }[];
+  /** Confirmed project minimum duct diameter (Manual D design card).
+   *  Null = none confirmed; sizing unchanged. */
+  minimumDuctDiameterIn?: number | null;
 }) {
   const [staticPressureForm, setStaticPressureForm] = useState(
     initialAvailableStaticPressureIwc?.toString() ?? "",
@@ -346,8 +350,8 @@ export function DuctDesignSection({
 
   const results = useMemo(
     () =>
-      computeManualD(ductRunInputs, requiredCfmByRoom, availableStaticPressureIwc, ductSizingTable),
-    [ductRunInputs, requiredCfmByRoom, availableStaticPressureIwc, ductSizingTable],
+      computeManualD(ductRunInputs, requiredCfmByRoom, availableStaticPressureIwc, ductSizingTable, minimumDuctDiameterIn),
+    [ductRunInputs, requiredCfmByRoom, availableStaticPressureIwc, ductSizingTable, minimumDuctDiameterIn],
   );
   const resultByRunId = useMemo(() => new Map(results.map((r) => [r.runId, r])), [results]);
 
@@ -414,11 +418,12 @@ export function DuctDesignSection({
           zoneCfm,
           frictionRate,
           ductSizingTable,
+          minimumDuctDiameterIn,
         ),
       );
     }
     return map;
-  }, [zones, rooms, requiredCfmByRoom, zoneFrictionRates, ductSizingTable]);
+  }, [zones, rooms, requiredCfmByRoom, zoneFrictionRates, ductSizingTable, minimumDuctDiameterIn]);
 
   // Auto Manual D run-length feature (built 2026-08-25, real sourced ACCA
   // Manual D Appendix 3 data - see the project memory file
@@ -766,6 +771,7 @@ export function DuctDesignSection({
         requiredCfmByRoom,
         availableStaticPressureIwc,
         ductSizingTable,
+        minimumDuctDiameterIn,
       );
       const newResult = freshResults.find((r) => r.runId === data.id);
       let savedRow = data;

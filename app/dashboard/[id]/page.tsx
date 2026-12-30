@@ -66,6 +66,9 @@ type Project = {
   indoor_design_temp_cooling_f: number;
   occupants: number;
   attic_construction_type: AtticConstructionType;
+  supply_duct_location: string | null;
+  supply_duct_insulation_r_value: number | null;
+  supply_duct_confirmed_at: string | null;
   attic_insulation_type: string | null;
   foundation_type: string | null;
   window_type: string | null;
@@ -346,7 +349,7 @@ export default async function ProjectDetailPage({
   const { data: project, error } = await supabase
     .from("projects")
     .select(
-      "id, name, project_type, address_line1, city, state, zip, climate_confirmed, created_by, created_at, wall_insulation_r_value, ceiling_insulation_r_value, floor_insulation_r_value, window_u_value, window_shgc, door_u_value, ach50, indoor_design_temp_heating_f, indoor_design_temp_cooling_f, occupants, attic_construction_type, attic_insulation_type, foundation_type, window_type, window_count, available_static_pressure_iwc, supply_air_temp_f, blower_tesp_iwc, evaporator_coil_loss_iwc, air_filter_loss_iwc, grilles_registers_loss_iwc, building_front_faces, preferred_manufacturer, hvac_system_configuration, no_vented_attic_or_crawlspace, selected_makeup_air_equipment_id",
+      "id, name, project_type, address_line1, city, state, zip, climate_confirmed, created_by, created_at, wall_insulation_r_value, ceiling_insulation_r_value, floor_insulation_r_value, window_u_value, window_shgc, door_u_value, ach50, indoor_design_temp_heating_f, indoor_design_temp_cooling_f, occupants, attic_construction_type, attic_insulation_type, foundation_type, window_type, window_count, available_static_pressure_iwc, supply_air_temp_f, blower_tesp_iwc, evaporator_coil_loss_iwc, air_filter_loss_iwc, grilles_registers_loss_iwc, building_front_faces, preferred_manufacturer, hvac_system_configuration, no_vented_attic_or_crawlspace, selected_makeup_air_equipment_id, supply_duct_location, supply_duct_insulation_r_value, supply_duct_confirmed_at",
     )
     .eq("id", id)
     .maybeSingle<Project>();
@@ -357,6 +360,29 @@ export default async function ProjectDetailPage({
 
   const canDelete =
     userRole === "admin" || userRole === "estimator" || project.created_by === user.id;
+
+  // Manual D / Equipment design choices. Separate read so the page still
+  // loads if migration 20261229020000 has not been applied yet.
+  const { data: designChoicesRow } = await supabase
+    .from("projects")
+    .select(
+      "duct_insulation_spec, duct_minimum_diameter_in, manual_d_design_confirmed_at, hvac_equipment_location, hvac_equipment_location_confirmed_at",
+    )
+    .eq("id", id)
+    .maybeSingle<{
+      duct_insulation_spec: string | null;
+      duct_minimum_diameter_in: number | null;
+      manual_d_design_confirmed_at: string | null;
+      hvac_equipment_location: string | null;
+      hvac_equipment_location_confirmed_at: string | null;
+    }>();
+  const designChoices = {
+    duct_insulation_spec: designChoicesRow?.duct_insulation_spec ?? null,
+    duct_minimum_diameter_in: designChoicesRow?.duct_minimum_diameter_in ?? null,
+    manual_d_design_confirmed_at: designChoicesRow?.manual_d_design_confirmed_at ?? null,
+    hvac_equipment_location: designChoicesRow?.hvac_equipment_location ?? null,
+    hvac_equipment_location_confirmed_at: designChoicesRow?.hvac_equipment_location_confirmed_at ?? null,
+  };
 
   const resolvedCounty = await resolveCounty({
     addressLine1: project.address_line1,
@@ -1096,6 +1122,13 @@ export default async function ProjectDetailPage({
         initialWindowType={project.window_type}
         initialWindowCount={project.window_count}
         initialNoVentedAtticOrCrawlspace={project.no_vented_attic_or_crawlspace}
+        initialSupplyDuctSetting={{
+          supply_duct_location: project.supply_duct_location ?? null,
+          supply_duct_insulation_r_value: project.supply_duct_insulation_r_value ?? null,
+          supply_duct_confirmed_at: project.supply_duct_confirmed_at ?? null,
+          attic_construction_type: project.attic_construction_type ?? null,
+        }}
+        initialDesignChoices={designChoices}
         initialRooms={rooms ?? []}
         initialDrawings={drawings ?? []}
         winterDesignTempF={climateZone?.winter_design_temp_f ?? null}

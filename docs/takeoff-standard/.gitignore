@@ -1,0 +1,7 @@
+# Client drawings, sample packets and names. The repo is public: never commit these.
+local-fixtures/
+visual-standard/*.pdf
+engine/out/
+__pycache__/
+.pytest_cache/
+.venv/

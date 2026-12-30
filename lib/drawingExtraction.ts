@@ -1,6 +1,20 @@
 import { DUCT_LOCATION_VALUES, normalizeDuctLocation } from "./constants/ductLocations";
 import { buildAecKnowledgeBaseBlock } from "./aecDrawingConventions";
 
+/** building_envelope fields that are design choices, not drawing-review
+ *  items: duct insulation spec and minimum duct diameter are confirmed at
+ *  Manual D (stage 11), HVAC equipment location at Equipment / Manual S
+ *  (stage 12). See lib/designChoices.ts. */
+export const DESIGN_CHOICE_ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
+  "duct_insulation_spec",
+  "duct_minimum_diameter_in",
+  "hvac_equipment_location",
+]);
+
+export function isDesignChoiceEnvelopeField(key: string): boolean {
+  return DESIGN_CHOICE_ENVELOPE_FIELDS.has(key);
+}
+
 // Phase 3, item 3 (uncertainty classification). Richer than the single
 // "unresolved" boolean this sits alongside - "unresolved" answers "does
 // a human need to act on this," "certainty" answers "why, in what way."
@@ -44,6 +58,7 @@ export type ExtractedField<T> = {
   // See ExtractedFieldCertainty above. Optional for the same reason
   // source_sheet is - historical extractions from before this phase
   // genuinely don't have it.
+  source_sheet?: string | null;
   certainty?: ExtractedFieldCertainty | null;
 };
 
@@ -191,6 +206,10 @@ export type ExtractedRoom = {
   // see the extraction prompt: an AI guess or a construction-based default
   // are equally "not yet confirmed by a human" from an audit-trail
   // standpoint.
+  // Since the project-level supply duct setting (lib/ductSystem.ts) these
+  // per-room values are informational only: they are not Field Review
+  // items, and rooms take their ducts from the project setting unless a
+  // person overrides the room.
   duct_location: ExtractedField<string>;
   duct_insulation_r_value: ExtractedField<number>;
   duct_source: "ai_extracted" | "default" | null;
@@ -275,18 +294,21 @@ export type ExtractedRoom = {
     unresolved: boolean;
     reason: string | null;
   } | null;
-  // Takeoff-pipeline v2, Stages 3-6 (lib/roomGeometryPipeline.ts) - a TRUE
-  // wall polygon recovered from a confirmed-scale vector floor-plan
-  // sheet's own line geometry, replacing room_position's AI-estimated
-  // bounding box for any room this ran on. Optional/nullable like
-  // room_position above, for the identical reason: most rooms (any
+  // Takeoff-pipeline v2, Stages 3-6 - a TRUE wall polygon recovered from
+  // a confirmed-scale floor-plan sheet, replacing room_position's
+  // AI-estimated bounding box for any room this ran on. Optional/nullable
+  // like room_position above, for the identical reason: most rooms (any
   // extraction without a vector-content, scale-confirmed floor plan)
-  // never get this populated at all - always read defensively. Distinct
-  // from floor_area_sqft (the pre-existing, still-live Manual J input,
-  // untouched by this feature) - net_area_sqft is the new, precisely-
-  // measured figure; carrying it into rooms.net_area_sqft does not
-  // redirect what Manual J itself reads.
+  // never get this populated at all - always read defensively.
+  // floor_area_sqft is the live Manual J input: lib/roomArea.ts decides
+  // when the measured figure becomes that input.
   polygon?: [number, number][] | null;
+  // How floor_area_sqft was settled - see lib/roomArea.ts. Missing on
+  // drawings extracted before it existed; those behave as they always did.
+  floor_area_check?: import("./roomArea").FloorAreaCheck | null;
+  // Outside walls, windows and doors measured from the plan, and who has
+  // to confirm them - see lib/roomWalls.ts. Missing on older drawings.
+  wall_check?: import("./roomWalls").WallCheck | null;
   net_area_sqft?: number | null;
   gross_area_sqft?: number | null;
   perimeter_ft?: number | null;
@@ -344,6 +366,41 @@ export type ExtractedSheetSourceAuthority = "sealed_construction_document" | "re
 // uncertainty, which classificationConfidence exists to flag instead
 // (see collectUnresolvedItems below: a low-confidence classification is
 // UNRESOLVED, never silently accepted as whatever category was typed).
+
+const NON_ARCHITECTURAL_FLOOR_PLAN_RE =
+  /\b(?:POWER\s*(?:&|AND)\s*LIGHTING|ELECTRICAL(?:\s+PLAN)?|LIGHTING\s+PLAN|REFLECTED\s+CEILING|FRAMING\s+PLAN|FOUNDATION\s+PLAN|ROOF\s+PLAN|PLUMBING\s+PLAN|HVAC\s+SCHEMATIC|MECHANICAL\s+PLAN)\b/i;
+
+const ENLARGED_ROOM_PLAN_RE =
+  /\b(?:INTERIOR\s+ELEVATION|(?:KITCHEN|MASTER\s+BATH|BATH(?:ROOM)?|PANTRY|CLOSET|LAUNDRY|CABINET)\s+(?:PLAN|LAYOUT|ELEVATION))\b/i;
+
+const WHOLE_STORY_PLAN_RE =
+  /\b(?:GROUND|FIRST|1ST|SECOND|2ND|THIRD|3RD|FOURTH|4TH|FIFTH|5TH|MAIN|UPPER|LOWER|BASEMENT)\s+FLOOR\s+PLAN\b/i;
+
+/**
+ * Returns true only for whole-building architectural floor plans (e.g. Ground/1st/2nd/3rd/4th
+ * floor plans), excluding electrical/power & lighting plans, framing/foundation/roof plans,
+ * and enlarged single-room kitchen/bath plans or interior elevation sheets.
+ */
+export function isWholeBuildingFloorPlanSheet(
+  sheet: Pick<ExtractedSheet, "classification" | "sheetTitle" | "name"> | null | undefined,
+): boolean {
+  if (!sheet || sheet.classification !== "floor_plan") return false;
+  const label = `${sheet.sheetTitle ?? ""} ${sheet.name ?? ""}`;
+  if (NON_ARCHITECTURAL_FLOOR_PLAN_RE.test(label)) return false;
+  if (ENLARGED_ROOM_PLAN_RE.test(label) && !WHOLE_STORY_PLAN_RE.test(label)) return false;
+  return true;
+}
+
+export function isInteriorElevationSheet(
+  sheet: Pick<ExtractedSheet, "sheetTitle" | "name"> | null | undefined,
+): boolean {
+  if (!sheet) return false;
+  const label = `${sheet.sheetTitle ?? ""} ${sheet.name ?? ""}`;
+  return /\b(?:INTERIOR\s+ELEVATION|CLOSET\s+ELEVATION|LAUNDRY\s+ROOM\s+ELEVATION|CABINET\s+ELEVATION|PANTRY\s+(?:LAYOUT|CABINET)|BEDROOM\s+CLOSETS)\b/i.test(
+    label,
+  );
+}
+
 export type ExtractedSheetClassification =
   | "floor_plan"
   | "elevation"
@@ -453,6 +510,15 @@ export type ExtractedSheet = {
   // approximation (diagnosed 2026-08-25 against real Schneider data:
   // ~15% off even after the page-rotation fix).
   printed_scale_text: string | null;
+  // Every scale notation printed anywhere on this sheet, verbatim - one
+  // per drawing that carries its own scale (main plan, enlarged plan,
+  // detail, inset), including "NTS". printed_scale_text above is only the
+  // main one. Takeoff standard v4 requires the scale gate per VIEWPORT,
+  // not per sheet: lib/scaleGate.ts's distinctSheetScales uses this list
+  // to block a sheet that mixes scales, since the room stages apply one
+  // ratio to the whole page. Optional so extractions saved before
+  // 2026-12-27 still type-check; absent means "not read", never "one scale".
+  all_printed_scale_texts?: string[] | null;
 };
 
 // Phase 2, item 6. Transcribed verbatim from the drawing's own window
@@ -630,6 +696,11 @@ export type DrawingExtraction = {
   // with no revision markings at all is the normal, unremarkable case
   // and should leave this null, not prompt a guess.
   revisionConcern?: string | null;
+  // Which rooms have a floor above or an unheated space below. Missing on
+  // drawings extracted before wall measurement existed.
+  floors_check?: import("./roomWalls").FloorsCheck | null;
+  /** Exterior elevation wall and opening takeoff measured from elevation sheets (e.g. A4.0, A4.1). */
+  elevations?: import("./elevationTakeoff").ElevationTakeoffSummary | null;
 };
 
 export type DrawingExtractionStatus = "pending" | "completed" | "failed";
@@ -649,6 +720,10 @@ export type DrawingExtractionError = {
   output_tokens: number | null;
   raw_response: string;
   diagnosed_at: string;
+  /** the request's own error message when the AI call itself failed (a
+   *  dropped connection, an API error) and so there is no response or
+   *  stop_reason to keep. Absent on older rows. */
+  error_message?: string;
 };
 
 // Single source of truth for this exact sentence - EXTRACTION_PROMPT below
@@ -793,7 +868,7 @@ Respond with STRICT JSON only — no markdown code fences, no commentary, nothin
     "description": string | null
   },
   "sheets": [
-    { "name": string, "sheetNumber": string | null, "sheetTitle": string | null, "classification": "floor_plan" | "elevation" | "section" | "window_schedule" | "door_schedule" | "mechanical" | "detail" | "spec" | "cover" | "other", "classificationConfidence": number, "sourceAuthority": "sealed_construction_document" | "reference_only" | "unknown", "ceiling_insulation_callout_text": string | null, "revisionDate": string | null, "revisionNote": string | null, "frontAnchorPageEdge": "top" | "bottom" | "left" | "right" | null, "page_number": number | null, "printed_scale_text": string | null }
+    { "name": string, "sheetNumber": string | null, "sheetTitle": string | null, "classification": "floor_plan" | "elevation" | "section" | "window_schedule" | "door_schedule" | "mechanical" | "detail" | "spec" | "cover" | "other", "classificationConfidence": number, "sourceAuthority": "sealed_construction_document" | "reference_only" | "unknown", "ceiling_insulation_callout_text": string | null, "revisionDate": string | null, "revisionNote": string | null, "frontAnchorPageEdge": "top" | "bottom" | "left" | "right" | null, "page_number": number | null, "printed_scale_text": string | null, "all_printed_scale_texts": string[] }
   ],
   "building_envelope": {
     "wall_insulation_r_value": { "value": number | null, "unresolved": boolean, "reason": string | null, "source_sheet": string | null, "certainty": "documented" | "calculated" | "inferred" | "assumed" | "unverified" | "conflict" | null },
@@ -870,7 +945,7 @@ Respond with STRICT JSON only — no markdown code fences, no commentary, nothin
   "revisionConcern": string | null
 }
 
-STEP 1 — Sheet inventory. Before extracting any specific field, note every sheet you actually reviewed. For each, add one entry to "sheets": "name" exactly as printed in its title block (e.g. "A1.1", "REF-2", "C.S"); "sheetNumber" - just the sheet-number portion of the title block (e.g. "A1.1"), split out from "name" so a caller doesn't have to re-parse it (null only on the rare sheet with no printed sheet number at all, e.g. some cover sheets); "sheetTitle" - just the sheet-title portion (e.g. "FIRST FLOOR PLAN"), same split-out reasoning; "classification" - exactly one of "floor_plan", "elevation", "section", "window_schedule", "door_schedule", "mechanical", "detail", "spec", "cover", "other", based on this sheet's actual primary content (a floor plan showing room layout = "floor_plan" even if it also carries a small window schedule table in the corner; a dedicated full-page window or door schedule = "window_schedule"/"door_schedule"; a mechanical/HVAC plan = "mechanical"; an enlarged detail callout = "detail"; a written specifications page = "spec"; the set's cover/index sheet = "cover"; anything else, including a site/plot plan, a structural/framing plan, or a survey = "other" - "other" is the deliberately conservative default for a sheet that doesn't fit the other 9, not a place to put a sheet you're merely unsure about); "classificationConfidence" - a number from 0 (pure guess) to 1 (certain), reflecting how confident you actually are in the classification just given, independent of how legible the sheet is otherwise - a low number here means a human should double check the classification, so report it honestly rather than defaulting to a high number out of habit; "sourceAuthority" - exactly one of "sealed_construction_document", "reference_only", "unknown", determined in this order: first, set "reference_only" if the sheet carries language stating its content is "for reference only" or "may not correspond with the other sheets in this set" (or equivalent). Otherwise, set "sealed_construction_document" ONLY if the sheet shows an actual professional (engineer/architect) seal or stamp graphic, or explicit issuance language such as "ISSUED FOR CONSTRUCTION" or "APPROVED FOR CONSTRUCTION" - do not infer this from a sheet simply looking detailed, official, or complete; most sheets in a typical residential set will NOT qualify, and that's the expected, normal outcome, not a gap. Otherwise (the common case), set "unknown". This is a real authority hierarchy for resolving conflicts between sheets (sealed_construction_document > unknown > reference_only), not a cosmetic label - see "Other rules" below for exactly how it's used. Also set "ceiling_insulation_callout_text": the verbatim text of any note printed ON THIS SPECIFIC SHEET stating a ceiling, attic, or roof insulation R-value (e.g. "R-30 MIN. INSULATION", "R-38 (MIN.) INSULATION AT CEILING/ROOF") - copied exactly as printed, or null if this sheet has no such callout. This is a plain per-sheet transcription, not a judgment about which sheet is correct - report what THIS sheet says even if you already know another sheet says something different; a downstream check compares every sheet's own callout independently, so withholding or reconciling them yourself here defeats the purpose. Also set "revisionDate": the most recent revision date or revision number, copied verbatim, but ONLY from an actual revision-specific marking - a revision table/block (often literally labeled "REVISIONS", with rows like "REV | DATE | DESCRIPTION"), a numbered revision triangle or tag near a specific change, or equivalent - e.g. "REV 2 03/15/2026". Do NOT use the sheet's ordinary issue date, plot date, or "DATE:" field in the title block for this - that field exists on every sheet regardless of whether anything was ever revised, and is a different fact (when the set was first issued, not evidence of a later change). Leave "revisionDate" null whenever there is no distinct revision-specific marking, even though the sheet obviously still has an ordinary issue date - this is the normal, expected case for a set with no post-issuance changes, not a gap to explain. And "revisionNote": a short note if this sheet shows a revision cloud (a hand-drawn or printed cloud/bubble outlining a changed area), a "SUPERSEDED" or "VOID" stamp, or any other visible sign the content was changed after initial issuance - null if none. Also set "page_number": which page number this sheet is within the uploaded document (1 = the first page you see, counting every page including cover/index sheets) - a plain mechanical count, not a judgment call; leave it null only for a single-image upload (not a multi-page PDF) or in the rare case you genuinely cannot tell which page you're looking at. Also set "printed_scale_text": the sheet's own printed scale notation, copied verbatim exactly as printed in its title block or graphic scale (e.g. "1/4\" = 1'-0\"", "3/16\"=1'-0\""), or null if this sheet shows no scale callout at all (a schedule or detail sheet with no plotted floor-plan scale, for instance) - a plain transcription, not a computation; do not calculate or estimate a scale yourself, only report what's literally printed. This list isn't just a record: every "source_sheet" you fill in below must name one of these exact sheets.
+STEP 1 — Sheet inventory. Before extracting any specific field, note every sheet you actually reviewed. For each, add one entry to "sheets": "name" exactly as printed in its title block (e.g. "A1.1", "REF-2", "C.S"); "sheetNumber" - just the sheet-number portion of the title block (e.g. "A1.1"), split out from "name" so a caller doesn't have to re-parse it (null only on the rare sheet with no printed sheet number at all, e.g. some cover sheets); "sheetTitle" - just the sheet-title portion (e.g. "FIRST FLOOR PLAN"), same split-out reasoning; "classification" - exactly one of "floor_plan", "elevation", "section", "window_schedule", "door_schedule", "mechanical", "detail", "spec", "cover", "other", based on this sheet's actual primary content (a floor plan showing room layout = "floor_plan" even if it also carries a small window schedule table in the corner; a dedicated full-page window or door schedule = "window_schedule"/"door_schedule"; a mechanical/HVAC plan = "mechanical"; an enlarged detail callout = "detail"; a written specifications page = "spec"; the set's cover/index sheet = "cover"; anything else, including a site/plot plan, a structural/framing plan, or a survey = "other" - "other" is the deliberately conservative default for a sheet that doesn't fit the other 9, not a place to put a sheet you're merely unsure about); "classificationConfidence" - a number from 0 (pure guess) to 1 (certain), reflecting how confident you actually are in the classification just given, independent of how legible the sheet is otherwise - a low number here means a human should double check the classification, so report it honestly rather than defaulting to a high number out of habit; "sourceAuthority" - exactly one of "sealed_construction_document", "reference_only", "unknown", determined in this order: first, set "reference_only" if the sheet carries language stating its content is "for reference only" or "may not correspond with the other sheets in this set" (or equivalent). Otherwise, set "sealed_construction_document" ONLY if the sheet shows an actual professional (engineer/architect) seal or stamp graphic, or explicit issuance language such as "ISSUED FOR CONSTRUCTION" or "APPROVED FOR CONSTRUCTION" - do not infer this from a sheet simply looking detailed, official, or complete; most sheets in a typical residential set will NOT qualify, and that's the expected, normal outcome, not a gap. Otherwise (the common case), set "unknown". This is a real authority hierarchy for resolving conflicts between sheets (sealed_construction_document > unknown > reference_only), not a cosmetic label - see "Other rules" below for exactly how it's used. Also set "ceiling_insulation_callout_text": the verbatim text of any note printed ON THIS SPECIFIC SHEET stating a ceiling, attic, or roof insulation R-value (e.g. "R-30 MIN. INSULATION", "R-38 (MIN.) INSULATION AT CEILING/ROOF") - copied exactly as printed, or null if this sheet has no such callout. This is a plain per-sheet transcription, not a judgment about which sheet is correct - report what THIS sheet says even if you already know another sheet says something different; a downstream check compares every sheet's own callout independently, so withholding or reconciling them yourself here defeats the purpose. Also set "revisionDate": the most recent revision date or revision number, copied verbatim, but ONLY from an actual revision-specific marking - a revision table/block (often literally labeled "REVISIONS", with rows like "REV | DATE | DESCRIPTION"), a numbered revision triangle or tag near a specific change, or equivalent - e.g. "REV 2 03/15/2026". Do NOT use the sheet's ordinary issue date, plot date, or "DATE:" field in the title block for this - that field exists on every sheet regardless of whether anything was ever revised, and is a different fact (when the set was first issued, not evidence of a later change). Leave "revisionDate" null whenever there is no distinct revision-specific marking, even though the sheet obviously still has an ordinary issue date - this is the normal, expected case for a set with no post-issuance changes, not a gap to explain. And "revisionNote": a short note if this sheet shows a revision cloud (a hand-drawn or printed cloud/bubble outlining a changed area), a "SUPERSEDED" or "VOID" stamp, or any other visible sign the content was changed after initial issuance - null if none. Also set "page_number": which page number this sheet is within the uploaded document (1 = the first page you see, counting every page including cover/index sheets) - a plain mechanical count, not a judgment call; leave it null only for a single-image upload (not a multi-page PDF) or in the rare case you genuinely cannot tell which page you're looking at. Also set "printed_scale_text": the sheet's own printed scale notation, copied verbatim exactly as printed in its title block or graphic scale (e.g. "1/4\" = 1'-0\"", "3/16\"=1'-0\""), or null if this sheet shows no scale callout at all (a schedule or detail sheet with no plotted floor-plan scale, for instance) - a plain transcription, not a computation; do not calculate or estimate a scale yourself, only report what's literally printed. Also set "all_printed_scale_texts": EVERY scale notation printed anywhere on this sheet, each copied verbatim, one entry per drawing that carries its own scale - the main drawing's title-block scale, plus any enlarged plan, detail, section or inset drawn on the same sheet with its own scale under its title (e.g. ["1/4\" = 1'-0\"", "1/2\" = 1'-0\""]), and "NTS" / "NOT TO SCALE" exactly as printed if any drawing on the sheet is marked that way. Include the main scale here too, even though it is also in "printed_scale_text". Use [] if the sheet has no scale notation at all. Do not merge, convert or deduplicate - list what is printed; a downstream check decides whether they differ. This list isn't just a record: every "source_sheet" you fill in below must name one of these exact sheets.
 
 ${buildOrientationStep2(knownOrientation)}
 
@@ -933,8 +1008,58 @@ Other rules:
 - Set "unresolved": true on the building envelope object, or on any individual room, whenever the drawing is ambiguous, illegible, or you are guessing rather than reading a clearly labeled figure. Whenever you set "unresolved": true on a room, always fill "reason" with a short, specific explanation a field technician can act on (e.g. "no orientation marker - exposure cannot be determined", "room label illegible", "floor area not dimensioned"). Leave "reason" null only when "unresolved" is false.
 - Do not invent room names if none are labeled — use a generic label like "Room 1" and mark it unresolved with an appropriate reason.
 - Revision concern ("revisionConcern", document-level, conditional): after reviewing every sheet's "revisionDate"/"revisionNote" from STEP 1, set this ONLY when you have a SPECIFIC, articulable reason to suspect the uploaded set is not the latest revision - e.g. a general note, sheet index, or one sheet's own revision block references a change (a room addition, a dimension change, a note explicitly saying "see rev. 3") that the actual plan sheets in THIS upload do not show; or sheets in the same set carry meaningfully inconsistent revision dates suggesting a stale mix rather than a single coherent issuance. State specifically what you found and why it's concerning. Leave this null in the ordinary case - a clean set with consistent or no revision markings at all is normal and unremarkable, not evidence of a problem; do not speculate or flag this "just in case."
+- Classification discipline: use "floor_plan" ONLY for whole-story architectural floor plans (Ground/1st/2nd/3rd/4th floor plans). Classify enlarged kitchen/bath/pantry plans and interior elevations as "detail" (still extract their fixtures, equipment, finishes, and notes, but do not classify them as "floor_plan" or create duplicate whole-house rooms from them). Classify electrical / power & lighting / reflected ceiling / framing / foundation / roof plans as "other" or "detail" (and HVAC schematics as "mechanical"), NEVER as "floor_plan". When a single floor-plan sheet contains two stories side by side (e.g. Ground + 2nd Floor on A-3, or 3rd + 4th Floor on A-4), list every room on both stories with that sheet's name as "source_sheet" and include the floor level in the room name when the same name repeats across floors (e.g. "Stairwell (1st Floor)", "Stairwell (2nd Floor)").
+- Every page in the attached PDF MUST have its own entry in "sheets" with its exact 1-based "page_number" and "classification" — never skip, drop, or combine pages.
+- Conciseness: keep "orientation.description", "reason", and "revisionNote" brief and factual (1 concise sentence, under ~150 characters); never ramble or repeat sheet lists inside "reason" or "orientation.description". Keep "room_label_text" to the room's own printed label, dimensions, and ceiling-height callout only (omit unrelated general notes).
 - Never include ACH50, occupant count, or indoor design temperatures anywhere in your output. Those values are never extracted from drawings and must always be entered manually by the estimator.
 - Output ONLY the JSON object described above.`;
+}
+
+export type ChunkPromptScope = {
+  startPage: number;
+  endPage: number;
+  totalPages: number;
+};
+
+/**
+ * Wraps the full extraction prompt with explicit page-slice scope so a multi-page
+ * PDF can be extracted in balanced chunks and merged deterministically without
+ * losing any sheet, room, envelope fact, or schedule.
+ */
+export function buildChunkExtractionPrompt(
+  knownOrientation: KnownBuildingOrientation | null,
+  chunk: ChunkPromptScope,
+): string {
+  const sliceLen = chunk.endPage - chunk.startPage + 1;
+  const header = [
+    `CHUNK SCOPE: You are extracting original pages ${chunk.startPage}–${chunk.endPage} of a ${chunk.totalPages}-page drawing set.`,
+    `The attached PDF contains ONLY those ${sliceLen} page(s) (local page 1 = original page ${chunk.startPage}, local page ${sliceLen} = original page ${chunk.endPage}).`,
+    `- Every single page in this slice MUST appear in "sheets" with its ORIGINAL 1-based "page_number" (${chunk.startPage} through ${chunk.endPage}). Do not skip any page.`,
+    `- Extract every sheet, room, building_envelope fact, window/door schedule, HVAC equipment/zoning note, square footage summary, water heater, and orientation cue visible on THESE pages.`,
+    `- Leave arrays empty ([]) and envelope fields null if not shown on these pages — separate passes cover the remaining pages and will be merged deterministically. Do not write long reasons explaining that other pages are absent.`,
+    "",
+  ].join("\n");
+  return header + buildExtractionPrompt(knownOrientation);
+}
+
+/**
+ * Two-pass fallback prompt when a single dense page (or image) still exceeds
+ * the output token ceiling: pass "metadata" extracts sheets, orientation,
+ * building_envelope, and schedules with rooms=[]; pass "rooms" extracts rooms[].
+ */
+export function buildSplitPassPrompt(
+  knownOrientation: KnownBuildingOrientation | null,
+  pass: "metadata" | "rooms",
+  chunk?: ChunkPromptScope,
+): string {
+  const base = chunk
+    ? buildChunkExtractionPrompt(knownOrientation, chunk)
+    : buildExtractionPrompt(knownOrientation);
+  const directive =
+    pass === "metadata"
+      ? `SPLIT PASS (1 of 2 — METADATA & SCHEDULES ONLY): Extract "orientation", "sheets" (every page), "building_envelope", "window_schedule", "door_schedule", "hvac_equipment", "hvac_zoning", "square_footage_summary", "water_heaters", and "revisionConcern" completely. Set "rooms": [] (a separate pass extracts all rooms).\n\n`
+      : `SPLIT PASS (2 of 2 — ROOMS ONLY): Extract EVERY room into "rooms" completely (and include minimal "sheets" entries with name and page_number so source_sheet matches). Leave "window_schedule", "door_schedule", "hvac_equipment", "hvac_zoning", "square_footage_summary", and "water_heaters" as [].\n\n`;
+  return directive + base;
 }
 
 // -----------------------------------------------------------------------
@@ -1019,6 +1144,9 @@ export function collectUnresolvedItems(
 
   const envelope = extraction.building_envelope;
   (Object.keys(envelope) as (keyof ExtractedEnvelope)[]).forEach((key) => {
+    // Design choices (duct insulation spec, minimum duct diameter,
+    // equipment location) are asked at Manual D / Equipment, not here.
+    if (isDesignChoiceEnvelopeField(key)) return;
     if (envelope[key]?.unresolved) items.push(`building_envelope.${key}`);
   });
 
@@ -1027,12 +1155,8 @@ export function collectUnresolvedItems(
       const label = `room[${index}]:${room.name || "unnamed"}`;
       items.push(room.reason ? `${label} - ${room.reason}` : label);
     }
-    if (room.duct_location?.unresolved) {
-      items.push(`room[${index}].duct_location:${room.name || "unnamed"}`);
-    }
-    if (room.duct_insulation_r_value?.unresolved) {
-      items.push(`room[${index}].duct_insulation_r_value:${room.name || "unnamed"}`);
-    }
+    // Per-room duct fields are not emitted: duct location and insulation
+    // are confirmed once per project in Rooms & Envelope (stage 7).
     if (room.room_position?.unresolved) {
       const label = `room[${index}].position:${room.name || "unnamed"}`;
       items.push(room.room_position.reason ? `${label} - ${room.room_position.reason}` : label);
@@ -1060,7 +1184,12 @@ export function collectUnresolvedItems(
     // logic at all. Mirrors lib/dataCompleteness.ts's own two room-level
     // checks exactly (missing floor area; floor area present but no
     // walls) - same nesting, same reasoning, so the two stay consistent.
-    if (room.floor_area_sqft == null) {
+    if (room.wall_check?.status === "review") {
+      items.push(`room[${index}].walls:${room.name || "unnamed"} - ${room.wall_check.reason}`);
+    }
+    if (room.floor_area_check?.status === "review") {
+      items.push(`room[${index}].floor_area:${room.name || "unnamed"} - ${room.floor_area_check.reason}`);
+    } else if (room.floor_area_sqft == null) {
       items.push(`room[${index}].floor_area:${room.name || "unnamed"}`);
     } else {
       const hasAnyWall = [
@@ -1100,7 +1229,10 @@ export function collectUnresolvedItems(
   // unresolved is a genuine per-item judgment worth surfacing
   // individually, this is a single standing category-level caveat.
   const windowScheduleEntries = extraction.window_schedule ?? [];
-  if (windowScheduleEntries.length > 0) {
+  const hasVisionOnlyWindowSched = windowScheduleEntries.some(
+    (entry) => entry.unresolved && !entry.reason?.includes("schedule says"),
+  );
+  if (windowScheduleEntries.length > 0 && hasVisionOnlyWindowSched) {
     items.push(
       `window_schedule: ${windowScheduleEntries.length} entries need verification against the source drawing - table-transcription accuracy not yet proven reliable`,
     );
@@ -1130,6 +1262,10 @@ export function collectUnresolvedItems(
   // here (not a count, since there's only ever one) is itself the signal.
   if (extraction.revisionConcern) {
     items.push(`revision concern: ${extraction.revisionConcern}`);
+  }
+
+  for (const d of extraction.elevations?.discrepancies ?? []) {
+    items.push(`elevation: ${d}`);
   }
 
   // Takeoff-pipeline v2, Stage 1 ("Sheets classified with low confidence
@@ -1322,11 +1458,20 @@ export function computeRoomVolumes(extraction: DrawingExtraction): DrawingExtrac
 
 const DUCT_FALLBACK_LOCATION = "Attic-Unconditioned";
 const DUCT_FALLBACK_R_VALUE = 8;
+const NO_DUCT_FALLBACK = /\b(GARAGE|CARPORT|PORCH|ATTIC|STAIR|UNFINISHED)\b/i;
 
 export function applyDuctFallbackDefaults(extraction: DrawingExtraction): DrawingExtraction {
   return {
     ...extraction,
     rooms: extraction.rooms.map((room) => {
+      if (NO_DUCT_FALLBACK.test(room.name) || NO_DUCT_FALLBACK.test(room.room_label_text ?? "") || NO_DUCT_FALLBACK.test(room.label_text_exact ?? "")) {
+        return {
+          ...room,
+          ...(room.duct_location ? { duct_location: { ...room.duct_location, value: null, unresolved: false } } : {}),
+          ...(room.duct_insulation_r_value ? { duct_insulation_r_value: { ...room.duct_insulation_r_value, value: null, unresolved: false } } : {}),
+          ...(room.duct_source !== undefined ? { duct_source: null } : {}),
+        };
+      }
       // Safety net: even with EXTRACTION_PROMPT now listing exact enum
       // values, the model's duct_location is still free-text-derived and
       // can drift back to something like "attic" instead of
@@ -1352,8 +1497,11 @@ export function applyDuctFallbackDefaults(extraction: DrawingExtraction): Drawin
         // no drawing evidence at all, filled from a construction-based
         // default. The model itself is instructed never to set "assumed"
         // on its own output; this is where it actually gets applied.
-        duct_location: { value: DUCT_FALLBACK_LOCATION, unresolved: true, certainty: "assumed" },
-        duct_insulation_r_value: { value: DUCT_FALLBACK_R_VALUE, unresolved: true, certainty: "assumed" },
+        // Not unresolved: the duct default is no longer a Field Review item.
+        // The project-level supply duct setting (Rooms & Envelope, stage 7)
+        // is what a person confirms, and rooms inherit it.
+        duct_location: { value: DUCT_FALLBACK_LOCATION, unresolved: false, certainty: "assumed" },
+        duct_insulation_r_value: { value: DUCT_FALLBACK_R_VALUE, unresolved: false, certainty: "assumed" },
         duct_source: "default" as const,
         duct_confidence: null,
       };

@@ -304,6 +304,7 @@ function renderPerSystemSummaryPage(data: ReportData, org: OrgBranding): string 
                 <tr><td>Selected</td><td class="num">${esc(eq.equipment.manufacturer)} ${esc(eq.equipment.modelNumber)}</td></tr>
                 <tr><td>Interpolated capacity at design</td><td class="num">${fmt(eq.coolingCapacityAtDesign?.totalCapacityBtu)} Btuh (${pct(eq.coolingPercentOfLoad)} of load)</td></tr>
                 <tr><td>Rated airflow</td><td class="num">${eq.equipment.ratedCfm ?? "—"} CFM</td></tr>
+                ${r.equipmentLocation ? `<tr><td>Equipment location</td><td class="num">${esc(r.equipmentLocation.location)}${r.equipmentLocation.confirmed ? "" : " (not yet confirmed)"}</td></tr>` : ""}
                 <tr><td>Within ACCA sizing window</td><td class="num">${eq.withinCoolingWindow ? '<span class="badge badge-pass">Pass</span>' : '<span class="badge badge-fail">Fail</span>'}</td></tr>
               </table>`
             : `<p class="muted">No equipment selected.</p>`
@@ -991,6 +992,13 @@ function renderAhuInstallationDetailBlock(
 // and pressure drop are the same math sizeDuctRun always performed,
 // simply surfaced per segment instead of only feeding the final diameter.
 // ---------------------------------------------------------------------------
+function renderManualDDesignNote(r: NonNullable<ReportData["residential"]>): string {
+  const d = r.manualDDesign;
+  if (!d) return "";
+  const min = d.ductMinimumDiameterIn != null ? `${fmt1(d.ductMinimumDiameterIn)}" minimum duct diameter` : "no project minimum duct diameter";
+  return `<p class="muted" style="font-size:11px;">Duct insulation spec: ${esc(d.ductInsulationSpec)}; ${min}${d.confirmed ? " (confirmed at Manual D)" : " (not yet confirmed at Manual D; sizing does not apply a minimum)"}.</p>`;
+}
+
 function renderDuctSizingSchedulePage(data: ReportData, org: OrgBranding): string {
   const r = data.residential!;
   const sizedByRunId = new Map(r.ductSchedule.map((s) => [s.runId, s]));
@@ -1051,6 +1059,7 @@ function renderDuctSizingSchedulePage(data: ReportData, org: OrgBranding): strin
        Manual D. CFM traces to each room's Manual J-derived required airflow. Fitting equivalent lengths are
        real ACCA Manual D Appendix 3 values (elbow/branch-takeoff), not estimated.
      </p>
+     ${renderManualDDesignNote(r)}
      ${sections}`,
     data,
   );

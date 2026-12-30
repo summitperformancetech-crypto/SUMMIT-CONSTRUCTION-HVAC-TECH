@@ -12,8 +12,23 @@
 //     single-stroke line drawn straight across both rooms must not
 //     create a third wall and must not merge or split either room.
 import { describe, it, expect } from "vitest";
-import { runRoomGeometryStage } from "../roomGeometryPipeline";
+import { runRoomGeometryStage, looksLikeRealRoomName } from "../roomGeometryPipeline";
 import type { ParsedPage, NormSegment, TextRun } from "../pdfRoomGeometry";
+
+describe("looksLikeRealRoomName", () => {
+  it.each(["LINEN", "SHLVS", "SHELVES", "HDR", "KNEE SPACE", "CLG", "C.O.", "6A/A8.0", "N"])(
+    "rejects the fixture/tag/abbreviation-only candidate %s",
+    (text) => {
+      expect(looksLikeRealRoomName(text)).toBe(false);
+    },
+  );
+  it.each(["LINEN CLOSET", "BEDROOM #2", "2-Car Garage", "CUSTOM FISH TANK", "Master Bathroom"])(
+    "accepts the real room name %s",
+    (text) => {
+      expect(looksLikeRealRoomName(text)).toBe(true);
+    },
+  );
+});
 
 const RENDER_W = 1000;
 const RENDER_H = 600;

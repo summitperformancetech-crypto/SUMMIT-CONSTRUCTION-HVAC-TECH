@@ -14,7 +14,9 @@
 // bundle server-side; tests drive `computePipelineState` directly.
 
 import { isCardinalCompass, type Compass8 } from "./constants/compass";
-import { countUnresolvedFields, resolutionKey, type FieldResolution } from "./fieldResolutions";
+import { unappliedFloorAreas } from "./roomArea";
+import { floorsCheckFor, unappliedWalls, type WallColumns } from "./roomWalls";
+import { countUnresolvedFields, latestResolutions, resolutionKey, type FieldResolution } from "./fieldResolutions";
 import { checkDataCompleteness } from "./dataCompleteness";
 import {
   listOutstandingProposals,
@@ -25,12 +27,15 @@ import {
 } from "./aiProposals";
 import type { DrawingExtraction } from "./drawingExtraction";
 import type { ManualJResult } from "./manualJ";
+import { projectDuctSetting } from "./ductSystem";
+import { equipmentLocation, manualDDesign, type EquipmentLocationRow, type ManualDDesignRow } from "./designChoices";
 
 export const PIPELINE_STAGES = [
   "project",
   "climate",
-  "orientation",
   "drawings",
+  "orientation",
+  "takeoff",
   "field_review",
   "rooms_envelope",
   "zones",
@@ -46,8 +51,9 @@ export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 export const PIPELINE_STAGE_LABEL: Record<PipelineStage, string> = {
   project: "Project",
   climate: "Climate",
-  orientation: "Orientation",
   drawings: "Drawings",
+  orientation: "Orientation",
+  takeoff: "Takeoff",
   field_review: "Field Review",
   rooms_envelope: "Rooms & Envelope",
   zones: "Zones",
@@ -95,7 +101,14 @@ export type PipelineProjectInput = {
   building_front_faces: Compass8 | null;
   hvac_system_configuration: string;
   finalized_at: string | null;
-};
+  // Project-level supply duct setting (Rooms & Envelope, stage 7). Optional
+  // so older callers/tests that don't supply them still type-check; absent
+  // means "not confirmed".
+  supply_duct_location?: string | null;
+  supply_duct_insulation_r_value?: number | null;
+  supply_duct_confirmed_at?: string | null;
+  attic_construction_type?: string | null;
+} & ManualDDesignRow & EquipmentLocationRow;
 
 export type PipelineClimateInput = {
   winter_design_temp_f: number | null;
@@ -108,6 +121,7 @@ export type PipelineRoomInput = {
   name: string;
   is_conditioned: boolean;
   floor_area_sqft: number | null;
+  net_area_sqft?: number | null;
   zone_id: string | null;
   position_x_norm: number | null;
   position_y_norm: number | null;
@@ -119,7 +133,9 @@ export type PipelineRoomInput = {
   window_south_area_sqft: number | null;
   window_east_area_sqft: number | null;
   window_west_area_sqft: number | null;
-};
+  ceiling_exposed?: boolean;
+  ceiling_height_ft?: number | null;
+} & Partial<WallColumns>;
 
 export type PipelineZoneInput = {
   id: string;
@@ -256,6 +272,55 @@ export function drawingsExitGate(i: PipelineInput): GateResult {
   return { met: blockers.length === 0, blockers, progressed: true };
 }
 
+const WORD_TO_COMPASS: Record<string, Compass8> = {
+  north: "N", n: "N",
+  northeast: "NE", "north-east": "NE", ne: "NE",
+  east: "E", e: "E",
+  southeast: "SE", "south-east": "SE", se: "SE",
+  south: "S", s: "S",
+  southwest: "SW", "south-west": "SW", sw: "SW",
+  west: "W", w: "W",
+  northwest: "NW", "north-west": "NW", nw: "NW",
+};
+
+/** Pre-fills Stage 4 (Orientation) from a completed drawing's detected
+ *  north arrow / site plan orientation note (e.g. "front elevation faces W").
+ *  Returns null if no drawing detected true compass orientation. */
+export function suggestedFrontFacesFromDrawings(
+  drawings: Pick<PipelineDrawingInput, "extraction_status" | "extracted_data">[],
+): { direction: Compass8; source: string } | null {
+  for (const d of drawings) {
+    if (d.extraction_status !== "completed" || !d.extracted_data?.orientation?.detected) continue;
+    const desc = d.extracted_data.orientation.description;
+    if (!desc) continue;
+    const m = desc.match(
+      /front(?:\s+(?:elevation|entry|door|facade|of\s+house))?\s+(?:faces|facing)\s+(north-?east|north-?west|south-?east|south-?west|north|south|east|west|ne|nw|se|sw|n|s|e|w)\b/i,
+    );
+    if (m) {
+      const dir = WORD_TO_COMPASS[m[1].toLowerCase()];
+      if (dir) return { direction: dir, source: desc };
+    }
+  }
+  return null;
+}
+
+/** Stage 5 (Takeoff): runs right after Drawings and Orientation, auto-populating
+ *  Rooms & Envelope and Zones from the traced floor-plan takeoff. */
+export function takeoffExitGate(i: PipelineInput): GateResult {
+  const blockers: string[] = [];
+  const cond = conditionedRooms(i);
+  if (cond.length === 0) {
+    blockers.push("Takeoff has not populated conditioned rooms from the drawings yet.");
+  }
+  const unzoned = cond.filter((r) => !r.zone_id);
+  if (cond.length > 0 && (i.zones.length === 0 || unzoned.length > 0)) {
+    blockers.push(
+      `Takeoff has not populated initial zones for ${unzoned.length || cond.length} conditioned room(s) yet.`,
+    );
+  }
+  return { met: blockers.length === 0, blockers, progressed: i.rooms.length > 0 || i.zones.length > 0 };
+}
+
 export function fieldReviewExitGate(i: PipelineInput, rk: ReadonlySet<string>): GateResult {
   const count = countUnresolvedFields(i.drawings, rk as Set<string>, i.project.id);
   return {
@@ -268,6 +333,12 @@ export function fieldReviewExitGate(i: PipelineInput, rk: ReadonlySet<string>): 
   };
 }
 
+/** The project supply duct setting counts as answered only once a person
+ *  confirmed it (a pre-fill from the attic type is not an answer). */
+export function projectDuctSettingConfirmed(p: PipelineProjectInput): boolean {
+  return projectDuctSetting(p).confirmed;
+}
+
 export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>): GateResult {
   const blockers: string[] = [];
   const cond = conditionedRooms(i);
@@ -275,8 +346,35 @@ export function roomsEnvelopeExitGate(i: PipelineInput, rk: ReadonlySet<string>)
   for (const w of checkDataCompleteness(i.rooms)) {
     blockers.push(w.roomName ? `${w.roomName}: ${w.reason}` : w.reason);
   }
+  // Reading a drawing again does not update rooms that already exist until
+  // someone applies it, so a settled size could sit unused.
+  const latest = latestResolutions(i.fieldResolutions);
+  for (const a of unappliedFloorAreas(i.drawings, i.rooms, (t, id, f) => latest.get(resolutionKey(t, id, f)))) {
+    blockers.push(
+      `${a.name}: the drawing now gives ${a.to.toFixed(0)} sf but the load still uses ${a.from == null ? "no size" : `${a.from.toFixed(0)} sf`}. Open the drawing under Drawings and click "Re-Apply / Update Form".`,
+    );
+  }
+  for (const name of unappliedWalls(i.drawings, i.rooms, i.project.building_front_faces, (t, id, f) => latest.get(resolutionKey(t, id, f)))) {
+    blockers.push(`${name}: the load does not use the latest outside walls and windows yet. Open the drawing under Drawings and click "Re-Apply / Update Form".`);
+  }
+  const wallsMeasured = i.drawings.some((d) => d.extracted_data?.rooms.some((r) => r.wall_check));
+  // Wall area is length times height, so with no height the walls count as zero.
+  for (const r of wallsMeasured ? cond : []) {
+    const ft = (r.wall_north_len_ft ?? 0) + (r.wall_south_len_ft ?? 0) + (r.wall_east_len_ft ?? 0) + (r.wall_west_len_ft ?? 0);
+    if (ft > 0 && r.ceiling_height_ft === null) blockers.push(`${r.name}: no ceiling height, so its outside walls count as zero. Edit the room and enter one.`);
+  }
+  // Every house has some ceiling under an attic or roof.
+  if (cond.length > 0 && cond.every((r) => r.ceiling_exposed === false) && i.drawings.some((d) => floorsCheckFor(d.id, i.drawings))) {
+    blockers.push("No room is marked as having an attic or roof above it, so the ceiling load is zero. Edit the rooms on the top floor and turn on the exposed ceiling.");
+  }
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.rooms));
   if (proposalPending) blockers.push("The AI-proposed room set has not been Accepted or Overridden.");
+  // Duct location and insulation are confirmed once here, for the whole
+  // project, before Manual J (stage 9) uses them for duct gains/losses.
+  // A project that is already Finalized is left alone.
+  if (!projectDuctSettingConfirmed(i.project) && i.project.finalized_at == null) {
+    blockers.push('The supply duct location and insulation have not been confirmed. Answer "Where do the supply ducts run?" at the top of Rooms & Envelope and press Confirm.');
+  }
   return {
     met: blockers.length === 0,
     blockers,
@@ -390,6 +488,12 @@ export function manualDExitGate(i: PipelineInput, rk: ReadonlySet<string>): Gate
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.ductDesign));
   if (cond.length > 0 && proposalPending)
     blockers.push("The Manual D duct-design proposal has not been Accepted or Overridden.");
+  // Duct insulation spec and minimum duct diameter are design choices
+  // confirmed here, not Field Review items. Already-Finalized projects
+  // are left alone.
+  if (i.project.finalized_at == null && !manualDDesign(i.project).confirmed) {
+    blockers.push('The duct insulation spec and minimum duct diameter have not been confirmed. Check "Duct insulation spec and minimum duct size" at the top of Manual D and press Confirm.');
+  }
   return {
     met: blockers.length === 0,
     blockers,
@@ -417,6 +521,11 @@ export function equipmentExitGate(i: PipelineInput): GateResult {
     } else {
       confirmed += 1;
     }
+  }
+  // Equipment location is a design choice confirmed here, not a Field
+  // Review item. Already-Finalized projects are left alone.
+  if (i.project.finalized_at == null && !equipmentLocation(i.project).confirmed) {
+    blockers.push('The HVAC equipment location has not been confirmed. Check "Where is the HVAC equipment located?" at the top of Equipment and press Confirm.');
   }
   return { met: blockers.length === 0, blockers, progressed: confirmed > 0 };
 }
@@ -475,8 +584,9 @@ const STAGE_GATES: Record<
 > = {
   project: (i) => projectExitGate(i),
   climate: (i) => climateExitGate(i),
-  orientation: (i, rk) => orientationExitGate(i, rk),
   drawings: (i) => drawingsExitGate(i),
+  orientation: (i, rk) => orientationExitGate(i, rk),
+  takeoff: (i) => takeoffExitGate(i),
   field_review: (i, rk) => fieldReviewExitGate(i, rk),
   rooms_envelope: (i, rk) => roomsEnvelopeExitGate(i, rk),
   zones: (i, rk) => zonesExitGate(i, rk),

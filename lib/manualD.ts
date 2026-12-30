@@ -413,6 +413,9 @@ export function sizeDuctRun(
   cfm: number,
   zoneFrictionRate: number,
   table: DuctSizingTableRow[],
+  /** Project minimum duct diameter (Manual D design choice, stage 11).
+   *  Null/undefined = no minimum, the sizing is unchanged. */
+  minimumDiameterIn?: number | null,
 ): DuctSizingResult {
   const { row, exceedsTableRange } = lookupRoundDuct(cfm, zoneFrictionRate, table);
   const maxVelocity = run.runType === "trunk" ? TRUNK_MAX_VELOCITY_FPM : BRANCH_MAX_VELOCITY_FPM;
@@ -431,6 +434,27 @@ export function sizeDuctRun(
     diameterIn = null;
     const areaSqft = (widthIn * heightIn) / 144;
     velocityFpm = cfm / areaSqft;
+  }
+
+  // Enforce the confirmed project minimum duct diameter. Round runs are
+  // raised to the smallest tabulated size at or above the minimum (or the
+  // minimum itself); rectangular runs are widened until their equivalent
+  // diameter reaches it. Velocity is recomputed for the larger size.
+  if (minimumDiameterIn != null && minimumDiameterIn > 0) {
+    if (run.ductShape !== "rectangular" && diameterIn != null && diameterIn < minimumDiameterIn) {
+      const rows = table
+        .filter((r) => r.frictionRate === row.frictionRate && r.diameterIn >= minimumDiameterIn)
+        .sort((a, b) => a.diameterIn - b.diameterIn);
+      diameterIn = rows[0]?.diameterIn ?? minimumDiameterIn;
+      const areaSqft = (Math.PI * Math.pow(diameterIn / 2, 2)) / 144;
+      velocityFpm = areaSqft > 0 ? cfm / areaSqft : velocityFpm;
+    } else if (run.ductShape === "rectangular" && widthIn != null && heightIn != null) {
+      if (huebscherEquivalentDiameter(widthIn, heightIn) < minimumDiameterIn) {
+        widthIn = Math.max(widthIn, solveRectangularWidth(minimumDiameterIn, heightIn));
+        const areaSqft = (widthIn * heightIn) / 144;
+        velocityFpm = areaSqft > 0 ? cfm / areaSqft : velocityFpm;
+      }
+    }
   }
 
   const velocityWarning =
@@ -471,6 +495,7 @@ export function computeManualD(
   requiredCfmByRoom: Map<string, number | null>,
   availableStaticPressureIwc: number | null,
   table: DuctSizingTableRow[],
+  minimumDiameterIn?: number | null,
 ): DuctSizingResult[] {
   const frictionRateByZone = computeZoneFrictionRates(ductRuns, availableStaticPressureIwc);
 
@@ -518,7 +543,7 @@ export function computeManualD(
       continue;
     }
 
-    results.push(sizeDuctRun(run, cfm, frictionRate, table));
+    results.push(sizeDuctRun(run, cfm, frictionRate, table, minimumDiameterIn));
   }
   return results;
 }

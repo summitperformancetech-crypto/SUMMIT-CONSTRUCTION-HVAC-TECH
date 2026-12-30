@@ -118,6 +118,7 @@ export function RoomForm({
   submitLabel,
   roomTypeDefaults,
   zones,
+  ductInheritance,
 }: {
   initialValues: RoomFormValues;
   onSubmit: (values: RoomFormValues) => Promise<void>;
@@ -125,6 +126,7 @@ export function RoomForm({
   submitLabel: string;
   roomTypeDefaults: RoomTypeDefault[];
   zones: ManualJZone[];
+  ductInheritance?: string;
 }) {
   const [values, setValues] = useState(initialValues);
   const [saving, setSaving] = useState(false);
@@ -325,8 +327,8 @@ export function RoomForm({
           />
         </div>
         <p className="text-xs text-brand-grey-text">
-          Saving this form always marks duct data as manually confirmed, overwriting any
-          AI-extracted or construction-based default value.
+          {ductInheritance ??
+            "Leave both blank to use the project supply duct setting. Enter a value only if this room's ducts are different."}
         </p>
       </fieldset>
 

@@ -55,3 +55,8 @@ CLAUD-HISTORY-COMPLETE-RECORD/
 REFERENCE-DOCS/*.pdf
 REFERENCE-DOCS/*.PDF
 reference/
+
+# Real-sheet raster-geometry test fixtures (hand-measured golden data +
+# a cached render of a real client drawing) - never commit these, see
+# lib/__tests__/rasterRoomGeometry.realSheet.test.mts.
+lib/__tests__/local-fixtures/

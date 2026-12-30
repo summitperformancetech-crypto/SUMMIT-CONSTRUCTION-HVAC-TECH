@@ -14,11 +14,17 @@ import {
   type FieldResolution,
 } from "@/lib/fieldResolutions";
 import { FieldResolutionBadge } from "@/components/field-resolution-badge";
+import { SheetScaleReview } from "@/components/sheet-scale-review";
+import { FloorAreaReview } from "@/components/floor-area-review";
+import { FloorsReview, WallReview } from "@/components/wall-review";
+import { decideFloorArea, floorAreaReviewField, pendingFloorAreas } from "@/lib/roomArea";
+import { decideWalls, floorsCheckFor, pendingWalls, wallReviewField } from "@/lib/roomWalls";
 import type { Compass8 } from "@/lib/constants/compass";
 import type {
   ApplyExtractedDataResult,
   ExtractableEnvelopeFields,
 } from "@/components/manual-j-workflow";
+import { buildEnvelopeAndRoomsForApply } from "@/lib/extractionApply";
 
 const STATUS_LABEL: Record<DrawingRow["extraction_status"], string> = {
   pending: "Processing…",
@@ -68,6 +74,24 @@ export function DrawingsSection({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const resolutionMap = useMemo(() => latestResolutions(resolutions), [resolutions]);
+  const pendingAreas = useMemo(
+    () =>
+      new Set(
+        pendingFloorAreas(drawings, (id, field) => resolutionMap.has(resolutionKey("drawings", id, field))).map(
+          (p) => `${p.drawingId}:${p.index}`,
+        ),
+      ),
+    [drawings, resolutionMap],
+  );
+  const pendingWallRooms = useMemo(
+    () =>
+      new Set(
+        pendingWalls(drawings, (id, field) => resolutionMap.has(resolutionKey("drawings", id, field))).map(
+          (p) => `${p.drawingId}:${p.index}`,
+        ),
+      ),
+    [drawings, resolutionMap],
+  );
 
   const [floorPlanPageInputs, setFloorPlanPageInputs] = useState<Record<string, string>>({});
   const [floorPlanError, setFloorPlanError] = useState<string | null>(null);
@@ -249,104 +273,25 @@ export function DrawingsSection({
     }
   }
 
-  // Prefers a resolved final_value over the raw AI-extracted value when one
-  // exists (Section 3 data-integrity requirement) - e.g. a tech overrode a
-  // misread "R-19" to the correct "R-13" via the Unresolved badge before
-  // clicking Apply. Falls back to the raw extracted value when unresolved,
-  // same as before Section 3 existed.
-  function resolvedEnvelopeNumber(fieldName: string, rawValue: number | null): number | null {
-    const resolution = resolutionMap.get(resolutionKey("projects", projectId, fieldName));
-    if (!resolution?.final_value) return rawValue;
-    const parsed = Number(resolution.final_value);
-    return Number.isFinite(parsed) ? parsed : rawValue;
-  }
-
-  function resolvedEnvelopeString(fieldName: string, rawValue: string | null): string | null {
-    const resolution = resolutionMap.get(resolutionKey("projects", projectId, fieldName));
-    return resolution?.final_value ?? rawValue;
-  }
-
-  // Same "prefer the human-resolved value" rule as resolvedEnvelopeNumber/
-  // resolvedEnvelopeString above, applied to a room's per-drawing duct
-  // fields (table_name="drawings", field_name="room[<index>].duct_*" - see
-  // migration 20260810195313_add_field_resolutions.sql). Without this,
-  // clicking "Accept"/"Override" on a duct Unresolved badge only recorded
-  // an audit row and never changed what "Apply to Form" actually sends
-  // through to the room record.
-  function resolvedRoom(drawingId: string, index: number, room: ExtractedRoom): ExtractedRoom {
-    const locResolution = resolutionMap.get(
-      resolutionKey("drawings", drawingId, `room[${index}].duct_location`),
-    );
-    const rResolution = resolutionMap.get(
-      resolutionKey("drawings", drawingId, `room[${index}].duct_insulation_r_value`),
-    );
-    if (!locResolution && !rResolution) return room;
-    return {
-      ...room,
-      duct_location: locResolution
-        ? { value: locResolution.final_value, unresolved: false }
-        : room.duct_location,
-      duct_insulation_r_value: rResolution
-        ? {
-            value: rResolution.final_value != null ? Number(rResolution.final_value) : null,
-            unresolved: false,
-          }
-        : room.duct_insulation_r_value,
-    };
-  }
-
   async function handleApply(drawing: DrawingRow) {
     if (!drawing.extracted_data) return;
     setApplying(true);
     setApplyMessage(null);
     setApplyMessageIsError(false);
 
-    const envelope: ExtractableEnvelopeFields = {
-      wall_insulation_r_value: resolvedEnvelopeNumber(
-        "wall_insulation_r_value",
-        drawing.extracted_data.building_envelope.wall_insulation_r_value.value,
-      ),
-      ceiling_insulation_r_value: resolvedEnvelopeNumber(
-        "ceiling_insulation_r_value",
-        drawing.extracted_data.building_envelope.ceiling_insulation_r_value.value,
-      ),
-      floor_insulation_r_value: resolvedEnvelopeNumber(
-        "floor_insulation_r_value",
-        drawing.extracted_data.building_envelope.floor_insulation_r_value.value,
-      ),
-      foundation_type: resolvedEnvelopeString(
-        "foundation_type",
-        drawing.extracted_data.building_envelope.foundation_type.value,
-      ),
-      window_type: resolvedEnvelopeString(
-        "window_type",
-        drawing.extracted_data.building_envelope.window_type.value,
-      ),
-      window_count: resolvedEnvelopeNumber(
-        "window_count",
-        drawing.extracted_data.building_envelope.window_count.value,
-      ),
-      // Unlike its siblings above, this has no projects column - it's a
-      // building-wide default broadcast to rooms lacking one, not saved via
-      // handleSaveEnvelope. See ExtractedEnvelope.ceiling_height_ft.
-      ceiling_height_ft: resolvedEnvelopeNumber(
-        "ceiling_height_ft",
-        drawing.extracted_data.building_envelope.ceiling_height_ft.value,
-      ),
-      // Phase 2. Same resolved-value-first pattern as foundation_type/
-      // window_type above - applyExtractedData is the one that actually
-      // gates whether this reaches the form at all (brand-new-project
-      // only, see ExtractableEnvelopeFields' comment).
-      attic_construction_type: resolvedEnvelopeString(
-        "attic_construction_type",
-        drawing.extracted_data.building_envelope.attic_construction_type.value,
-      ),
-    };
-
-    const resolvedRooms = drawing.extracted_data.rooms.map((room, index) =>
-      resolvedRoom(drawing.id, index, room),
+    const built = buildEnvelopeAndRoomsForApply(
+      drawing,
+      resolutions,
+      projectId,
+      floorsCheckFor(drawing.id, drawings),
     );
-    const result = await onApply(envelope, resolvedRooms);
+    if (!built) {
+      setApplying(false);
+      setApplyMessageIsError(true);
+      setApplyMessage("Apply failed — the drawing extraction could not be read.");
+      return;
+    }
+    const result = await onApply(built.envelope, built.rooms);
 
     // applied_to_field_data only drives the button's label below - it must
     // not gate whether the button can be clicked, since onApply's
@@ -495,7 +440,9 @@ export function DrawingsSection({
                     drawing.extraction_status === "failed" && drawing.extraction_error
                       ? drawing.extraction_error.stop_reason === "max_tokens"
                         ? `This drawing has too much content for the model to fully describe in one response (used all ${drawing.extraction_error.output_tokens} output tokens).`
-                        : `Extraction failed (stop_reason: ${drawing.extraction_error.stop_reason ?? "unknown"}).`
+                        : drawing.extraction_error.error_message
+                          ? `Extraction failed: ${drawing.extraction_error.error_message}`
+                          : `Extraction failed (stop_reason: ${drawing.extraction_error.stop_reason ?? "unknown"}).`
                       : undefined
                   }
                 >
@@ -534,6 +481,13 @@ export function DrawingsSection({
           resolutionMap={resolutionMap}
           onResolved={handleResolved}
           buildingFrontFaces={buildingFrontFaces}
+          onExtractedDataChanged={(data) =>
+            setDrawings((prev) => prev.map((d) => (d.id === reviewingDrawing.id ? { ...d, extracted_data: data } : d)))
+          }
+          onMutate={onMutate}
+          pendingAreas={pendingAreas}
+          pendingWallRooms={pendingWallRooms}
+          drawings={drawings}
         />
       )}
     </section>
@@ -550,6 +504,11 @@ function ReviewPanel({
   resolutionMap,
   onResolved,
   buildingFrontFaces,
+  onExtractedDataChanged,
+  onMutate,
+  pendingAreas,
+  pendingWallRooms,
+  drawings,
 }: {
   projectId: string;
   drawing: DrawingRow;
@@ -560,12 +519,35 @@ function ReviewPanel({
   resolutionMap: Map<string, FieldResolution>;
   onResolved: (resolution: FieldResolution) => void;
   buildingFrontFaces: Compass8 | null;
+  onExtractedDataChanged: (data: NonNullable<DrawingRow["extracted_data"]>) => void;
+  onMutate?: () => void;
+  pendingAreas: ReadonlySet<string>;
+  pendingWallRooms: ReadonlySet<string>;
+  drawings: DrawingRow[];
 }) {
   const data = drawing.extracted_data!;
   const envelope = data.building_envelope;
 
   return (
     <div className="mt-4 space-y-4 rounded-lg border border-brand-gold/50 bg-zinc-900 p-4">
+      {floorsCheckFor(drawing.id, drawings) && (
+        <FloorsReview
+          projectId={projectId}
+          drawingId={drawing.id}
+          rooms={data.rooms}
+          check={floorsCheckFor(drawing.id, drawings)!}
+          resolution={resolutionMap.get(resolutionKey("drawings", drawing.id, `floors above and below:${data.rooms.length} rooms`))}
+          onResolved={onResolved}
+        />
+      )}
+
+      <SheetScaleReview
+        drawingId={drawing.id}
+        alreadyApplied={drawing.applied_to_field_data}
+        onExtractedDataChanged={onExtractedDataChanged}
+        onMutate={onMutate}
+      />
+
       <div className="rounded-md border border-brand-success/40 bg-brand-success/10 px-3 py-2 text-xs text-brand-success">
         <span className="font-semibold">Compass orientation supplied by technician:</span>{" "}
         {buildingFrontFaces
@@ -664,119 +646,116 @@ function ReviewPanel({
                     />
                   )}
                 </div>
-                <p className="mt-1 text-xs text-brand-grey-text">
-                  {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"}
-                  {" · "}
-                  {room.door_count != null ? `${room.door_count} door(s)` : "doors unknown"}
-                  {" · "}
-                  {room.window_count != null
-                    ? `${room.window_count} window(s) (count only, no area)`
-                    : "windows unknown"}
-                </p>
+                {!room.wall_check && (
+                  <p className="mt-1 text-xs text-brand-grey-text">
+                    {!room.floor_area_check &&
+                      `${room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "area unknown"} · `}
+                    {room.door_count != null ? `${room.door_count} door(s)` : "doors unknown"}
+                    {" · "}
+                    {room.window_count != null
+                      ? `${room.window_count} window(s) (count only, no area)`
+                      : "windows unknown"}
+                  </p>
+                )}
                 {room.unresolved && room.reason && (
                   <p className="mt-1 text-xs text-brand-gold">{room.reason}</p>
                 )}
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Floor area: {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "—"}
-                  </span>
-                  {room.floor_area_sqft == null && (
-                    <FieldResolutionBadge
+                  {room.floor_area_check ? (
+                    <FloorAreaReview
                       projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].floor_area`}
-                      aiExtractedValue={null}
-                      resolution={resolutionMap.get(
-                        resolutionKey("drawings", drawing.id, `room[${index}].floor_area`),
+                      drawingId={drawing.id}
+                      fieldName={floorAreaReviewField(data.rooms, index)}
+                      roomName={room.name}
+                      check={room.floor_area_check}
+                      decision={decideFloorArea(
+                        data.rooms,
+                        index,
+                        resolutionMap.get(resolutionKey("drawings", drawing.id, floorAreaReviewField(data.rooms, index))),
                       )}
+                      needed={pendingAreas.has(`${drawing.id}:${index}`)}
                       onResolved={onResolved}
                     />
+                  ) : (
+                    <>
+                      <span className="text-xs text-brand-grey-text">
+                        Floor area: {room.floor_area_sqft != null ? `${room.floor_area_sqft} sqft` : "—"}
+                      </span>
+                      {room.floor_area_sqft == null && (
+                        <FieldResolutionBadge
+                          projectId={projectId}
+                          tableName="drawings"
+                          recordId={drawing.id}
+                          fieldName={`room[${index}].floor_area`}
+                          aiExtractedValue={null}
+                          resolution={resolutionMap.get(
+                            resolutionKey("drawings", drawing.id, `room[${index}].floor_area`),
+                          )}
+                          onResolved={onResolved}
+                        />
+                      )}
+                    </>
                   )}
                 </div>
-                <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Walls:{" "}
-                    {[
-                      room.wall_north_len_ft,
-                      room.wall_south_len_ft,
-                      room.wall_east_len_ft,
-                      room.wall_west_len_ft,
-                      room.wall_front_len_ft,
-                      room.wall_rear_len_ft,
-                      room.wall_left_len_ft,
-                      room.wall_right_len_ft,
-                    ].some((v) => v != null)
-                      ? "recorded"
-                      : "—"}
-                  </span>
-                  {room.floor_area_sqft != null &&
-                    ![
-                      room.wall_north_len_ft,
-                      room.wall_south_len_ft,
-                      room.wall_east_len_ft,
-                      room.wall_west_len_ft,
-                      room.wall_front_len_ft,
-                      room.wall_rear_len_ft,
-                      room.wall_left_len_ft,
-                      room.wall_right_len_ft,
-                    ].some((v) => v != null) && (
-                      <FieldResolutionBadge
-                        projectId={projectId}
-                        tableName="drawings"
-                        recordId={drawing.id}
-                        fieldName={`room[${index}].walls`}
-                        aiExtractedValue={null}
-                        resolution={resolutionMap.get(
-                          resolutionKey("drawings", drawing.id, `room[${index}].walls`),
-                        )}
-                        onResolved={onResolved}
-                      />
-                    )}
-                </div>
-                <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
-                  <span className="text-xs text-brand-grey-text">
-                    Ducts: {room.duct_location?.value ?? "—"}
-                    {room.duct_insulation_r_value?.value != null &&
-                      ` (R-${room.duct_insulation_r_value.value})`}
-                    {room.duct_source === "default" && " · construction-based default"}
-                    {room.duct_source === "ai_extracted" && " · read from drawing"}
-                  </span>
-                  {room.duct_location?.unresolved && (
-                    <FieldResolutionBadge
+                {room.wall_check ? (
+                  <div className="mt-2 border-t border-brand-gold/50 pt-2">
+                    <WallReview
                       projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].duct_location`}
-                      aiExtractedValue={room.duct_location.value}
-                      resolution={resolutionMap.get(
-                        resolutionKey("drawings", drawing.id, `room[${index}].duct_location`),
+                      drawingId={drawing.id}
+                      fieldName={wallReviewField(data.rooms, index)}
+                      roomName={room.name}
+                      check={room.wall_check}
+                      decision={decideWalls(
+                        data.rooms,
+                        index,
+                        resolutionMap.get(resolutionKey("drawings", drawing.id, wallReviewField(data.rooms, index))),
                       )}
+                      needed={pendingWallRooms.has(`${drawing.id}:${index}`)}
                       onResolved={onResolved}
                     />
-                  )}
-                  {room.duct_insulation_r_value?.unresolved && (
-                    <FieldResolutionBadge
-                      projectId={projectId}
-                      tableName="drawings"
-                      recordId={drawing.id}
-                      fieldName={`room[${index}].duct_insulation_r_value`}
-                      aiExtractedValue={
-                        room.duct_insulation_r_value.value != null
-                          ? String(room.duct_insulation_r_value.value)
-                          : null
-                      }
-                      resolution={resolutionMap.get(
-                        resolutionKey(
-                          "drawings",
-                          drawing.id,
-                          `room[${index}].duct_insulation_r_value`,
-                        ),
+                  </div>
+                ) : (
+                  <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
+                    <span className="text-xs text-brand-grey-text">
+                      Walls:{" "}
+                      {[
+                        room.wall_north_len_ft,
+                        room.wall_south_len_ft,
+                        room.wall_east_len_ft,
+                        room.wall_west_len_ft,
+                        room.wall_front_len_ft,
+                        room.wall_rear_len_ft,
+                        room.wall_left_len_ft,
+                        room.wall_right_len_ft,
+                      ].some((v) => v != null)
+                        ? "recorded"
+                        : "—"}
+                    </span>
+                    {room.floor_area_sqft != null &&
+                      ![
+                        room.wall_north_len_ft,
+                        room.wall_south_len_ft,
+                        room.wall_east_len_ft,
+                        room.wall_west_len_ft,
+                        room.wall_front_len_ft,
+                        room.wall_rear_len_ft,
+                        room.wall_left_len_ft,
+                        room.wall_right_len_ft,
+                      ].some((v) => v != null) && (
+                        <FieldResolutionBadge
+                          projectId={projectId}
+                          tableName="drawings"
+                          recordId={drawing.id}
+                          fieldName={`room[${index}].walls`}
+                          aiExtractedValue={null}
+                          resolution={resolutionMap.get(
+                            resolutionKey("drawings", drawing.id, `room[${index}].walls`),
+                          )}
+                          onResolved={onResolved}
+                        />
                       )}
-                      onResolved={onResolved}
-                    />
-                  )}
-                </div>
+                  </div>
+                )}
                 <div className="mt-2 flex items-center gap-2 border-t border-brand-gold/50 pt-2">
                   <span className="text-xs text-brand-grey-text">
                     Windows:{" "}
@@ -862,7 +841,7 @@ function FieldRow({
       <div className="flex items-center justify-between gap-4">
         <dt className="text-brand-grey-text">{label}</dt>
         <dd className="flex items-center gap-2 text-right font-medium text-brand-silver-highlight">
-          {field.value ?? "—"}
+          {field.value ?? (field.unresolved ? "—" : fieldName === "ceiling_height_ft" ? "by room" : "N/A")}
           {field.unresolved && (
             <FieldResolutionBadge
               projectId={projectId}
@@ -876,7 +855,7 @@ function FieldRow({
           )}
         </dd>
       </div>
-      {field.unresolved && field.reason && (
+      {(field.unresolved || field.value == null) && field.reason && (
         <p className="mt-1 text-right text-xs text-brand-gold">{field.reason}</p>
       )}
     </div>

@@ -40,7 +40,7 @@ import {
 // that same 2%-of-page radius. Fixed by making the pad proportional to
 // the run's own bbox (cropBoxForRun below) so a small label gets a
 // small, scale-appropriate margin instead of a page-sized one.
-function cropBoxForRun(
+export function cropBoxForRun(
   run: TextRun,
   padFrac = 0.3,
   minPad = 0.002,
@@ -92,31 +92,44 @@ function cropBoxForRun(
 // filter made, but correctness comes first - an extra legitimately-
 // flagged split costs a human one confirmation click; a silent wrong
 // merge of two real rooms costs a wrong Manual D load calculation.
-// Universal AIA/construction-drafting abbreviations (not project-
-// specific data - the same closed, standard set appears on any US
-// residential sheet) that are real words by the >=3-letter test below
-// but are never themselves a room name when they're a candidate's
-// entire text - "CLG" (ceiling) was observed passing a naive "has a
-// real word" check and getting treated as its own extra room on the
-// real Schneider sheet (a crop that caught only a ceiling-height
-// callout, no name, next to a real room).
+// Universal AIA/construction-drafting abbreviations AND fixture-note
+// words (not project-specific data - the same closed set appears on any
+// US residential sheet) that are real words/phrases by the >=3-letter
+// test below but are never themselves a room name when they're a
+// candidate's entire text - "CLG" (ceiling) was observed passing a
+// naive "has a real word" check and getting treated as its own extra
+// room on the real Schneider sheet (a crop that caught only a ceiling-
+// height callout, no name, next to a real room). "HDR"/"LINEN"/
+// "SHLVS"/"SHELVES"/"KNEE"+"SPACE" are the FIX-ROOM-TAKEOFF build
+// order's own explicit list of fixture/door-header callouts that read
+// as real words but are never a room's own name on either real sheet
+// (confirmed: no "Linen"/"Shelves"/etc. room exists in either sheet's
+// hand-measured golden data - every occurrence is a built-in shelf or
+// door-header callout sitting inside some OTHER named room). "KNEE" and
+// "SPACE" are listed as separate words, not the phrase "KNEE SPACE", so
+// this still only rejects when EVERY word in the candidate is in this
+// set - a hypothetical "Crawl Space" would still pass, since "Crawl"
+// isn't in it.
 const DRAFTING_ABBREVIATIONS = new Set([
   "CLG", "DRY", "REF", "DW", "TYP", "EQ", "DN", "MIN", "MAX", "ABV", "BLW", "FP", "WASH", "CL",
+  "HDR", "LINEN", "SHLVS", "SHELVES", "KNEE", "SPACE",
 ]);
 
-function looksLikeRealRoomName(text: string): boolean {
+export function looksLikeRealRoomName(text: string): boolean {
   const t = text.trim();
   if (t.length < 3) return false;
   // sheet-detail reference tag: starts with a number (optional letter),
   // a slash, then another sheet reference - e.g. "6A/A8.0", "1/A8.0".
   if (/^\d+[A-Za-z]?\s*\/\s*[A-Za-z]?\d/.test(t)) return false;
   // Real test: at least one token of 3+ consecutive letters that isn't
-  // itself a bare drafting abbreviation. A single letter ("N", "A", "D"
-  // - grid/compass references) or a short symbol+letter mix ("C.O.",
-  // "FP") never qualifies; "UTILITY", "BEDROOM", "LINEN", "CUSTOM FISH
-  // TANK" all do, same whether they're the whole candidate or merged
-  // with a ceiling-height/tag suffix the way a correctly-clustered
-  // compound label already is.
+  // itself a bare drafting abbreviation or fixture-note word. A single
+  // letter ("N", "A", "D" - grid/compass references) or a short
+  // symbol+letter mix ("C.O.", "FP") never qualifies, and neither does a
+  // bare "LINEN" or "KNEE SPACE" - but "LINEN CLOSET" does ("CLOSET"
+  // isn't in the set), same as "UTILITY", "BEDROOM", "CUSTOM FISH TANK",
+  // whether they're the whole candidate or merged with a ceiling-
+  // height/tag suffix the way a correctly-clustered compound label
+  // already is.
   const words = t.match(/[A-Za-z]{3,}/g) ?? [];
   return words.some((w) => !DRAFTING_ABBREVIATIONS.has(w.toUpperCase()));
 }
@@ -128,7 +141,7 @@ function looksLikeRealRoomName(text: string): boolean {
 // GARAGE") was being counted as 3-4 separate "labels" and the region
 // Voronoi-split into that many slivers of the same room. Collapse by
 // normalized text before deciding how many real names a region has.
-function dedupeByText<T extends { text: string }>(items: T[]): T[] {
+export function dedupeByText<T extends { text: string }>(items: T[]): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
   for (const item of items) {
@@ -217,8 +230,10 @@ export function pointInPolygon(x: number, y: number, poly: [number, number][]): 
 // Used only as the gross-area approximation's half-thickness term when
 // no measured double-line partner thickness applies to a given room's
 // specific boundary (see runRoomGeometryStage's own comment) - a
-// documented approximation, never presented as a measurement.
-const DEFAULT_WALL_THICKNESS_FT = 0.42;
+// documented approximation, never presented as a measurement. Exported
+// so lib/rasterRoomLabeling.ts's gross-area approximation uses the same
+// convention instead of a second, independently-chosen constant.
+export const DEFAULT_WALL_THICKNESS_FT = 0.42;
 
 type Axis = "h" | "v";
 type Run = { axis: Axis; pos: number; lo: number; hi: number };

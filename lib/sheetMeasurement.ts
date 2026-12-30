@@ -19,6 +19,8 @@ import { tryRasterRoomGeometry } from "@/lib/rasterRoomGeometryStage";
 import { tryVectorRoomGeometry } from "@/lib/vectorRoomGeometryStage";
 import type { RasterRoomResult } from "@/lib/rasterRoomLabeling";
 import type { ViewportCalibration } from "@/lib/viewportScale";
+import type { DetectedFloorPlanViewport } from "@/lib/scaleGate";
+import { parsePlanVectors, type PlanVectors } from "@/lib/planVectors";
 import { assignPointToViewport } from "@/lib/viewportScale";
 import { findMeasuredRoomMatch, sheetNameForPage } from "@/lib/roomMatch";
 import { spacesFromGeometryRooms, spacesFromLabeledRooms } from "@/lib/sheetTakeoff";
@@ -137,6 +139,11 @@ export type MeasurableSheet = {
    *  ratio, measure each drawing at its own scale. Absent = one ratio
    *  for the whole page. */
   viewports?: ViewportCalibration[];
+  /** When a single sheet carries 2+ whole-story floor plans side by side
+   *  (e.g. Ground + 2nd Floor on A-3), measure and stack each floor separately. */
+  planViewports?: DetectedFloorPlanViewport[];
+  /** Normalized y cutoff above a bottom enlarged-detail strip so details are never traced as rooms. */
+  detailExclusionYMin?: number | null;
 };
 
 // Mutates extraction.rooms in place (matched by normalized name; a new
@@ -158,14 +165,53 @@ export async function measureFloorPlanSheet(params: {
   const notes: string[] = [];
   let cropRenderer: Awaited<ReturnType<typeof openPdfPageCropRenderer>> | null = null;
   try {
-    const textRuns = findTextRuns(sheet.parsed.segments);
-    // One browser + one already-rendered page per sheet, reused for
-    // every label candidate's crop - see openPdfPageCropRenderer's own
-    // comment (lib/floorPlanRender.ts) for why a fresh browser launch
-    // per crop is a real infrastructure ceiling at this call volume,
-    // not just slower.
+    let pv: PlanVectors | null = null;
+    try {
+      pv = await parsePlanVectors(fileBuffer, sheet.pageIndex);
+    } catch {
+      pv = null;
+    }
+    const strokeRuns = findTextRuns(sheet.parsed.segments);
+    const embeddedRuns =
+      pv && pv.texts.length > 0
+        ? pv.texts
+            .filter((t) => {
+              const txt = t.text.trim();
+              const cx = ((t.x0 + t.x1) / 2) / pv!.widthPt;
+              const cy = ((t.y0 + t.y1) / 2) / pv!.heightPt;
+              return (
+                txt.length >= 3 &&
+                cx < 0.86 &&
+                (sheet.detailExclusionYMin == null || cy < sheet.detailExclusionYMin)
+              );
+            })
+            .map((t) => ({
+              xNorm: ((t.x0 + t.x1) / 2) / pv!.widthPt,
+              yNorm: ((t.y0 + t.y1) / 2) / pv!.heightPt,
+              bbox: {
+                x0: t.x0 / pv!.widthPt,
+                y0: t.y0 / pv!.heightPt,
+                x1: t.x1 / pv!.widthPt,
+                y1: t.y1 / pv!.heightPt,
+              },
+              segCount: 10,
+            }))
+        : [];
+    const textRuns = strokeRuns.length >= 8 ? strokeRuns : [...strokeRuns, ...embeddedRuns];
+    const readEmbeddedTextInCrop = (crop: { x0: number; y0: number; x1: number; y1: number }): string => {
+      if (!pv || pv.texts.length === 0) return "";
+      const pad = 0.004;
+      const hits = pv.texts.filter((t) => {
+        const cx = ((t.x0 + t.x1) / 2) / pv!.widthPt;
+        const cy = ((t.y0 + t.y1) / 2) / pv!.heightPt;
+        return cx >= crop.x0 - pad && cx <= crop.x1 + pad && cy >= crop.y0 - pad && cy <= crop.y1 + pad;
+      });
+      return hits.map((h) => h.text).join(" ").trim();
+    };
     cropRenderer = await openPdfPageCropRenderer(fileBuffer, sheet.pageIndex);
     const ocrCrop = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+      const embedded = readEmbeddedTextInCrop(crop);
+      if (embedded) return embedded;
       const dataUri = await cropRenderer!.renderCrop(crop);
       return ocrCropText(anthropic, dataUri);
     };
@@ -181,6 +227,8 @@ export async function measureFloorPlanSheet(params: {
     try {
       const ocr = ocrCrop;
       const ocrLabel = async (crop: { x0: number; y0: number; x1: number; y1: number }): Promise<string> => {
+        const embedded = readEmbeddedTextInCrop(crop);
+        if (embedded) return embedded;
         const dataUri = await cropRenderer!.renderCrop(crop);
         return ocrCropText(anthropic, dataUri, "center_label");
       };
@@ -219,6 +267,8 @@ export async function measureFloorPlanSheet(params: {
             mergedNotes.push(...part.unresolvedNotes.map((n) => `viewport ${vp.id}: ${n}`));
           }
           if (mergedRooms.length > 0) vector = { rooms: mergedRooms, unresolvedNotes: mergedNotes, porchCount: 0, outlineSqft: 0 };
+        } else if (sheet.detailExclusionYMin != null) {
+          vector = await runVector(sheet.agreedRatio, { x0: 0, y0: 0, x1: 0.86, y1: sheet.detailExclusionYMin });
         } else {
           vector = await runVector(sheet.agreedRatio);
         }
@@ -227,23 +277,52 @@ export async function measureFloorPlanSheet(params: {
       }
 
       const pxPerFt = 96 / 72 / sheet.agreedRatio;
-      if (!vector) {
+      const vectorHasRooms = Boolean(vector && vector.rooms.length > 0);
+      if (!vectorHasRooms) {
         try {
-          raster = await tryRasterRoomGeometry({
-            fileBuffer,
-            pageIndex: sheet.pageIndex,
-            pxPerFt,
-            textRuns,
-            ocr,
-            ocrLabel,
-            wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
-          });
+          if (sheet.planViewports && sheet.planViewports.length >= 2) {
+            const combinedRooms: RasterRoomResult[] = [];
+            const combinedNotes: string[] = [];
+            for (const vp of sheet.planViewports) {
+              const part = await tryRasterRoomGeometry({
+                fileBuffer,
+                pageIndex: sheet.pageIndex,
+                pxPerFt,
+                textRuns,
+                ocr,
+                ocrLabel,
+                wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+                viewportBboxNorm: vp.bbox,
+              });
+              if (part) {
+                combinedRooms.push(...part.rooms);
+                combinedNotes.push(...part.unresolvedNotes);
+              }
+            }
+            if (combinedRooms.length > 0) {
+              raster = { rooms: combinedRooms, unresolvedNotes: combinedNotes };
+            }
+          } else {
+            raster = await tryRasterRoomGeometry({
+              fileBuffer,
+              pageIndex: sheet.pageIndex,
+              pxPerFt,
+              textRuns,
+              ocr,
+              ocrLabel,
+              wholeDocumentRoomNames: extraction.rooms.map((r) => r.name),
+              viewportBboxNorm:
+                sheet.detailExclusionYMin != null
+                  ? { x0: 0, y0: 0, x1: 0.86, y1: sheet.detailExclusionYMin }
+                  : undefined,
+            });
+          }
         } catch (err) {
           console.error("tryRasterRoomGeometry failed", drawingId, sheet.pageIndex, err);
         }
       }
 
-      if (vector) {
+      if (vectorHasRooms && vector) {
         unifiedRooms = vector.rooms.map((r) => ({
           name: r.name,
           netAreaSqft: r.netAreaSqft,
@@ -416,17 +495,41 @@ export async function measureFloorPlanSheet(params: {
         );
       }
       const sheetMeta = extraction.sheets?.find((s) => s.page_number === sheet.pageIndex);
-      measuredOut.push({
-        sheetId: sheet.sheetId,
-        sheetName: sheetMeta?.name ?? sheetNameForPage(extraction.sheets, sheet.pageIndex),
-        sheetTitle: sheetMeta?.sheetTitle ?? null,
-        pageNumber: sheet.pageIndex,
-        pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
-        pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
-        shellRingsFt: vector?.shellRingsFt,
-        planTexts: vector?.planTexts,
-        result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
-      });
+      const baseSheetName = sheetMeta?.name ?? sheetNameForPage(extraction.sheets, sheet.pageIndex);
+      if (sheet.planViewports && sheet.planViewports.length >= 2 && spaces.length > 0) {
+        for (const vp of sheet.planViewports) {
+          const vpSpaces = spaces.filter((sp) => {
+            const [px, py] = sp.pinNorm;
+            if (px > 0 || py > 0) {
+              return px >= vp.bbox.x0 && px <= vp.bbox.x1 && py >= vp.bbox.y0 && py <= vp.bbox.y1;
+            }
+            const cxFt = sp.polygonFt.reduce((acc, pt) => acc + pt[0], 0) / Math.max(1, sp.polygonFt.length);
+            const cxNorm = cxFt / (sheet.parsed.widthPt * sheet.agreedRatio);
+            return cxNorm >= vp.bbox.x0 && cxNorm <= vp.bbox.x1;
+          });
+          measuredOut.push({
+            sheetId: sheet.sheetId,
+            sheetName: baseSheetName,
+            sheetTitle: vp.label,
+            pageNumber: sheet.pageIndex,
+            pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
+            pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
+            result: { rooms: vpSpaces, unresolvedNotes, shellSqft: null },
+          });
+        }
+      } else {
+        measuredOut.push({
+          sheetId: sheet.sheetId,
+          sheetName: baseSheetName,
+          sheetTitle: sheetMeta?.sheetTitle ?? null,
+          pageNumber: sheet.pageIndex,
+          pageWidthFt: sheet.parsed.widthPt * sheet.agreedRatio,
+          pageHeightFt: sheet.parsed.heightPt * sheet.agreedRatio,
+          shellRingsFt: vector?.shellRingsFt,
+          planTexts: vector?.planTexts,
+          result: { rooms: spaces, unresolvedNotes, shellSqft: vector?.outlineSqft ?? null },
+        });
+      }
     }
 
     // This sheet was just re-measured, so walls from an earlier run are

@@ -4,7 +4,7 @@
 // page 6; a compound "A + B" region maps to its parts. Incompatible
 // room categories (e.g. a closet and a bedroom, or a bathroom and a
 // bedroom) can NEVER match each other, by name or by bounding box.
-import type { ExtractedRoom, ExtractedSheet } from "./drawingExtraction";
+import { isWholeBuildingFloorPlanSheet, type ExtractedRoom, type ExtractedSheet } from "./drawingExtraction";
 
 export function roomNameKey(name: string): string {
   return name
@@ -37,7 +37,7 @@ export type RoomCategory =
 
 export function roomCategory(name: string): RoomCategory {
   if (isClosetName(name)) return "closet";
-  if (/\b(?:porch|patio|lanai|breezeway|deck|balcony)\b/i.test(name)) return "porch";
+  if (/\b(?:porch|patio|lanai|breezeway|deck|balcony|terrace)\b/i.test(name)) return "porch";
   if (/\b(?:garage|carport)\b/i.test(name)) return "garage";
   if (/\b(?:attic|crawl\s*space)\b/i.test(name)) return "attic";
   if (/\b(?:stairs?|stairwell)\b/i.test(name)) return "stairs";
@@ -84,7 +84,7 @@ export function sheetNameForPage(sheets: ExtractedSheet[] | undefined, pageNumbe
 
 export function floorPlanSheetNamesFrom(sheets: ExtractedSheet[] | undefined): Set<string> | null {
   if (!sheets || sheets.length === 0) return null;
-  const fps = sheets.filter((s) => s.classification === "floor_plan").map((s) => s.name);
+  const fps = sheets.filter((s) => isWholeBuildingFloorPlanSheet(s)).map((s) => s.name);
   return fps.length > 0 ? new Set(fps) : null;
 }
 

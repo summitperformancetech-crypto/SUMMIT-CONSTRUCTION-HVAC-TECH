@@ -19,6 +19,8 @@ import {
   buildFollowUpPrompt,
   mergeFollowUpResponse,
   detectUnambiguousFloorPlanPage,
+  isWholeBuildingFloorPlanSheet,
+  isInteriorElevationSheet,
   type DrawingExtraction,
   type FollowUpResponse,
   type KnownBuildingOrientation,
@@ -40,8 +42,12 @@ import {
   computeScaleGate,
   isNtsScaleText,
   mixedScaleBlockers,
+  matchEmbeddedDimensionReads,
+  detectFloorPlanViewportsFromTexts,
+  type DetectedFloorPlanViewport,
   type DimensionLineCandidate,
 } from "@/lib/scaleGate";
+import { parsePlanVectors } from "@/lib/planVectors";
 import { planViewportMeasurement, type ViewportCalibration } from "@/lib/viewportScale";
 import { ocrCropText, measureFloorPlanSheet, buildMinimalRoomFromGeometry } from "@/lib/sheetMeasurement";
 import { rereadPlanAndElevationSheets } from "@/lib/sheetVisionReread";
@@ -141,14 +147,14 @@ async function runSheetIndexAndScaleGate(params: {
    *  caller (Stage 3-6) filters to vector + confirmed itself; pageCount
    *  is included so a raster sheet with no `parsed` can still be
    *  identified as "not eligible" rather than silently absent. */
-  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[] }[];
+  floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[]; planViewports?: DetectedFloorPlanViewport[]; detailExclusionYMin?: number | null }[];
 }> {
   const { supabase, anthropic, drawingId, projectId, fileBuffer, isPdf, extraction, extractionRunId, extractedAt } = params;
   const sheetIds: string[] = [];
   let floorPlanCount = 0;
   let confirmedScaleCount = 0;
   let unresolvedScaleCount = 0;
-  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[] }[] = [];
+  const floorPlanSheets: { sheetId: string; pageIndex: number; parsed: ParsedPage | null; agreedRatio: number | null; viewports?: ViewportCalibration[]; planViewports?: DetectedFloorPlanViewport[]; detailExclusionYMin?: number | null }[] = [];
 
   const pageCount = isPdf ? (await PDFDocument.load(fileBuffer)).getPageCount() : 1;
 
@@ -226,7 +232,7 @@ async function runSheetIndexAndScaleGate(params: {
     }
     sheetIds.push(sheetRow.id);
 
-    if (sheet?.classification !== "floor_plan") continue;
+    if (!sheet || !isWholeBuildingFloorPlanSheet(sheet)) continue;
     floorPlanCount += 1;
 
     const statedScaleText = sheet.printed_scale_text ?? null;
@@ -247,11 +253,51 @@ async function runSheetIndexAndScaleGate(params: {
     // (computeScaleGate requires >=2 independent methods) until a
     // raster-specific second method exists - a known, honest gap, not
     // a silent pass.
+    let detailExclusionYMin: number | null = null;
+    let planViewports: DetectedFloorPlanViewport[] = [];
     if (parsed) {
+      let pvTexts: Awaited<ReturnType<typeof parsePlanVectors>>["texts"] = [];
+      let pvLines: Awaited<ReturnType<typeof parsePlanVectors>>["lines"] = [];
+      if (isPdf) {
+        try {
+          const pv = await parsePlanVectors(fileBuffer, pageIndex);
+          pvTexts = pv.texts;
+          pvLines = pv.lines;
+          const vpInfo = detectFloorPlanViewportsFromTexts(pv.texts, parsed.widthPt, parsed.heightPt, statedRatio);
+          detailExclusionYMin = vpInfo.detailExclusionYMin;
+          planViewports = vpInfo.floorViewports;
+        } catch {
+          pvTexts = [];
+          pvLines = [];
+        }
+      }
+      const embeddedDimReads = (() => {
+        if (pvTexts.length === 0) return [];
+        const fromParsed = matchEmbeddedDimensionReads(parsed.segments, pvTexts, parsed.widthPt, parsed.heightPt);
+        if (pvLines.length === 0) return fromParsed;
+        const pvSegs = pvLines.map((l) => ({
+          x1: l.x1 / parsed.widthPt,
+          y1: l.y1 / parsed.heightPt,
+          x2: l.x2 / parsed.widthPt,
+          y2: l.y2 / parsed.heightPt,
+          widthPx: 1,
+          gray: l.tone,
+        }));
+        const fromPv = matchEmbeddedDimensionReads(pvSegs, pvTexts, parsed.widthPt, parsed.heightPt);
+        return fromPv.length >= fromParsed.length ? fromPv : fromParsed;
+      })();
+      const embeddedMulti =
+        embeddedDimReads.length >= MIN_DIMENSION_LINE_CANDIDATES
+          ? computeMultiDimensionRatio(embeddedDimReads, parsed.widthPt, parsed.heightPt)
+          : null;
+
       const textRuns = findTextRuns(parsed.segments);
       const scaleBarCandidate = detectScaleBarCandidate(parsed.segments, textRuns);
       const dimensionCandidates = detectDimensionLineCandidates(parsed.segments, textRuns);
-      const needsCrops = scaleBarCandidate != null || dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES;
+      const embeddedAlreadyConfirmed = embeddedMulti?.ratio != null;
+      const needsCrops =
+        scaleBarCandidate != null ||
+        (!embeddedAlreadyConfirmed && dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES);
 
       // One rendered page for every crop on this sheet (the renderer's own
       // comment has why a browser per crop does not scale).
@@ -280,28 +326,60 @@ async function runSheetIndexAndScaleGate(params: {
         // crop carries its own margin, so the renderer adds almost none,
         // vertical labels are turned upright before reading, and only the
         // label at the center of the crop is read.
-        if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES && renderer) {
-          const toRead = dimensionCandidates.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
-          const reads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
+        if (embeddedAlreadyConfirmed && embeddedMulti) {
+          dimensionReads = embeddedDimReads;
+          dimensionCheckRatio = embeddedMulti.ratio;
+          secondaryDimensionRatios = embeddedMulti.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: Math.max(dimensionCandidates.length, embeddedDimReads.length),
+            readCandidates: embeddedDimReads.length,
+            agreeingCandidates: embeddedMulti.agreeingCount,
+            blockers: embeddedMulti.blockers,
+          };
+        } else if (dimensionCandidates.length >= MIN_DIMENSION_LINE_CANDIDATES && renderer) {
+          // If embedded text already covered one axis (e.g. horizontal), prioritize OCR
+          // candidates on the missing axis first so both axes confirm quickly.
+          const hasEmbeddedH = embeddedDimReads.some((r) => r.candidate.axis === "h");
+          const hasEmbeddedV = embeddedDimReads.some((r) => r.candidate.axis === "v");
+          const prioritized =
+            hasEmbeddedH !== hasEmbeddedV
+              ? [
+                  ...dimensionCandidates.filter((c) => c.axis === (hasEmbeddedH ? "v" : "h")),
+                  ...dimensionCandidates.filter((c) => c.axis === (hasEmbeddedH ? "h" : "v")),
+                ]
+              : dimensionCandidates;
+          const toRead = prioritized.slice(0, DIMENSION_CHECK_OCR_READ_CAP);
+          const ocrReads: { candidate: (typeof toRead)[number]; ocrText: string }[] = [];
           for (const candidate of toRead) {
             try {
               const raw = await renderer.renderCrop(candidate.labelCropNorm, { padNorm: 0.002 });
               const crop = candidate.axis === "v" ? await rotatePngDataUri(raw, 90) : raw;
               const ocrText = await ocrCropText(anthropic, crop, "center_label");
-              if (ocrText) reads.push({ candidate, ocrText });
+              if (ocrText) ocrReads.push({ candidate, ocrText });
             } catch (err) {
               console.error("dimension-line crop/OCR failed", drawingId, pageIndex, err);
             }
           }
+          const reads = [...embeddedDimReads, ...ocrReads];
           dimensionReads = reads;
           const multi = computeMultiDimensionRatio(reads, parsed.widthPt, parsed.heightPt);
           dimensionCheckRatio = multi.ratio;
           secondaryDimensionRatios = multi.secondaryRatios;
           dimensionCheckDetail = {
-            totalCandidates: dimensionCandidates.length,
+            totalCandidates: Math.max(dimensionCandidates.length, reads.length),
             readCandidates: reads.length,
             agreeingCandidates: multi.agreeingCount,
             blockers: multi.blockers,
+          };
+        } else if (embeddedDimReads.length >= MIN_DIMENSION_LINE_CANDIDATES && embeddedMulti) {
+          dimensionReads = embeddedDimReads;
+          dimensionCheckRatio = embeddedMulti.ratio;
+          secondaryDimensionRatios = embeddedMulti.secondaryRatios;
+          dimensionCheckDetail = {
+            totalCandidates: embeddedDimReads.length,
+            readCandidates: embeddedDimReads.length,
+            agreeingCandidates: embeddedMulti.agreeingCount,
+            blockers: embeddedMulti.blockers,
           };
         } else {
           dimensionCheckDetail = {
@@ -322,7 +400,7 @@ async function runSheetIndexAndScaleGate(params: {
     // its main scale (lib/scaleGate.ts's mixedScaleBlockers).
     const allScaleNotations = sheet.all_printed_scale_texts ?? null;
     const viewportPlan = parsed ? planViewportMeasurement(dimensionReads, parsed.widthPt, parsed.heightPt) : null;
-    const mixedBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios });
+    const mixedBlockers = mixedScaleBlockers({ statedScaleText, notations: allScaleNotations, secondaryDimensionRatios, ignoreDetailScales: true });
     // NTS / unreadable notations still block the whole sheet. A mixed
     // scale that spatially separated into independently confirmed
     // viewports is measured per viewport instead of blocked.
@@ -390,6 +468,8 @@ async function runSheetIndexAndScaleGate(params: {
       parsed,
       agreedRatio: gate.agreedRatio,
       viewports: viewportPlan?.canMeasurePerViewport ? viewportPlan.viewports : undefined,
+      planViewports: planViewports.length > 0 ? planViewports : undefined,
+      detailExclusionYMin,
     });
   }
 
@@ -884,7 +964,7 @@ export async function POST(request: Request) {
         drawingId,
         projectId: drawing.project_id,
         fileBuffer,
-        sheet: { sheetId: fp.sheetId, pageIndex: fp.pageIndex, parsed: fp.parsed, agreedRatio: fp.agreedRatio, viewports: fp.viewports },
+        sheet: { sheetId: fp.sheetId, pageIndex: fp.pageIndex, parsed: fp.parsed, agreedRatio: fp.agreedRatio, viewports: fp.viewports, planViewports: fp.planViewports, detailExclusionYMin: fp.detailExclusionYMin },
         extraction,
         extractionRunId,
         extractedAt: extractionCompletedAt,
@@ -930,8 +1010,8 @@ export async function POST(request: Request) {
   if (isPdf) {
     try {
       const elevationPages = (extraction.sheets ?? [])
-        .filter((s) => s.classification === "elevation" && s.page_number != null && !/INTERIOR/i.test(s.sheetTitle ?? ""))
-        .map((s) => ({ pageNumber: s.page_number!, sheetName: s.name }));
+        .filter((s) => s.classification === "elevation" && s.page_number != null && !isInteriorElevationSheet(s))
+        .map((s) => ({ pageNumber: s.page_number!, sheetName: s.name, sheetTitle: s.sheetTitle }));
       if (elevationPages.length > 0) {
         const elevations = await computeElevationTakeoff({ fileBuffer, elevationPages, extraction });
         if (elevations) extraction = { ...extraction, elevations };

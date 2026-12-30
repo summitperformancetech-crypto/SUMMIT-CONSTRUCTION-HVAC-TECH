@@ -55,6 +55,7 @@ export function parseDimensionLabelToFeet(text: string): number | null {
     .replace(/[′’]/g, "'")
     .replace(/[″”]/g, '"')
     .replace(/[½¼¾⅛⅜⅝⅞]/g, (g) => ` ${VULGAR_FRACTIONS[g]}`)
+    .replace(/\s*(?:\+\/-|±)\s*$/i, "")
     .trim();
   const match = normalized.match(/^(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)(?:\s+(\d+)\/(\d+))?\s*"?)?$/);
   if (!match) return null;
@@ -598,17 +599,308 @@ export function summarizeSheetScales(notations: string[]): SheetScaleSummary {
 // on the sheet shows a second scale. `notations` undefined/null means the
 // extraction predates the field (not read) - only the geometric signal
 // is checked then, and that is a known gap, not a pass.
+
+/**
+ * True when `ratio` is an enlarged detail scale (>= 1" = 1'-0", i.e. <= 1/72 ft/pt)
+ * that is at least 2.5x larger than the sheet's floor-plan scale `planRatio`.
+ */
+export function isDetailScaleRatio(ratio: number, planRatio: number): boolean {
+  return ratio > 0 && ratio <= 1 / 72 + 1e-6 && planRatio / ratio >= 2.5;
+}
+
+export type EmbeddedPdfText = {
+  text: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+};
+
+/**
+ * Matches character-accurate embedded PDF dimension strings (>= 2.5 ft) directly
+ * against their parallel vector dimension-line segments (both continuous lines
+ * and collinear two-segment lines split across the centered label).
+ */
+export function matchEmbeddedDimensionReads(
+  segments: NormSegment[],
+  texts: EmbeddedPdfText[],
+  pageWidthPt: number,
+  pageHeightPt: number,
+): { candidate: DimensionLineCandidate; ocrText: string }[] {
+  if (segments.length === 0 || texts.length === 0 || pageWidthPt <= 0 || pageHeightPt <= 0) {
+    return [];
+  }
+
+  // Pre-index axis-aligned segments for fast matching.
+  const hSegs: { y: number; xMin: number; xMax: number }[] = [];
+  const vSegs: { x: number; yMin: number; yMax: number }[] = [];
+  for (const s of segments) {
+    const dx = Math.abs(s.x2 - s.x1);
+    const dy = Math.abs(s.y2 - s.y1);
+    if (dy < 0.0012 && dx > 0.008) {
+      hSegs.push({ y: (s.y1 + s.y2) / 2, xMin: Math.min(s.x1, s.x2), xMax: Math.max(s.x1, s.x2) });
+    } else if (dx < 0.0012 && dy > 0.008) {
+      vSegs.push({ x: (s.x1 + s.x2) / 2, yMin: Math.min(s.y1, s.y2), yMax: Math.max(s.y1, s.y2) });
+    }
+  }
+
+  const reads: { candidate: DimensionLineCandidate; ocrText: string }[] = [];
+  const perpTol = 0.012;
+
+  for (const t of texts) {
+    const ft = parseDimensionLabelToFeet(t.text);
+    if (ft == null || ft < 2.5) continue;
+
+    const tx0 = Math.min(t.x0, t.x1) / pageWidthPt;
+    const tx1 = Math.max(t.x0, t.x1) / pageWidthPt;
+    const ty0 = Math.min(t.y0, t.y1) / pageHeightPt;
+    const ty1 = Math.max(t.y0, t.y1) / pageHeightPt;
+    const cx = (tx0 + tx1) / 2;
+    const cy = (ty0 + ty1) / 2;
+    const tw = tx1 - tx0;
+    const th = ty1 - ty0;
+
+    let best: { axis: "h" | "v"; drawnLengthNorm: number; dist: number; x0: number; y0: number; x1: number; y1: number } | null = null;
+
+    // 1. Continuous horizontal segment spanning across the label center
+    for (const s of hSegs) {
+      const len = s.xMax - s.xMin;
+      if (len <= Math.max(tw * 1.35, 0.016)) continue; // skip tiny underline/text-box strokes
+      const dyDist = Math.abs(s.y - cy);
+      if (dyDist > perpTol) continue;
+      if (cx < s.xMin - 0.004 || cx > s.xMax + 0.004) continue;
+      const midDist = Math.abs((s.xMin + s.xMax) / 2 - cx);
+      if (midDist > len * 0.25) continue;
+      const d = dyDist + midDist * 0.1;
+      if (!best || d < best.dist) {
+        best = { axis: "h", drawnLengthNorm: len, dist: d, x0: s.xMin, y0: s.y, x1: s.xMax, y1: s.y };
+      }
+    }
+
+    // 2. Continuous vertical segment spanning across the label center
+    for (const s of vSegs) {
+      const len = s.yMax - s.yMin;
+      if (len <= Math.max(th * 1.35, 0.016)) continue;
+      const dxDist = Math.abs(s.x - cx);
+      if (dxDist > perpTol) continue;
+      if (cy < s.yMin - 0.004 || cy > s.yMax + 0.004) continue;
+      const midDist = Math.abs((s.yMin + s.yMax) / 2 - cy);
+      if (midDist > len * 0.25) continue;
+      const d = dxDist + midDist * 0.1;
+      if (!best || d < best.dist) {
+        best = { axis: "v", drawnLengthNorm: len, dist: d, x0: s.x, y0: s.yMin, x1: s.x, y1: s.yMax };
+      }
+    }
+
+    // 3. Collinear split-around-text horizontal pair (left seg ends near tx0, right seg starts near tx1)
+    if (!best) {
+      let leftSeg: (typeof hSegs)[number] | null = null;
+      let rightSeg: (typeof hSegs)[number] | null = null;
+      for (const s of hSegs) {
+        if (Math.abs(s.y - cy) > 0.005) continue;
+        if (s.xMax <= cx && cx - s.xMax <= Math.max(tw, 0.025)) {
+          if (!leftSeg || s.xMax > leftSeg.xMax) leftSeg = s;
+        }
+        if (s.xMin >= cx && s.xMin - cx <= Math.max(tw, 0.025)) {
+          if (!rightSeg || s.xMin < rightSeg.xMin) rightSeg = s;
+        }
+      }
+      if (leftSeg && rightSeg && Math.abs(leftSeg.y - rightSeg.y) < 0.002) {
+        const span = rightSeg.xMax - leftSeg.xMin;
+        const midDist = Math.abs((leftSeg.xMin + rightSeg.xMax) / 2 - cx);
+        if (span > Math.max(tw * 1.5, 0.02) && midDist <= span * 0.25) {
+          const y = (leftSeg.y + rightSeg.y) / 2;
+          best = { axis: "h", drawnLengthNorm: span, dist: Math.abs(y - cy), x0: leftSeg.xMin, y0: y, x1: rightSeg.xMax, y1: y };
+        }
+      }
+    }
+
+    // 4. Collinear split-around-text vertical pair
+    if (!best) {
+      let topSeg: (typeof vSegs)[number] | null = null;
+      let botSeg: (typeof vSegs)[number] | null = null;
+      for (const s of vSegs) {
+        if (Math.abs(s.x - cx) > 0.005) continue;
+        if (s.yMax <= cy && cy - s.yMax <= Math.max(th, 0.025)) {
+          if (!topSeg || s.yMax > topSeg.yMax) topSeg = s;
+        }
+        if (s.yMin >= cy && s.yMin - cy <= Math.max(th, 0.025)) {
+          if (!botSeg || s.yMin < botSeg.yMin) botSeg = s;
+        }
+      }
+      if (topSeg && botSeg && Math.abs(topSeg.x - botSeg.x) < 0.002) {
+        const span = botSeg.yMax - topSeg.yMin;
+        const midDist = Math.abs((topSeg.yMin + botSeg.yMax) / 2 - cy);
+        if (span > Math.max(th * 1.5, 0.02) && midDist <= span * 0.25) {
+          const x = (topSeg.x + botSeg.x) / 2;
+          best = { axis: "v", drawnLengthNorm: span, dist: Math.abs(x - cx), x0: x, y0: topSeg.yMin, x1: x, y1: botSeg.yMax };
+        }
+      }
+    }
+
+    if (best) {
+      reads.push({
+        candidate: {
+          axis: best.axis,
+          drawnLengthNorm: best.drawnLengthNorm,
+          labelCropNorm: {
+            x0: Math.max(0, tx0 - 0.004),
+            y0: Math.max(0, ty0 - 0.004),
+            x1: Math.min(1, tx1 + 0.004),
+            y1: Math.min(1, ty1 + 0.004),
+          },
+        },
+        ocrText: t.text,
+      });
+    }
+  }
+
+  return reads;
+}
+
+export type DetectedFloorPlanViewport = {
+  label: string;
+  floorLevel: number;
+  bbox: { x0: number; y0: number; x1: number; y1: number };
+};
+
+const FLOOR_PLAN_TITLE_PATTERNS: Array<{ re: RegExp; level: number }> = [
+  { re: /\b(?:BASEMENT|LOWER)\s+FLOOR\s+PLAN\b/i, level: 0 },
+  { re: /\b(?:GROUND|FIRST|1ST|MAIN)\s+FLOOR\s+PLAN\b/i, level: 1 },
+  { re: /\b(?:SECOND|2ND)\s+FLOOR\s+PLAN\b/i, level: 2 },
+  { re: /\b(?:THIRD|3RD)\s+FLOOR\s+PLAN\b/i, level: 3 },
+  { re: /\b(?:FOURTH|4TH)\s+FLOOR\s+PLAN\b/i, level: 4 },
+  { re: /\b(?:FIFTH|5TH)\s+FLOOR\s+PLAN\b/i, level: 5 },
+];
+
+/**
+ * Inspects embedded PDF texts on a floor-plan sheet to detect:
+ * 1. `detailExclusionYMin`: if enlarged detail scales (<= 1/72 ft/pt) or
+ *    "COLUMN PLAN DETAIL" / "DETAIL" titles sit cleanly in a bottom strip
+ *    below the floor plans, returns the normalized y cutoff above them.
+ * 2. `floorViewports`: when 2+ whole-story floor plans sit side-by-side on
+ *    one sheet (e.g. Ground + Second Floor on A-3, Third + Fourth Floor on A-4),
+ *    returns one bounding box per floor plan so each story is measured and
+ *    stacked as its own floor.
+ */
+export function detectFloorPlanViewportsFromTexts(
+  texts: EmbeddedPdfText[],
+  pageWidthPt: number,
+  pageHeightPt: number,
+  planRatio: number | null,
+): {
+  detailExclusionYMin: number | null;
+  floorViewports: DetectedFloorPlanViewport[];
+} {
+  if (texts.length === 0 || pageWidthPt <= 0 || pageHeightPt <= 0) {
+    return { detailExclusionYMin: null, floorViewports: [] };
+  }
+
+  // Locate floor-plan title callouts and plan-scale callouts (excluding right title block x > 0.85).
+  const floorTitles: { label: string; level: number; cx: number; cy: number }[] = [];
+  const planScaleYs: number[] = [];
+  const detailScaleYs: number[] = [];
+
+  for (const t of texts) {
+    const cx = ((t.x0 + t.x1) / 2) / pageWidthPt;
+    const cy = ((t.y0 + t.y1) / 2) / pageHeightPt;
+    if (cx > 0.86) continue;
+
+    for (const pat of FLOOR_PLAN_TITLE_PATTERNS) {
+      if (pat.re.test(t.text)) {
+        const existing = floorTitles.find((f) => f.level === pat.level && Math.abs(f.cx - cx) < 0.12);
+        if (!existing) floorTitles.push({ label: t.text.trim(), level: pat.level, cx, cy });
+      }
+    }
+
+    const parsedRatio = ratioFromStatedScaleText(t.text);
+    if (parsedRatio != null) {
+      if (planRatio != null && isDetailScaleRatio(parsedRatio, planRatio)) {
+        detailScaleYs.push(cy);
+      } else if (parsedRatio > 1 / 72) {
+        planScaleYs.push(cy);
+      }
+    } else if (/\bCOLUMN\s+PLAN\s+DETAIL\b/i.test(t.text)) {
+      detailScaleYs.push(cy);
+    }
+  }
+
+  // Derive detail-strip y cutoff purely from the relative positions of plan callouts vs detail callouts.
+  let detailExclusionYMin: number | null = null;
+  if (detailScaleYs.length > 0) {
+    const minDetailY = Math.min(...detailScaleYs);
+    const planYs = [
+      ...floorTitles.map((f) => f.cy),
+      ...planScaleYs,
+    ];
+    if (planYs.length > 0) {
+      const maxPlanTitleY = Math.max(...planYs);
+      if (minDetailY > maxPlanTitleY + 0.08) {
+        detailExclusionYMin = Math.min(0.98, maxPlanTitleY + 0.02);
+      }
+    }
+  }
+
+  // Build floor viewports from detected floor titles (horizontal OR vertical arrangement).
+  const floorViewports: DetectedFloorPlanViewport[] = [];
+  if (floorTitles.length >= 2) {
+    const xSpan = Math.max(...floorTitles.map((f) => f.cx)) - Math.min(...floorTitles.map((f) => f.cx));
+    const ySpan = Math.max(...floorTitles.map((f) => f.cy)) - Math.min(...floorTitles.map((f) => f.cy));
+    const yMax = detailExclusionYMin ?? 0.98;
+    const xMaxPage = 0.98;
+    if (xSpan >= ySpan) {
+      const sorted = [...floorTitles].sort((a, b) => a.cx - b.cx);
+      for (let i = 0; i < sorted.length; i++) {
+        const prevMid = i === 0 ? 0.01 : (sorted[i - 1].cx + sorted[i].cx) / 2;
+        const nextMid = i === sorted.length - 1 ? xMaxPage : (sorted[i].cx + sorted[i + 1].cx) / 2;
+        floorViewports.push({
+          label: sorted[i].label,
+          floorLevel: sorted[i].level,
+          bbox: { x0: prevMid, y0: 0.01, x1: nextMid, y1: yMax },
+        });
+      }
+    } else {
+      const sorted = [...floorTitles].sort((a, b) => a.cy - b.cy);
+      for (let i = 0; i < sorted.length; i++) {
+        const prevMid = i === 0 ? 0.01 : (sorted[i - 1].cy + sorted[i].cy) / 2;
+        const nextMid = i === sorted.length - 1 ? yMax : (sorted[i].cy + sorted[i + 1].cy) / 2;
+        floorViewports.push({
+          label: sorted[i].label,
+          floorLevel: sorted[i].level,
+          bbox: { x0: 0.01, y0: prevMid, x1: xMaxPage, y1: nextMid },
+        });
+      }
+    }
+  }
+
+  return { detailExclusionYMin, floorViewports };
+}
+
 export function mixedScaleBlockers(input: {
   statedScaleText: string | null;
   notations: string[] | null | undefined;
   secondaryDimensionRatios: number[];
+  /** When true (because enlarged detail views are spatially excluded from room tracing),
+   *  enlarged detail scales (>= 1" = 1'-0" and >= 2.5x larger than the plan scale)
+   *  do not block the floor-plan area. */
+  ignoreDetailScales?: boolean;
 }): string[] {
   const all = [...(input.statedScaleText ? [input.statedScaleText] : []), ...(input.notations ?? [])];
   const summary = summarizeSheetScales(all);
+  const statedRatio = ratioFromStatedScaleText(input.statedScaleText);
+  const effectiveScales =
+    input.ignoreDetailScales && statedRatio != null && statedRatio > 1 / 72
+      ? summary.scales.filter((g) => !isDetailScaleRatio(g.ratio, statedRatio))
+      : summary.scales;
+  const effectiveSecondary =
+    input.ignoreDetailScales && statedRatio != null && statedRatio > 1 / 72
+      ? input.secondaryDimensionRatios.filter((r) => !isDetailScaleRatio(r, statedRatio))
+      : input.secondaryDimensionRatios;
+
   const blockers: string[] = [];
-  if (summary.scales.length > 1) {
+  if (effectiveScales.length > 1) {
     blockers.push(
-      `Sheet carries ${summary.scales.length} drawings at different scales (${summary.scales.map((g) => g.texts[0]).join(", ")}). Each drawing needs its own confirmed scale and boundary before anything on this sheet is measured.`,
+      `Sheet carries ${effectiveScales.length} drawings at different scales (${effectiveScales.map((g) => g.texts[0]).join(", ")}). Each drawing needs its own confirmed scale and boundary before anything on this sheet is measured.`,
     );
   }
   if (summary.ntsTexts.length > 0) {
@@ -617,7 +909,7 @@ export function mixedScaleBlockers(input: {
   if (summary.unreadable.length > 0) {
     blockers.push(`Scale notation(s) on this sheet could not be read: ${summary.unreadable.map((t) => `"${t}"`).join(", ")}.`);
   }
-  for (const r of input.secondaryDimensionRatios) {
+  for (const r of effectiveSecondary) {
     blockers.push(
       `Dimension strings on this sheet agree on a second scale (${nearestStandardScale(r) ? `about ${nearestStandardScale(r)!.text}` : `${r.toPrecision(4)} ft per point, not a standard scale`}) beside the main one - likely an enlarged plan or detail drawn at another scale.`,
     );

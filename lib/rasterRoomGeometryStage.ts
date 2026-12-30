@@ -131,24 +131,96 @@ export async function labelRasterGrayPage(params: {
 export async function tryRasterRoomGeometry(params: {
   fileBuffer: Buffer;
   pageIndex: number;
-  /** derived by the caller from Stage 2's confirmed agreed_ratio (feet
-   *  per PDF point): pxPerFt = (96/72) / agreedRatioFeetPerPoint, since
-   *  this module renders at 96 DPI (lib/floorPlanRender.ts's own
-   *  convention) and 1pt = 96/72 px at that DPI. */
   pxPerFt: number;
   textRuns: ReturnType<typeof findTextRuns>;
   ocr: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
-  /** reads only the label centered in a crop (room names); defaults to
-   *  `ocr`. The sheet-total caption read keeps using `ocr`. */
   ocrLabel?: (cropNorm: { x0: number; y0: number; x1: number; y1: number }) => Promise<string>;
-  /** the whole-document vision pass's own room names (extraction.rooms[].name) -
-   *  see labelRasterRegions's preferExactWholeDocumentMatch. */
   wholeDocumentRoomNames: string[];
+  /** Optional normalized [0,1] sub-region of the page to crop and trace independently
+   *  (e.g. one floor plan on a two-floor sheet, or excluding a bottom detail strip). */
+  viewportBboxNorm?: { x0: number; y0: number; x1: number; y1: number };
 }): Promise<RasterLabelingResult | null> {
-  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, ocrLabel, wholeDocumentRoomNames } = params;
+  const { fileBuffer, pageIndex, pxPerFt, textRuns, ocr, ocrLabel, wholeDocumentRoomNames, viewportBboxNorm } = params;
   const pngDataUri = await renderPdfPageToPngDataUri(fileBuffer, pageIndex);
-  const pngBuffer = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
-  const { data, info } = await sharp(pngBuffer).grayscale().raw().toBuffer({ resolveWithObject: true });
-  const gray: Grayscale = { data: new Uint8Array(data), width: info.width, height: info.height };
-  return labelRasterGrayPage({ gray, pxPerFt, textRuns, ocr, ocrLabel, wholeDocumentRoomNames });
+  const pngBuf = Buffer.from(pngDataUri.slice(pngDataUri.indexOf(",") + 1), "base64");
+
+  if (!viewportBboxNorm) {
+    const { data, info } = await sharp(pngBuf).grayscale().raw().toBuffer({ resolveWithObject: true });
+    return labelRasterGrayPage({
+      gray: { data: new Uint8Array(data), width: info.width, height: info.height },
+      pxPerFt,
+      textRuns,
+      ocr,
+      ocrLabel,
+      wholeDocumentRoomNames,
+    });
+  }
+
+  const meta = await sharp(pngBuf).metadata();
+  const fullW = meta.width ?? 0;
+  const fullH = meta.height ?? 0;
+  if (fullW <= 0 || fullH <= 0) return null;
+
+  const left = Math.max(0, Math.floor(viewportBboxNorm.x0 * fullW));
+  const top = Math.max(0, Math.floor(viewportBboxNorm.y0 * fullH));
+  const right = Math.min(fullW, Math.ceil(viewportBboxNorm.x1 * fullW));
+  const bottom = Math.min(fullH, Math.ceil(viewportBboxNorm.y1 * fullH));
+  const cropW = right - left;
+  const cropH = bottom - top;
+  if (cropW < 32 || cropH < 32) return null;
+
+  const { data } = await sharp(pngBuf)
+    .extract({ left, top, width: cropW, height: cropH })
+    .grayscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  // Translate full-page textRuns into cropped normalized coordinates, and translate
+  // crop OCR requests back to full-page normalized coordinates.
+  const x0 = left / fullW;
+  const y0 = top / fullH;
+  const wNorm = cropW / fullW;
+  const hNorm = cropH / fullH;
+
+  const subRuns = textRuns
+    .filter((r) => r.xNorm >= x0 && r.xNorm <= x0 + wNorm && r.yNorm >= y0 && r.yNorm <= y0 + hNorm)
+    .map((r) => ({
+      ...r,
+      xNorm: (r.xNorm - x0) / wNorm,
+      yNorm: (r.yNorm - y0) / hNorm,
+      bbox: {
+        x0: Math.max(0, (r.bbox.x0 - x0) / wNorm),
+        y0: Math.max(0, (r.bbox.y0 - y0) / hNorm),
+        x1: Math.min(1, (r.bbox.x1 - x0) / wNorm),
+        y1: Math.min(1, (r.bbox.y1 - y0) / hNorm),
+      },
+    }));
+
+  const mapCrop = (c: { x0: number; y0: number; x1: number; y1: number }) => ({
+    x0: x0 + c.x0 * wNorm,
+    y0: y0 + c.y0 * hNorm,
+    x1: x0 + c.x1 * wNorm,
+    y1: y0 + c.y1 * hNorm,
+  });
+
+  const res = await labelRasterGrayPage({
+    gray: { data: new Uint8Array(data), width: cropW, height: cropH },
+    pxPerFt,
+    textRuns: subRuns,
+    ocr: (c) => ocr(mapCrop(c)),
+    ocrLabel: ocrLabel ? (c) => ocrLabel(mapCrop(c)) : undefined,
+    wholeDocumentRoomNames,
+  });
+  if (!res) return null;
+
+  const offsetXFt = left / pxPerFt;
+  const offsetYFt = top / pxPerFt;
+  return {
+    ...res,
+    rooms: res.rooms.map((r) => ({
+      ...r,
+      pinNorm: [x0 + r.pinNorm[0] * wNorm, y0 + r.pinNorm[1] * hNorm],
+      polygonFt: r.polygonFt.map(([px, py]) => [px + offsetXFt, py + offsetYFt]),
+    })),
+  };
 }

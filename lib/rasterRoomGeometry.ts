@@ -150,7 +150,9 @@ export function findWallTone(gray: Grayscale): WallToneResult {
   let bestTone = -1;
   let bestCount = -1;
   let bestMask: Uint8Array | null = null;
-  for (let t = 60; t < 225; t++) {
+  // Cap at 190 so pale pastel room floor tints (200..235) on colored architectural
+  // plans are never mistaken for mid-gray wall fills.
+  for (let t = 60; t <= 190; t++) {
     if (hist[t] <= 2000) continue;
     const raw = new Uint8Array(w * h);
     for (let i = 0; i < data.length; i++) if (Math.abs(data[i] - t) <= 2) raw[i] = 1;

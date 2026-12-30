@@ -366,6 +366,41 @@ export type ExtractedSheetSourceAuthority = "sealed_construction_document" | "re
 // uncertainty, which classificationConfidence exists to flag instead
 // (see collectUnresolvedItems below: a low-confidence classification is
 // UNRESOLVED, never silently accepted as whatever category was typed).
+
+const NON_ARCHITECTURAL_FLOOR_PLAN_RE =
+  /\b(?:POWER\s*(?:&|AND)\s*LIGHTING|ELECTRICAL(?:\s+PLAN)?|LIGHTING\s+PLAN|REFLECTED\s+CEILING|FRAMING\s+PLAN|FOUNDATION\s+PLAN|ROOF\s+PLAN|PLUMBING\s+PLAN|HVAC\s+SCHEMATIC|MECHANICAL\s+PLAN)\b/i;
+
+const ENLARGED_ROOM_PLAN_RE =
+  /\b(?:INTERIOR\s+ELEVATION|(?:KITCHEN|MASTER\s+BATH|BATH(?:ROOM)?|PANTRY|CLOSET|LAUNDRY|CABINET)\s+(?:PLAN|LAYOUT|ELEVATION))\b/i;
+
+const WHOLE_STORY_PLAN_RE =
+  /\b(?:GROUND|FIRST|1ST|SECOND|2ND|THIRD|3RD|FOURTH|4TH|FIFTH|5TH|MAIN|UPPER|LOWER|BASEMENT)\s+FLOOR\s+PLAN\b/i;
+
+/**
+ * Returns true only for whole-building architectural floor plans (e.g. Ground/1st/2nd/3rd/4th
+ * floor plans), excluding electrical/power & lighting plans, framing/foundation/roof plans,
+ * and enlarged single-room kitchen/bath plans or interior elevation sheets.
+ */
+export function isWholeBuildingFloorPlanSheet(
+  sheet: Pick<ExtractedSheet, "classification" | "sheetTitle" | "name"> | null | undefined,
+): boolean {
+  if (!sheet || sheet.classification !== "floor_plan") return false;
+  const label = `${sheet.sheetTitle ?? ""} ${sheet.name ?? ""}`;
+  if (NON_ARCHITECTURAL_FLOOR_PLAN_RE.test(label)) return false;
+  if (ENLARGED_ROOM_PLAN_RE.test(label) && !WHOLE_STORY_PLAN_RE.test(label)) return false;
+  return true;
+}
+
+export function isInteriorElevationSheet(
+  sheet: Pick<ExtractedSheet, "sheetTitle" | "name"> | null | undefined,
+): boolean {
+  if (!sheet) return false;
+  const label = `${sheet.sheetTitle ?? ""} ${sheet.name ?? ""}`;
+  return /\b(?:INTERIOR\s+ELEVATION|CLOSET\s+ELEVATION|LAUNDRY\s+ROOM\s+ELEVATION|CABINET\s+ELEVATION|PANTRY\s+(?:LAYOUT|CABINET)|BEDROOM\s+CLOSETS)\b/i.test(
+    label,
+  );
+}
+
 export type ExtractedSheetClassification =
   | "floor_plan"
   | "elevation"
@@ -973,6 +1008,7 @@ Other rules:
 - Set "unresolved": true on the building envelope object, or on any individual room, whenever the drawing is ambiguous, illegible, or you are guessing rather than reading a clearly labeled figure. Whenever you set "unresolved": true on a room, always fill "reason" with a short, specific explanation a field technician can act on (e.g. "no orientation marker - exposure cannot be determined", "room label illegible", "floor area not dimensioned"). Leave "reason" null only when "unresolved" is false.
 - Do not invent room names if none are labeled — use a generic label like "Room 1" and mark it unresolved with an appropriate reason.
 - Revision concern ("revisionConcern", document-level, conditional): after reviewing every sheet's "revisionDate"/"revisionNote" from STEP 1, set this ONLY when you have a SPECIFIC, articulable reason to suspect the uploaded set is not the latest revision - e.g. a general note, sheet index, or one sheet's own revision block references a change (a room addition, a dimension change, a note explicitly saying "see rev. 3") that the actual plan sheets in THIS upload do not show; or sheets in the same set carry meaningfully inconsistent revision dates suggesting a stale mix rather than a single coherent issuance. State specifically what you found and why it's concerning. Leave this null in the ordinary case - a clean set with consistent or no revision markings at all is normal and unremarkable, not evidence of a problem; do not speculate or flag this "just in case."
+- Classification discipline: use "floor_plan" ONLY for whole-story architectural floor plans (Ground/1st/2nd/3rd/4th floor plans). Classify enlarged kitchen/bath/pantry plans and interior elevations as "detail" (still extract their fixtures, equipment, finishes, and notes, but do not classify them as "floor_plan" or create duplicate whole-house rooms from them). Classify electrical / power & lighting / reflected ceiling / framing / foundation / roof plans as "other" or "detail" (and HVAC schematics as "mechanical"), NEVER as "floor_plan". When a single floor-plan sheet contains two stories side by side (e.g. Ground + 2nd Floor on A-3, or 3rd + 4th Floor on A-4), list every room on both stories with that sheet's name as "source_sheet" and include the floor level in the room name when the same name repeats across floors (e.g. "Stairwell (1st Floor)", "Stairwell (2nd Floor)").
 - Every page in the attached PDF MUST have its own entry in "sheets" with its exact 1-based "page_number" and "classification" — never skip, drop, or combine pages.
 - Conciseness: keep "orientation.description", "reason", and "revisionNote" brief and factual (1 concise sentence, under ~150 characters); never ramble or repeat sheet lists inside "reason" or "orientation.description". Keep "room_label_text" to the room's own printed label, dimensions, and ceiling-height callout only (omit unrelated general notes).
 - Never include ACH50, occupant count, or indoor design temperatures anywhere in your output. Those values are never extracted from drawings and must always be entered manually by the estimator.

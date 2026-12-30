@@ -29,7 +29,7 @@ import { floorPlanSheetNamesFrom } from "./roomMatch";
 import type { PageSide } from "./exteriorWalls";
 import type { Compass8 } from "./constants/compass";
 
-const SPACE_WITHOUT_HEAT = /\b(GARAGE|CARPORT|ATTIC|UNFINISHED|PORCH|WORKSHOP|SHOP)\b/i;
+const SPACE_WITHOUT_HEAT = /\b(GARAGE|CARPORT|ATTIC|UNFINISHED|PORCH|BALCONY|TERRACE|DECK|PATIO|WORKSHOP|SHOP)\b/i;
 
 function pointInPoly(x: number, y: number, poly: [number, number][]): boolean {
   let inside = false;

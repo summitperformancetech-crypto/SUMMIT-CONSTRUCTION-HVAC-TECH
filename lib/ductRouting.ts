@@ -141,15 +141,31 @@ export function pageScaleFromArchitecturalScale(
 // numerator form (`1" = 1'-0"`) and the fraction form (`1/4" = 1'-0"`);
 // the RHS foot value can carry inches too (`1'-6"`) though every real
 // architectural scale in practice is a whole number of feet.
+const SCALE_VULGAR_FRACTIONS: Record<string, string> = {
+  "½": "1/2",
+  "¼": "1/4",
+  "¾": "3/4",
+  "⅛": "1/8",
+  "⅜": "3/8",
+  "⅝": "5/8",
+  "⅞": "7/8",
+  "⅓": "1/3",
+  "⅔": "2/3",
+};
+
 export function parseArchitecturalScaleText(
   text: string,
 ): { numeratorInches: number; denominatorFeet: number } | null {
-  const normalized = text.replace(/[′’']/g, "'").replace(/[″”]/g, '"');
+  const normalized = text
+    .replace(/[′’']/g, "'")
+    .replace(/[″”]/g, '"')
+    .replace(/[½¼¾⅛⅜⅝⅞⅓⅔]/g, (g) => ` ${SCALE_VULGAR_FRACTIONS[g]}`)
+    .replace(/\s+/g, " ")
+    .trim();
   const match = normalized.match(
-    // optional whole inches before a fraction: "1-1/2" = 1'-0"" or
-    // "1 1/2" = 1'-0"" is 1.5 in, not 1/2 in (the unanchored match used
-    // to skip the leading "1-" and read a common detail scale 3x too small).
-    /(?:(\d+)[\s-]+(?=\d+\s*\/))?(\d+)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+)\s*'-?\s*(\d+)?\s*"?/,
+    // optional whole inches before a fraction: "1-1/2" = 1'-0"",
+    // "1 1/2" = 1'-0"", or "1½" = 1'-0"" -> 1.5 in; also supports decimals like "1.5" = 1'-0"".
+    /(?:(\d+)[\s-]+(?=\d+\s*\/))?(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+))?\s*"?\s*=\s*(\d+(?:\.\d+)?)\s*'(?:[\s-]*(\d+(?:\.\d+)?)\s*"?)?/,
   );
   if (!match) return null;
   const leadingWhole = match[1] ? Number(match[1]) : 0;

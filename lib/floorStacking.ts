@@ -68,6 +68,8 @@ function floorRank(sheet: StackingFloorSheet, index: number): number {
   if (/\b(?:1st|first|ground|main)\b/i.test(text)) return 1;
   if (/\b(?:2nd|second|upper)\b/i.test(text)) return 2;
   if (/\b(?:3rd|third)\b/i.test(text)) return 3;
+  if (/\b(?:4th|fourth)\b/i.test(text)) return 4;
+  if (/\b(?:5th|fifth)\b/i.test(text)) return 5;
   // Architectural sheet numbering like A3.0, A3.1, A3.2
   const m = sheet.sheetName?.match(/(\d+)\.(\d+)$/);
   if (m) return 1 + Number(m[2]);
@@ -147,10 +149,10 @@ function findAlignment(
   let best: { dx: number; dy: number; score: number } | null = null;
   for (const c of candidates) {
     const score = containmentScore(upper.rooms, lowerFootprint, c.dx, c.dy);
-    if (c.priority === 2 && score >= 0.7) return { dx: c.dx, dy: c.dy, score };
+    if (c.priority === 2 && score >= 0.6) return { dx: c.dx, dy: c.dy, score };
     if (!best || score > best.score) best = { dx: c.dx, dy: c.dy, score };
   }
-  return best && best.score >= 0.75 ? best : null;
+  return best && best.score >= 0.65 ? best : null;
 }
 
 /** Computes which rooms have a heated floor above and which sit over a garage

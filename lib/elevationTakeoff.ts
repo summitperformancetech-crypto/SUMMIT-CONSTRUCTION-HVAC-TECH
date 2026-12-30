@@ -67,27 +67,93 @@ function scaleFromTexts(texts: PlanText[]): number {
   return 1 / 18; // standard 1/4" = 1'-0"
 }
 
-function detectElevationViews(pv: PlanVectors, pageNumber: number, sheetName: string): ViewBox[] {
+const COMPASS_CLOCKWISE = ["north", "east", "south", "west"] as const;
+
+function compassToElevationSide(
+  compass: string,
+  frontCompass: string | null | undefined,
+): ElevationSideName {
+  const norm = (v: string) => {
+    const l = v.trim().toLowerCase();
+    return l === "n" ? "north" : l === "e" ? "east" : l === "s" ? "south" : l === "w" ? "west" : l;
+  };
+  const c = norm(compass);
+  const fc = norm(frontCompass ?? "south");
+  const ci = COMPASS_CLOCKWISE.indexOf(c as (typeof COMPASS_CLOCKWISE)[number]);
+  const fi = COMPASS_CLOCKWISE.indexOf(fc as (typeof COMPASS_CLOCKWISE)[number]);
+  if (ci < 0 || fi < 0) return "front";
+  const diff = (ci - fi + 4) % 4;
+  if (diff === 0) return "front";
+  if (diff === 2) return "rear";
+  if (diff === 3) return "right";
+  return "left";
+}
+
+export function detectElevationViews(
+  pv: PlanVectors,
+  pageNumber: number,
+  sheetName: string,
+  frontCompass?: string | null,
+  sheetTitle?: string | null,
+): ViewBox[] {
   const fpp = scaleFromTexts(pv.texts);
   const hFt = pv.heightPt * fpp;
   const wFt = pv.widthPt * fpp;
   const views: ViewBox[] = [];
   const sideRe = /\b(FRONT|RIGHT|REAR|LEFT)\s+ELEVATION\b/i;
+  const compassRe = /\b(NORTH|SOUTH|EAST|WEST)\s+ELEVATION\b|\bELEVATION\s*\((NORTH|SOUTH|EAST|WEST)\)/i;
 
   for (const t of pv.texts) {
-    const m = t.text.match(sideRe);
-    if (!m) continue;
-    const side = m[1].toLowerCase() as ElevationSideName;
+    const mSide = t.text.match(sideRe);
+    const mCompass = mSide ? null : t.text.match(compassRe);
+    if (!mSide && !mCompass) continue;
+    const side: ElevationSideName = mSide
+      ? (mSide[1].toLowerCase() as ElevationSideName)
+      : compassToElevationSide((mCompass![1] || mCompass![2])!, frontCompass);
     const ty = ((t.y0 + t.y1) / 2) * fpp;
     const tx = t.x0 * fpp;
     const isTop = ty < hFt * 0.55;
     const y0 = isTop ? 0 : hFt * 0.5;
     const y1 = isTop ? hFt * 0.5 : hFt;
-    // If a wall section sits on the left of the top half, start xMin near the title's x
     const xMin = isTop && tx > wFt * 0.2 ? Math.max(0, tx - 5) : 14;
-    const xMax = wFt * 0.86; // exclude right-hand titleblock
+    const xMax = wFt * 0.86;
     views.push({ side, sheet: sheetName, pageNumber, fpp, y0, y1, xMin, xMax, pv });
   }
+
+  if (views.length === 0 && sheetTitle) {
+    const matches = [...sheetTitle.matchAll(/\b(NORTH|SOUTH|EAST|WEST)\s+ELEVATION\b|\bELEVATION\s*\((NORTH|SOUTH|EAST|WEST)\)/gi)];
+    const uniqueCompass = [...new Set(matches.map((m) => (m[1] || m[2]).toLowerCase()))];
+    if (uniqueCompass.length === 1) {
+      views.push({
+        side: compassToElevationSide(uniqueCompass[0], frontCompass),
+        sheet: sheetName,
+        pageNumber,
+        fpp,
+        y0: 0,
+        y1: hFt * 0.85,
+        xMin: wFt * 0.05,
+        xMax: wFt * 0.85,
+        pv,
+      });
+    } else if (uniqueCompass.length >= 2) {
+      const usableW = wFt * 0.8;
+      const sliceW = usableW / uniqueCompass.length;
+      uniqueCompass.forEach((comp, idx) => {
+        views.push({
+          side: compassToElevationSide(comp, frontCompass),
+          sheet: sheetName,
+          pageNumber,
+          fpp,
+          y0: 0,
+          y1: hFt * 0.72,
+          xMin: wFt * 0.05 + idx * sliceW,
+          xMax: wFt * 0.05 + (idx + 1) * sliceW,
+          pv,
+        });
+      });
+    }
+  }
+
   return views;
 }
 
@@ -345,7 +411,7 @@ function measureSecondFloorExposedBand(
 /** Run vector elevation takeoff across elevation pages in the PDF. */
 export async function computeElevationTakeoff(params: {
   fileBuffer: Buffer;
-  elevationPages: { pageNumber: number; sheetName: string }[];
+  elevationPages: { pageNumber: number; sheetName: string; sheetTitle?: string | null }[];
   extraction: DrawingExtraction;
 }): Promise<ElevationTakeoffSummary | null> {
   const { fileBuffer, elevationPages, extraction } = params;

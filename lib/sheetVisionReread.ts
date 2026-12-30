@@ -6,7 +6,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { renderPdfPageToPngDataUri } from "./floorPlanRender";
 import { tilePngIfNeeded, VISION_SHEET_DPI } from "./sheetVisionTiles";
-import type { DrawingExtraction, ExtractedRoom } from "./drawingExtraction";
+import { isWholeBuildingFloorPlanSheet, isInteriorElevationSheet, type DrawingExtraction, type ExtractedRoom } from "./drawingExtraction";
 import { roomNameKey } from "./roomMatch";
 
 type SheetRead = {
@@ -40,7 +40,8 @@ export async function rereadPlanAndElevationSheets(params: {
   const targets = (extraction.sheets ?? []).filter(
     (s) =>
       s.page_number != null &&
-      (s.classification === "floor_plan" || (s.classification === "elevation" && !isInteriorElevation(s))),
+      (isWholeBuildingFloorPlanSheet(s) ||
+        (s.classification === "elevation" && !isInteriorElevation(s) && !isInteriorElevationSheet(s))),
   );
   if (targets.length === 0) return extraction;
 

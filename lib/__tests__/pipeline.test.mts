@@ -111,6 +111,12 @@ function fullInput(): PipelineInput {
       supply_duct_insulation_r_value: 8,
       supply_duct_confirmed_at: "2026-09-01T00:00:00.000Z",
       attic_construction_type: "vented_unconditioned",
+      // Manual D / Equipment design choices confirmed (stages 11 and 12).
+      duct_insulation_spec: "R-8 duct insulation",
+      duct_minimum_diameter_in: null,
+      manual_d_design_confirmed_at: "2026-09-01T00:00:00.000Z",
+      hvac_equipment_location: "Attic",
+      hvac_equipment_location_confirmed_at: "2026-09-01T00:00:00.000Z",
     },
     climateZone: {
       winter_design_temp_f: 12,

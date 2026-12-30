@@ -28,6 +28,7 @@ import {
 import type { DrawingExtraction } from "./drawingExtraction";
 import type { ManualJResult } from "./manualJ";
 import { projectDuctSetting } from "./ductSystem";
+import { equipmentLocation, manualDDesign, type EquipmentLocationRow, type ManualDDesignRow } from "./designChoices";
 
 export const PIPELINE_STAGES = [
   "project",
@@ -107,7 +108,7 @@ export type PipelineProjectInput = {
   supply_duct_insulation_r_value?: number | null;
   supply_duct_confirmed_at?: string | null;
   attic_construction_type?: string | null;
-};
+} & ManualDDesignRow & EquipmentLocationRow;
 
 export type PipelineClimateInput = {
   winter_design_temp_f: number | null;
@@ -487,6 +488,12 @@ export function manualDExitGate(i: PipelineInput, rk: ReadonlySet<string>): Gate
   const proposalPending = !proposalResolved(rk, proposalKey(i.project.id, PROPOSAL_NAMES.ductDesign));
   if (cond.length > 0 && proposalPending)
     blockers.push("The Manual D duct-design proposal has not been Accepted or Overridden.");
+  // Duct insulation spec and minimum duct diameter are design choices
+  // confirmed here, not Field Review items. Already-Finalized projects
+  // are left alone.
+  if (i.project.finalized_at == null && !manualDDesign(i.project).confirmed) {
+    blockers.push('The duct insulation spec and minimum duct diameter have not been confirmed. Check "Duct insulation spec and minimum duct size" at the top of Manual D and press Confirm.');
+  }
   return {
     met: blockers.length === 0,
     blockers,
@@ -514,6 +521,11 @@ export function equipmentExitGate(i: PipelineInput): GateResult {
     } else {
       confirmed += 1;
     }
+  }
+  // Equipment location is a design choice confirmed here, not a Field
+  // Review item. Already-Finalized projects are left alone.
+  if (i.project.finalized_at == null && !equipmentLocation(i.project).confirmed) {
+    blockers.push('The HVAC equipment location has not been confirmed. Check "Where is the HVAC equipment located?" at the top of Equipment and press Confirm.');
   }
   return { met: blockers.length === 0, blockers, progressed: confirmed > 0 };
 }

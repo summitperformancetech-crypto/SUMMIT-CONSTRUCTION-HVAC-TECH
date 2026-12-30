@@ -17,7 +17,7 @@
 //    call out slab insulation.
 //  - Window type: stays unresolved unless a glazing spec is written.
 import type { PlanText } from "./planVectors";
-import type { DrawingExtraction, ExtractedField } from "./drawingExtraction";
+import { DESIGN_CHOICE_ENVELOPE_FIELDS, type DrawingExtraction, type ExtractedField } from "./drawingExtraction";
 import { extractSchedulesFromTexts } from "./scheduleFromVectors";
 
 export type EnvelopeSheetText = {
@@ -279,11 +279,30 @@ function field<T>(value: T | null, unresolved: boolean, reason: string, source: 
   return { value, unresolved, reason, source_sheet: source, certainty };
 }
 
+function clearDesignChoiceFlags(extraction: DrawingExtraction): DrawingExtraction {
+  const env = { ...extraction.building_envelope };
+  let changed = false;
+  for (const key of DESIGN_CHOICE_ENVELOPE_FIELDS) {
+    const f = (env as Record<string, { unresolved?: boolean } | undefined>)[key];
+    if (f && f.unresolved) {
+      (env as Record<string, unknown>)[key] = { ...f, unresolved: false };
+      changed = true;
+    }
+  }
+  return changed ? { ...extraction, building_envelope: env } : extraction;
+}
+
 export function applyEnvelopeFromVectors(
   extraction: DrawingExtraction,
   sheets: EnvelopeSheetText[],
 ): DrawingExtraction {
-  if (sheets.length === 0) return extraction;
+  // Design choices the drawings never give are not Field Review items:
+  // duct insulation spec and minimum duct diameter are confirmed at
+  // Manual D (stage 11), equipment location at Equipment (stage 12).
+  // Keep any value the AI read (it pre-fills those cards) but never flag.
+  const unflagged = clearDesignChoiceFlags(extraction);
+  if (sheets.length === 0) return unflagged;
+  extraction = unflagged;
   const env = { ...extraction.building_envelope };
   const meta = extraction.sheets ?? [];
   const nameOf = (page: number) => meta.find((s) => s.page_number === page)?.name ?? sheets.find((s) => s.pageNumber === page)?.sheetName ?? null;

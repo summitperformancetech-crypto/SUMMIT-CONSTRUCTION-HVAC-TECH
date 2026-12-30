@@ -45,6 +45,24 @@ export async function buildPipelineInput(
     }>();
   if (!proj) return null;
 
+  // Manual D / Equipment design choices (migration
+  // 20261229020000). Read separately so a database that has not had the
+  // migration applied yet still loads: the choices simply read as not
+  // confirmed.
+  const { data: design } = await supabase
+    .from("projects")
+    .select(
+      "duct_insulation_spec, duct_minimum_diameter_in, manual_d_design_confirmed_at, hvac_equipment_location, hvac_equipment_location_confirmed_at",
+    )
+    .eq("id", projectId)
+    .maybeSingle<{
+      duct_insulation_spec: string | null;
+      duct_minimum_diameter_in: number | null;
+      manual_d_design_confirmed_at: string | null;
+      hvac_equipment_location: string | null;
+      hvac_equipment_location_confirmed_at: string | null;
+    }>();
+
   const [
     { data: drawings },
     { data: resolutions },
@@ -105,6 +123,11 @@ export async function buildPipelineInput(
       supply_duct_insulation_r_value: proj.supply_duct_insulation_r_value ?? null,
       supply_duct_confirmed_at: proj.supply_duct_confirmed_at ?? null,
       attic_construction_type: proj.attic_construction_type ?? null,
+      duct_insulation_spec: design?.duct_insulation_spec ?? null,
+      duct_minimum_diameter_in: design?.duct_minimum_diameter_in ?? null,
+      manual_d_design_confirmed_at: design?.manual_d_design_confirmed_at ?? null,
+      hvac_equipment_location: design?.hvac_equipment_location ?? null,
+      hvac_equipment_location_confirmed_at: design?.hvac_equipment_location_confirmed_at ?? null,
     },
     climateZone: data.climateZone
       ? {

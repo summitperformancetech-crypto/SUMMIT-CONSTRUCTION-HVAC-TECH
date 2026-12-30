@@ -77,6 +77,8 @@ import {
 import type { Compass8 } from "@/lib/constants/compass";
 import { mutateOrQueue } from "@/lib/offlineMutation";
 import { SupplyDuctSetting } from "@/components/supply-duct-setting";
+import { EquipmentLocationCard, ManualDDesignCard } from "@/components/design-choice-cards";
+import { confirmedMinimumDuctDiameterIn, drawingDesignHints, type EquipmentLocationRow, type ManualDDesignRow } from "@/lib/designChoices";
 import {
   applyEffectiveDucts,
   projectDuctSetting,
@@ -605,6 +607,7 @@ export const ManualJWorkflow = forwardRef<
     initialWindowCount: number | null;
     initialNoVentedAtticOrCrawlspace: boolean;
     initialSupplyDuctSetting?: ProjectDuctSettingRow;
+    initialDesignChoices?: ManualDDesignRow & EquipmentLocationRow;
     winterDesignTempF: number | null;
     summerDesignTempF: number | null;
     roomTypeDefaults: RoomTypeDefault[];
@@ -657,6 +660,7 @@ export const ManualJWorkflow = forwardRef<
     initialWindowCount,
     initialNoVentedAtticOrCrawlspace,
     initialSupplyDuctSetting,
+    initialDesignChoices,
     winterDesignTempF,
     summerDesignTempF,
     roomTypeDefaults,
@@ -704,6 +708,12 @@ export const ManualJWorkflow = forwardRef<
   // section renders as before.
   const show = (s: PipelineStage) => pipelineStage == null || pipelineStage === s;
   const notifyPipeline = () => onPipelineMutate?.();
+  const [designChoicesRow, setDesignChoicesRow] = useState<ManualDDesignRow & EquipmentLocationRow>(() => ({
+    ...(initialDesignChoices ?? {}),
+    supply_duct_location: initialSupplyDuctSetting?.supply_duct_location ?? null,
+    supply_duct_insulation_r_value: initialSupplyDuctSetting?.supply_duct_insulation_r_value ?? null,
+    supply_duct_confirmed_at: initialSupplyDuctSetting?.supply_duct_confirmed_at ?? null,
+  }));
   const [envelopeForm, setEnvelopeForm] = useState(
     envelopeToForm(
       initialEnvelope,
@@ -2404,6 +2414,18 @@ export const ManualJWorkflow = forwardRef<
         </div>
       )}
 
+      {show("manual_d") && (
+        <ManualDDesignCard
+          projectId={projectId}
+          initial={{ ...designChoicesRow, ...ductSettingRow }}
+          drawings={initialDrawings}
+          onSaved={(saved) => {
+            setDesignChoicesRow((prev) => ({ ...prev, ...saved }));
+            notifyPipeline();
+          }}
+        />
+      )}
+
       {show("manual_d") && canCalculate && results && rooms.length > 0 && zones.length > 0 && (
         <DuctDesignSection
           projectId={projectId}
@@ -2424,6 +2446,10 @@ export const ManualJWorkflow = forwardRef<
           initialDuctTerminations={initialDuctTerminations}
           ductSizingTable={ductSizingTable}
           ductInsulationCodeMinimums={ductInsulationCodeMinimums}
+          minimumDuctDiameterIn={confirmedMinimumDuctDiameterIn(
+            { ...designChoicesRow, ...ductSettingRow },
+            drawingDesignHints(initialDrawings),
+          )}
         />
       )}
 
@@ -2440,6 +2466,18 @@ export const ManualJWorkflow = forwardRef<
             ductSizingTable={ductSizingTable}
           />
         </div>
+      )}
+
+      {show("equipment") && (
+        <EquipmentLocationCard
+          projectId={projectId}
+          initial={{ ...designChoicesRow, attic_construction_type: ductSettingRow.attic_construction_type ?? null }}
+          drawings={initialDrawings}
+          onSaved={(saved) => {
+            setDesignChoicesRow((prev) => ({ ...prev, ...saved }));
+            notifyPipeline();
+          }}
+        />
       )}
 
       {show("equipment") && canCalculate && results && manufacturers.length > 0 && (

@@ -361,6 +361,29 @@ export default async function ProjectDetailPage({
   const canDelete =
     userRole === "admin" || userRole === "estimator" || project.created_by === user.id;
 
+  // Manual D / Equipment design choices. Separate read so the page still
+  // loads if migration 20261229020000 has not been applied yet.
+  const { data: designChoicesRow } = await supabase
+    .from("projects")
+    .select(
+      "duct_insulation_spec, duct_minimum_diameter_in, manual_d_design_confirmed_at, hvac_equipment_location, hvac_equipment_location_confirmed_at",
+    )
+    .eq("id", id)
+    .maybeSingle<{
+      duct_insulation_spec: string | null;
+      duct_minimum_diameter_in: number | null;
+      manual_d_design_confirmed_at: string | null;
+      hvac_equipment_location: string | null;
+      hvac_equipment_location_confirmed_at: string | null;
+    }>();
+  const designChoices = {
+    duct_insulation_spec: designChoicesRow?.duct_insulation_spec ?? null,
+    duct_minimum_diameter_in: designChoicesRow?.duct_minimum_diameter_in ?? null,
+    manual_d_design_confirmed_at: designChoicesRow?.manual_d_design_confirmed_at ?? null,
+    hvac_equipment_location: designChoicesRow?.hvac_equipment_location ?? null,
+    hvac_equipment_location_confirmed_at: designChoicesRow?.hvac_equipment_location_confirmed_at ?? null,
+  };
+
   const resolvedCounty = await resolveCounty({
     addressLine1: project.address_line1,
     city: project.city,
@@ -1105,6 +1128,7 @@ export default async function ProjectDetailPage({
           supply_duct_confirmed_at: project.supply_duct_confirmed_at ?? null,
           attic_construction_type: project.attic_construction_type ?? null,
         }}
+        initialDesignChoices={designChoices}
         initialRooms={rooms ?? []}
         initialDrawings={drawings ?? []}
         winterDesignTempF={climateZone?.winter_design_temp_f ?? null}

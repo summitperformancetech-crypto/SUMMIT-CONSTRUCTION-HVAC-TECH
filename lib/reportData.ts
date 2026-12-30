@@ -48,6 +48,14 @@ import {
 } from "./manualIndustrial";
 import { latestResolutions, type FieldResolution } from "./fieldResolutions";
 import { applyEffectiveDucts, type ProjectDuctSettingRow } from "./ductSystem";
+import {
+  confirmedMinimumDuctDiameterIn,
+  drawingDesignHints,
+  equipmentLocation,
+  manualDDesign,
+  type EquipmentLocationRow,
+  type ManualDDesignRow,
+} from "./designChoices";
 import type { DrawingExtraction } from "./drawingExtraction";
 import { resolveCounty, resolveLatLong } from "./countyLookup";
 import { assessAed, type AedZoneInput, type AedZoneResult } from "./aedAssessment";
@@ -501,6 +509,15 @@ export type ReportData = {
     envelope: ManualJEnvelope;
     manualJ: ManualJResult;
     ductSchedule: DuctSizingResult[];
+    /** Manual D design choices (stage 11) and the equipment location
+     *  (stage 12), moved out of Field Review. confirmed is true only
+     *  after a person pressed Confirm. */
+    manualDDesign?: {
+      ductInsulationSpec: string;
+      ductMinimumDiameterIn: number | null;
+      confirmed: boolean;
+    };
+    equipmentLocation?: { location: string; confirmed: boolean };
     ductRuns: DuctRunRow[];
     rooms: RoomRow[];
     zones: ZoneDbRow[];
@@ -801,12 +818,32 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
       .select("id, extraction_status, extracted_data")
       .eq("project_id", projectId)
       .returns<{ id: string; extraction_status: string; extracted_data: DrawingExtraction | null }[]>();
+    // Manual D / Equipment design choices, read separately so a database
+    // without migration 20261229020000 still produces the report.
+    const { data: designChoiceRow } = await supabase
+      .from("projects")
+      .select(
+        "duct_insulation_spec, duct_minimum_diameter_in, manual_d_design_confirmed_at, hvac_equipment_location, hvac_equipment_location_confirmed_at",
+      )
+      .eq("id", projectId)
+      .maybeSingle<ManualDDesignRow & EquipmentLocationRow>();
+
     const effectiveRooms = applyEffectiveDucts(
       rooms ?? [],
       project as ProjectDuctSettingRow,
       ductDrawings ?? [],
       fieldResolutions ?? [],
     );
+    const designHints = drawingDesignHints(ductDrawings ?? []);
+    const designRow = {
+      ...(designChoiceRow ?? {}),
+      supply_duct_location: (project as ProjectDuctSettingRow).supply_duct_location ?? null,
+      supply_duct_insulation_r_value: (project as ProjectDuctSettingRow).supply_duct_insulation_r_value ?? null,
+      supply_duct_confirmed_at: (project as ProjectDuctSettingRow).supply_duct_confirmed_at ?? null,
+      attic_construction_type: project.attic_construction_type ?? null,
+    };
+    const manualDDesignChoice = manualDDesign(designRow, designHints);
+    const equipmentLocationChoice = equipmentLocation(designRow, designHints);
 
     const manualJ = computeManualJ(
       effectiveRooms,
@@ -898,6 +935,7 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
         requiredCfmByRoom,
         project.available_static_pressure_iwc,
         ductSizingTable,
+        confirmedMinimumDuctDiameterIn(designRow, designHints),
       );
     }
 
@@ -1337,6 +1375,15 @@ export async function getReportData(supabase: SupabaseClient<any>, projectId: st
       envelope,
       manualJ,
       ductSchedule,
+      manualDDesign: {
+        ductInsulationSpec: manualDDesignChoice.ductInsulationSpec,
+        ductMinimumDiameterIn: manualDDesignChoice.ductMinimumDiameterIn,
+        confirmed: manualDDesignChoice.confirmed,
+      },
+      equipmentLocation: {
+        location: equipmentLocationChoice.location,
+        confirmed: equipmentLocationChoice.confirmed,
+      },
       aed,
       ductRuns: ductRuns ?? [],
       rooms: effectiveRooms,

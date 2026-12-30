@@ -1,6 +1,20 @@
 import { DUCT_LOCATION_VALUES, normalizeDuctLocation } from "./constants/ductLocations";
 import { buildAecKnowledgeBaseBlock } from "./aecDrawingConventions";
 
+/** building_envelope fields that are design choices, not drawing-review
+ *  items: duct insulation spec and minimum duct diameter are confirmed at
+ *  Manual D (stage 11), HVAC equipment location at Equipment / Manual S
+ *  (stage 12). See lib/designChoices.ts. */
+export const DESIGN_CHOICE_ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
+  "duct_insulation_spec",
+  "duct_minimum_diameter_in",
+  "hvac_equipment_location",
+]);
+
+export function isDesignChoiceEnvelopeField(key: string): boolean {
+  return DESIGN_CHOICE_ENVELOPE_FIELDS.has(key);
+}
+
 // Phase 3, item 3 (uncertainty classification). Richer than the single
 // "unresolved" boolean this sits alongside - "unresolved" answers "does
 // a human need to act on this," "certainty" answers "why, in what way."
@@ -1044,6 +1058,9 @@ export function collectUnresolvedItems(
 
   const envelope = extraction.building_envelope;
   (Object.keys(envelope) as (keyof ExtractedEnvelope)[]).forEach((key) => {
+    // Design choices (duct insulation spec, minimum duct diameter,
+    // equipment location) are asked at Manual D / Equipment, not here.
+    if (isDesignChoiceEnvelopeField(key)) return;
     if (envelope[key]?.unresolved) items.push(`building_envelope.${key}`);
   });
 

@@ -1,6 +1,6 @@
 import { pendingFloorAreas } from "./roomArea";
 import { pendingFloors, pendingWalls } from "./roomWalls";
-import { WALL_ORIENTATION_UNRESOLVED_REASON, type DrawingExtraction } from "@/lib/drawingExtraction";
+import { WALL_ORIENTATION_UNRESOLVED_REASON, isDesignChoiceEnvelopeField, type DrawingExtraction } from "@/lib/drawingExtraction";
 
 export type FieldResolution = {
   id: string;
@@ -59,6 +59,11 @@ export function countUnresolvedFields(
 
     const envelope = drawing.extracted_data.building_envelope;
     (Object.keys(envelope) as (keyof typeof envelope)[]).forEach((key) => {
+      // Duct insulation spec, minimum duct diameter and equipment location
+      // are design choices, confirmed at Manual D (stage 11) and Equipment
+      // (stage 12) - never Field Review items, even when an older stored
+      // extraction has them flagged.
+      if (isDesignChoiceEnvelopeField(key)) return;
       if (envelope[key]?.unresolved && !resolvedKeys.has(resolutionKey("projects", projectId, key))) {
         count += 1;
       }

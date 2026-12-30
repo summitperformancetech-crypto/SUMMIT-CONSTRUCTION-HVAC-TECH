@@ -31,6 +31,7 @@ import { StalenessBanner } from "@/components/staleness-banner";
 import type { StaleItem } from "@/lib/staleness";
 import { PipelineProvider, usePipeline } from "@/components/pipeline/pipeline-provider";
 import type { ProjectDuctSettingRow } from "@/lib/ductSystem";
+import type { EquipmentLocationRow, ManualDDesignRow } from "@/lib/designChoices";
 import { PipelineRail } from "@/components/pipeline/pipeline-rail";
 import { ProposalPanel } from "@/components/pipeline/proposal-panel";
 import { FinalizePanel } from "@/components/pipeline/finalize-panel";
@@ -65,6 +66,7 @@ type ProjectWorkspaceProps = {
   initialWindowCount: number | null;
   initialNoVentedAtticOrCrawlspace: boolean;
   initialSupplyDuctSetting?: ProjectDuctSettingRow;
+  initialDesignChoices?: ManualDDesignRow & EquipmentLocationRow;
   initialRooms: RoomRow[];
   initialDrawings: DrawingRow[];
   initialFieldResolutions: FieldResolution[];
@@ -202,6 +204,7 @@ function StepperShell(props: ProjectWorkspaceProps) {
     initialWindowCount: props.initialWindowCount,
     initialNoVentedAtticOrCrawlspace: props.initialNoVentedAtticOrCrawlspace,
     initialSupplyDuctSetting: props.initialSupplyDuctSetting,
+    initialDesignChoices: props.initialDesignChoices,
     initialRooms: props.initialRooms,
     winterDesignTempF: props.winterDesignTempF,
     summerDesignTempF: props.summerDesignTempF,

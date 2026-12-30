@@ -58,6 +58,7 @@ export type ExtractedField<T> = {
   // See ExtractedFieldCertainty above. Optional for the same reason
   // source_sheet is - historical extractions from before this phase
   // genuinely don't have it.
+  source_sheet?: string | null;
   certainty?: ExtractedFieldCertainty | null;
 };
 
@@ -972,8 +973,57 @@ Other rules:
 - Set "unresolved": true on the building envelope object, or on any individual room, whenever the drawing is ambiguous, illegible, or you are guessing rather than reading a clearly labeled figure. Whenever you set "unresolved": true on a room, always fill "reason" with a short, specific explanation a field technician can act on (e.g. "no orientation marker - exposure cannot be determined", "room label illegible", "floor area not dimensioned"). Leave "reason" null only when "unresolved" is false.
 - Do not invent room names if none are labeled — use a generic label like "Room 1" and mark it unresolved with an appropriate reason.
 - Revision concern ("revisionConcern", document-level, conditional): after reviewing every sheet's "revisionDate"/"revisionNote" from STEP 1, set this ONLY when you have a SPECIFIC, articulable reason to suspect the uploaded set is not the latest revision - e.g. a general note, sheet index, or one sheet's own revision block references a change (a room addition, a dimension change, a note explicitly saying "see rev. 3") that the actual plan sheets in THIS upload do not show; or sheets in the same set carry meaningfully inconsistent revision dates suggesting a stale mix rather than a single coherent issuance. State specifically what you found and why it's concerning. Leave this null in the ordinary case - a clean set with consistent or no revision markings at all is normal and unremarkable, not evidence of a problem; do not speculate or flag this "just in case."
+- Every page in the attached PDF MUST have its own entry in "sheets" with its exact 1-based "page_number" and "classification" — never skip, drop, or combine pages.
+- Conciseness: keep "orientation.description", "reason", and "revisionNote" brief and factual (1 concise sentence, under ~150 characters); never ramble or repeat sheet lists inside "reason" or "orientation.description". Keep "room_label_text" to the room's own printed label, dimensions, and ceiling-height callout only (omit unrelated general notes).
 - Never include ACH50, occupant count, or indoor design temperatures anywhere in your output. Those values are never extracted from drawings and must always be entered manually by the estimator.
 - Output ONLY the JSON object described above.`;
+}
+
+export type ChunkPromptScope = {
+  startPage: number;
+  endPage: number;
+  totalPages: number;
+};
+
+/**
+ * Wraps the full extraction prompt with explicit page-slice scope so a multi-page
+ * PDF can be extracted in balanced chunks and merged deterministically without
+ * losing any sheet, room, envelope fact, or schedule.
+ */
+export function buildChunkExtractionPrompt(
+  knownOrientation: KnownBuildingOrientation | null,
+  chunk: ChunkPromptScope,
+): string {
+  const sliceLen = chunk.endPage - chunk.startPage + 1;
+  const header = [
+    `CHUNK SCOPE: You are extracting original pages ${chunk.startPage}–${chunk.endPage} of a ${chunk.totalPages}-page drawing set.`,
+    `The attached PDF contains ONLY those ${sliceLen} page(s) (local page 1 = original page ${chunk.startPage}, local page ${sliceLen} = original page ${chunk.endPage}).`,
+    `- Every single page in this slice MUST appear in "sheets" with its ORIGINAL 1-based "page_number" (${chunk.startPage} through ${chunk.endPage}). Do not skip any page.`,
+    `- Extract every sheet, room, building_envelope fact, window/door schedule, HVAC equipment/zoning note, square footage summary, water heater, and orientation cue visible on THESE pages.`,
+    `- Leave arrays empty ([]) and envelope fields null if not shown on these pages — separate passes cover the remaining pages and will be merged deterministically. Do not write long reasons explaining that other pages are absent.`,
+    "",
+  ].join("\n");
+  return header + buildExtractionPrompt(knownOrientation);
+}
+
+/**
+ * Two-pass fallback prompt when a single dense page (or image) still exceeds
+ * the output token ceiling: pass "metadata" extracts sheets, orientation,
+ * building_envelope, and schedules with rooms=[]; pass "rooms" extracts rooms[].
+ */
+export function buildSplitPassPrompt(
+  knownOrientation: KnownBuildingOrientation | null,
+  pass: "metadata" | "rooms",
+  chunk?: ChunkPromptScope,
+): string {
+  const base = chunk
+    ? buildChunkExtractionPrompt(knownOrientation, chunk)
+    : buildExtractionPrompt(knownOrientation);
+  const directive =
+    pass === "metadata"
+      ? `SPLIT PASS (1 of 2 — METADATA & SCHEDULES ONLY): Extract "orientation", "sheets" (every page), "building_envelope", "window_schedule", "door_schedule", "hvac_equipment", "hvac_zoning", "square_footage_summary", "water_heaters", and "revisionConcern" completely. Set "rooms": [] (a separate pass extracts all rooms).\n\n`
+      : `SPLIT PASS (2 of 2 — ROOMS ONLY): Extract EVERY room into "rooms" completely (and include minimal "sheets" entries with name and page_number so source_sheet matches). Leave "window_schedule", "door_schedule", "hvac_equipment", "hvac_zoning", "square_footage_summary", and "water_heaters" as [].\n\n`;
+  return directive + base;
 }
 
 // -----------------------------------------------------------------------

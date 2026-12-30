@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@/lib/supabase/server";
 import {
-  buildExtractionPrompt,
   collectUnresolvedItems,
   computeCompassWallLengthsFromPageAxes,
   deriveFloorAreaFromPageDimensions,
@@ -27,6 +26,7 @@ import {
 import { resolveOrientation } from "@/lib/orientation";
 import { isCardinalCompass, type Compass8 } from "@/lib/constants/compass";
 import { extractPdfPageTexts, formatPdfTextForPrompt } from "@/lib/pdfTextExtraction";
+import { extractDrawingWithChunking, EXTRACTION_MAX_TOKENS } from "@/lib/chunkedExtraction";
 import { PDFDocument } from "pdf-lib";
 import { parsePageSegments, findTextRuns, type ParsedPage } from "@/lib/pdfRoomGeometry";
 import { openPdfPageCropRenderer, rotatePngDataUri } from "@/lib/floorPlanRender";
@@ -72,7 +72,7 @@ import { FIELD_RESOLUTION_COLUMNS, type FieldResolution } from "@/lib/fieldResol
 // 600s gives ~2.7x margin over the measured 222.5s call (room for a
 // larger/denser drawing set or slower generation) while staying 200s
 // under the 800s ceiling itself - not pinned against either number.
-export const maxDuration = 600;
+export const maxDuration = 800;
 
 type SupportedImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
 
@@ -587,11 +587,14 @@ export async function POST(request: Request) {
   // entirely), and a parse failure or a scanned/textless PDF both
   // resolve to null here, which just means proceeding vision-only -
   // exactly the behavior that existed before this existed.
-  const pdfTextBlock = isPdf ? formatPdfTextForPrompt(await extractPdfPageTexts(fileBuffer)) : null;
+  const pdfPageTexts = isPdf ? await extractPdfPageTexts(fileBuffer) : [];
+  const pdfTextBlock = isPdf ? formatPdfTextForPrompt(pdfPageTexts) : null;
+  const pageCount = isPdf
+    ? (await PDFDocument.load(fileBuffer, { ignoreEncryption: true })).getPageCount()
+    : 1;
 
-  // Built once, reused for both the main extraction call and the
-  // conditional follow-up call below - both need the same document/image
-  // attached, just a different text prompt alongside it.
+  // Built once for the full document, reused for the conditional follow-up call
+  // below (and for image uploads in the main extraction call).
   const documentContentBlock = isPdf
     ? ({
         type: "document" as const,
@@ -606,58 +609,100 @@ export async function POST(request: Request) {
         },
       });
 
-  let rawText: string;
-  let stopReason: string | null;
-  let outputTokens: number | undefined;
+  let extraction: DrawingExtraction;
   try {
-    // History of this max_tokens value, kept for context on why streaming
-    // was the eventual fix rather than another number bump: 4096 -> 8192
-    // (26-room set truncated, diagnosed 2026-08-12) -> 16000 (Kinsela
-    // truncated again at room 22/25, diagnosed 2026-08-13) -> 20000 then
-    // 21000 (Phase 3's sourceAuthority/revision fields pushed real need to
-    // 19935 measured tokens, diagnosed 2026-08-14) - each bump chased the
-    // schema's growth against a shrinking margin under the Anthropic SDK's
-    // non-streaming hard ceiling (refuses `max_tokens` above 21333 per
-    // `(60min * maxTokens) / 128000 <= 10min`, see
-    // node_modules/@anthropic-ai/sdk/src/client.ts's
-    // calculateNonstreamingTimeout - a client-side error before the
-    // request is even sent). That ceiling is specific to non-streaming
-    // requests; it does not apply here. Streaming was the SDK's own
-    // suggested fix all along (flagged, not silently deferred, across
-    // three prior diagnoses) - item 3 (uncertainty classification,
-    // touching all 15 building_envelope fields) was the point where
-    // deferring it further stopped being viable. 32000 is a generously
-    // safe value well above the ~40%-headroom philosophy over the
-    // ~20000-token real need measured so far - not the model's hard
-    // output ceiling, just no longer worth tuning tightly now that
-    // hitting it fails soft (a real max_tokens stop_reason, handled below
-    // as before) rather than a client-side throw before the request is
-    // even sent.
-    const stream = anthropic.messages.stream({
-      model: "claude-sonnet-4-6",
-      max_tokens: 32000,
-      messages: [
-        {
-          role: "user",
-          content: [
-            documentContentBlock,
-            ...(pdfTextBlock ? [{ type: "text" as const, text: pdfTextBlock }] : []),
-            { type: "text", text: buildExtractionPrompt(knownOrientation) },
-          ],
-        },
-      ],
+    const outcome = await extractDrawingWithChunking({
+      fileBuffer,
+      isPdf,
+      pageCount,
+      pdfPageTexts,
+      knownOrientation,
+      maxTokens: EXTRACTION_MAX_TOKENS,
+      callModel: async ({ pdfBase64, pdfTextBlock: chunkTextBlock, prompt, maxTokens }) => {
+        const mediaBlock = isPdf
+          ? ({
+              type: "document" as const,
+              source: {
+                type: "base64" as const,
+                media_type: "application/pdf" as const,
+                data: pdfBase64 ?? base64,
+              },
+            })
+          : documentContentBlock;
+
+        const maxAttempts = 3;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            const stream = anthropic.messages.stream({
+              model: "claude-sonnet-4-6",
+              max_tokens: maxTokens,
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    mediaBlock,
+                    ...(chunkTextBlock ? [{ type: "text" as const, text: chunkTextBlock }] : []),
+                    { type: "text", text: prompt },
+                  ],
+                },
+              ],
+            });
+            const message = await stream.finalMessage();
+            const textBlock = message.content.find((block) => block.type === "text");
+            return {
+              rawText: textBlock && "text" in textBlock ? textBlock.text : "",
+              stopReason: message.stop_reason,
+              outputTokens: message.usage?.output_tokens,
+            };
+          } catch (err) {
+            lastErr = err;
+            const status = (err as { status?: number })?.status;
+            const retryable = status === 429 || status === 529 || status === 503 || status === 502;
+            if (!retryable || attempt === maxAttempts) throw err;
+            await new Promise((r) => setTimeout(r, 2000 * attempt));
+          }
+        }
+        throw lastErr;
+      },
     });
 
-    const message = await stream.finalMessage();
-    const textBlock = message.content.find((block) => block.type === "text");
-    rawText = textBlock && "text" in textBlock ? textBlock.text : "";
-    stopReason = message.stop_reason;
-    outputTokens = message.usage?.output_tokens;
+    if (!outcome.ok) {
+      const truncated = outcome.stopReason === "max_tokens";
+      const missingSheets = outcome.stopReason === "missing_sheets";
+      await supabase
+        .from("drawings")
+        .update({
+          extraction_status: "failed",
+          extraction_error: {
+            stop_reason: outcome.stopReason,
+            output_tokens: outcome.outputTokens,
+            raw_response: outcome.rawResponse,
+            diagnosed_at: new Date().toISOString(),
+            ...(outcome.errorMessage ? { error_message: outcome.errorMessage } : {}),
+          },
+        })
+        .eq("id", drawingId);
+      await closeRunAsFailed(
+        outcome.errorMessage ??
+          (truncated ? "AI response hit max_tokens" : "AI response was not valid JSON"),
+      );
+      return NextResponse.json(
+        {
+          error:
+            outcome.errorMessage ??
+            (missingSheets
+              ? "Extraction did not classify every page in the PDF."
+              : truncated
+                ? "This drawing has too much content for the model to fully describe in one response - contact support, this needs a larger output limit or a smaller upload."
+                : "The model did not return valid JSON"),
+        },
+        { status: 502 },
+      );
+    }
+
+    extraction = outcome.extraction;
   } catch (err) {
-    // Keep what happened. This used to be discarded (no log, no stored
-    // error), the same undiagnosable gap the JSON-parse branch below was
-    // fixed for. A request that fails has no response or stop_reason, so
-    // the error's own message is the only record.
     const message = err instanceof Error ? err.message : "Anthropic API request failed";
     console.error("extraction request failed", drawingId, err);
     await supabase
@@ -675,41 +720,6 @@ export async function POST(request: Request) {
       .eq("id", drawingId);
     await closeRunAsFailed(`AI request failed: ${message}`);
     return NextResponse.json({ error: message }, { status: 502 });
-  }
-
-  let extraction: DrawingExtraction;
-  try {
-    extraction = JSON.parse(stripJsonFences(rawText));
-  } catch {
-    // Persist what actually happened (this used to be discarded entirely,
-    // making a real failure - a drawing hitting the max_tokens ceiling -
-    // undiagnosable without manually reproducing the exact API call
-    // outside the app). stop_reason distinguishes "ran out of output
-    // budget mid-response" (max_tokens) from a genuinely malformed
-    // response (any other stop_reason) - these need different fixes and
-    // shouldn't share one generic message.
-    const truncated = stopReason === "max_tokens";
-    await supabase
-      .from("drawings")
-      .update({
-        extraction_status: "failed",
-        extraction_error: {
-          stop_reason: stopReason,
-          output_tokens: outputTokens ?? null,
-          raw_response: rawText,
-          diagnosed_at: new Date().toISOString(),
-        },
-      })
-      .eq("id", drawingId);
-    await closeRunAsFailed(truncated ? "AI response hit max_tokens" : "AI response was not valid JSON");
-    return NextResponse.json(
-      {
-        error: truncated
-          ? "This drawing has too much content for the model to fully describe in one response - contact support, this needs a larger output limit or a smaller upload."
-          : "The model did not return valid JSON",
-      },
-      { status: 502 },
-    );
   }
 
   // Diagnosed 2026-08-16: the known-orientation case's wall_north/south/
